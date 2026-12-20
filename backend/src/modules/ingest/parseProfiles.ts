@@ -1,3 +1,4 @@
+import { normalizeSeverity, strongestSeverity } from './normalize.js';
 import type { NormalizedEvent } from '../../types/index.js';
 
 export type ParseProfileCategory =
@@ -46,25 +47,6 @@ export interface ParseProfileSummary {
   under_the_hood: string[];
   result_changes: string[];
 }
-
-const SEVERITY_CANONICAL: Record<string, string> = {
-  emerg: 'emergency',
-  emergency: 'emergency',
-  alert: 'alert',
-  crit: 'critical',
-  critical: 'critical',
-  fatal: 'critical',
-  panic: 'emergency',
-  err: 'error',
-  error: 'error',
-  warning: 'warning',
-  warn: 'warning',
-  notice: 'notice',
-  info: 'info',
-  informational: 'info',
-  debug: 'debug',
-  trace: 'debug',
-};
 
 const CISCO_SEVERITY_MAP: Record<string, string> = {
   '0': 'emergency',
@@ -492,11 +474,6 @@ function buildDefaultResultChanges(profile: ParseProfile): string[] {
   return lines;
 }
 
-function canonicalizeSeverity(value: string): string {
-  const key = value.trim().toLowerCase();
-  return SEVERITY_CANONICAL[key] ?? key;
-}
-
 function mergeNamedGroups(
   target: Record<string, unknown>,
   groups: Record<string, string | undefined>,
@@ -526,35 +503,36 @@ function mergeNamedGroups(
   return changed;
 }
 
+// Only consult the field extracted by this profile. A generic raw.level may
+// belong to an unrelated scale and must not hide a device-specific level.
+const PROFILE_LEVEL_FIELDS: Record<string, string> = {
+  cisco_ios: 'cisco_severity', procurve: 'procurve_level', asterisk: 'asterisk_level',
+  docker: 'docker_level', mysql: 'mysql_level', apache_error: 'apache_level', nginx_error: 'nginx_level',
+};
+
 function maybeApplySeverityOverride(event: NormalizedEvent, profile: ParseProfile): void {
   const overrides = profile.severityOverrides;
   if (!overrides) return;
 
-  const normalizeByOverride = (value: string): string | null => {
+  function map(value: unknown): string | undefined {
+    if (typeof value !== 'string') return undefined;
     const key = value.trim().toLowerCase();
-    const mapped = overrides[key];
-    if (mapped) return canonicalizeSeverity(mapped);
-    const canonical = canonicalizeSeverity(value);
-    return canonical.length > 0 ? canonical : null;
-  };
-
-  if (typeof event.severity === 'string' && event.severity.trim().length > 0) {
-    const mapped = normalizeByOverride(event.severity);
-    if (mapped) event.severity = mapped;
-    return;
+    const mapped = overrides && Object.hasOwn(overrides, key) ? overrides[key] : key;
+    return normalizeSeverity(mapped, profile.id === 'docker');
   }
 
-  if (!event.raw || typeof event.raw !== 'object' || Array.isArray(event.raw)) return;
-  const rawObj = event.raw as Record<string, unknown>;
-  for (const key of ['severity', 'level', 'cisco_severity', 'mysql_level', 'apache_level', 'nginx_level']) {
-    const val = rawObj[key];
-    if (typeof val !== 'string' || val.trim().length === 0) continue;
-    const mapped = normalizeByOverride(val);
-    if (mapped) {
-      event.severity = mapped;
-      return;
-    }
+  const field = PROFILE_LEVEL_FIELDS[profile.id];
+  const declared = map(event.severity);
+  const extracted = field ? map(event.raw?.[field]) : undefined;
+  const selected = strongestSeverity(declared, extracted);
+  if (extracted && declared && extracted !== declared && event.raw) {
+    const previous = event.raw.logpulse_severity;
+    event.raw.logpulse_severity = {
+      ...(previous && typeof previous === 'object' && !Array.isArray(previous) ? previous : {}),
+      declared, profile: extracted, selected,
+    };
   }
+  if (selected) event.severity = selected;
 }
 
 /**

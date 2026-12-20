@@ -2,6 +2,15 @@ const BASE_URL = import.meta.env.VITE_API_URL ?? 'http://localhost:3000';
 
 // ── Session / Auth token management ──────────────────────────
 
+// A multi-step action may outlive its screen or a logout in this or another tab.
+// Keep only a predicate in React. Never continue using a replacement login.
+let logoutRevision = 0;
+export function captureSession(owner = getStoredUser()?.id) {
+  const token = getStoredApiKey();
+  const revision = logoutRevision;
+  return () => !!token && revision === logoutRevision && getStoredApiKey() === token && getStoredUser()?.id === owner;
+}
+
 function getSessionToken(): string {
   return localStorage.getItem('sessionToken') ?? '';
 }
@@ -51,6 +60,16 @@ export function setStoredUser(user: CurrentUser): void {
   localStorage.setItem('currentUser', JSON.stringify(user));
 }
 
+export class ApiResponseError extends Error {
+  readonly status: number;
+  readonly code?: string;
+  constructor(message: string, status: number, code?: string) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+
 async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
   const token = getSessionToken();
   const headers: Record<string, string> = {
@@ -79,7 +98,8 @@ async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!res.ok) {
     const body = await res.json().catch(() => ({ error: res.statusText }));
-    throw new Error(body.error ?? `API ${res.status}`);
+    throw new ApiResponseError(body?.error ?? `API ${res.status}`, res.status,
+      typeof body?.code === 'string' ? body.code : undefined);
   }
 
   // Handle 204 No Content (e.g., DELETE responses)
@@ -119,12 +139,16 @@ export async function login(username: string, password: string): Promise<LoginRe
 }
 
 export async function logout(): Promise<void> {
+  ++logoutRevision;
+  // Invalidate previous requests first. A login in another tab can replace
+  // the token while this POST is pending, including for the same user.
+  const stillLoggingOut = captureSession();
   try {
     await apiFetch('/api/v1/auth/logout', { method: 'POST' });
   } catch {
     // Ignore errors — we're logging out anyway
   }
-  clearSession();
+  if (stillLoggingOut()) clearSession();
 }
 
 export async function fetchCurrentUser(): Promise<{ user?: CurrentUser; api_key?: { id: string; name: string; scope: string; permissions: string[] } }> {
@@ -358,7 +382,7 @@ export function getAuditExportUrl(params?: { format?: string; from?: string; to?
 
 export interface SystemScoreInfo {
   effective: number;
-  meta: number;
+  meta: number | null;
   max_event: number;
 }
 
@@ -374,18 +398,27 @@ export interface ActiveFindingsCounts {
 
 export interface DashboardSystem {
   id: string;
+  event_source?: string;
+  /** Snapshot periods are also available to operators without AI settings access. */
+  score_display_window_days?: number;
+  reeval_window_days?: number;
   name: string;
   description: string;
   source_count: number;
   event_count: number;
   latest_window: { id: string; from: string; to: string } | null;
   scores: Record<string, SystemScoreInfo>;
+  score_status: 'ready' | 'provisional' | 'pending' | 'no_data';
+  /** Active event maxima became available after an empty scheduled report. */
+  event_only?: boolean;
+  peak_scores: Record<string, SystemScoreInfo & { window_id: string; from: string; to: string }>;
   /** Active findings summary — present when the system has open (unhandled) findings. */
   active_findings?: ActiveFindingsCounts;
   updated_at: string;
 }
 
 export interface MonitoredSystem {
+  version?: string;
   id: string;
   name: string;
   description: string;
@@ -400,9 +433,11 @@ export interface MonitoredSystem {
 }
 
 export interface LogSource {
+  version: string;
   id: string;
   system_id: string;
   label: string;
+  description?: string | null;
   selector: Record<string, string> | Record<string, string>[];
   priority: number;
   parse_profile?: string | null;
@@ -445,6 +480,12 @@ export interface MetaResult {
 
 // ── Findings (persistent, per-system) ────────────────────────
 
+export interface ResolutionEvidence {
+  text: string;
+  event_ids: string[];
+  corroborating_event_ids?: string[];
+}
+
 export interface Finding {
   id: string;
   system_id: string;
@@ -466,7 +507,7 @@ export interface Finding {
   original_severity: string | null;
   consecutive_misses: number;
   // Lifecycle fields (from migration 022)
-  resolution_evidence: string | { text: string; event_ids: string[] } | null;
+  resolution_evidence: string | ResolutionEvidence | null;
   /** @deprecated Flapping eliminated by design — resolved findings are never reopened. Kept for backward compat. */
   reopen_count: number;
   /** @deprecated Flapping eliminated by design — resolved findings are never reopened. Kept for backward compat. */
@@ -501,29 +542,48 @@ export async function fetchDashboardSystems(): Promise<DashboardSystem[]> {
 
 export interface ReEvaluateResponse {
   jobId?: string;
+  window_from?: string;
+  window_to?: string;
+  summary?: string;
   status: 'processing' | 'done' | 'error';
   message?: string;
   window_id?: string | null;
   event_count?: number;
+  unassessed_count?: number;
   scores?: Record<string, { effective: number; meta: number; max_event: number }>;
   error?: string;
   elapsed_seconds?: number;
 }
 
-export async function reEvaluateSystem(systemId: string): Promise<ReEvaluateResponse> {
-  return apiFetch(`/api/v1/systems/${systemId}/re-evaluate`, { method: 'POST' });
+// Both endpoints only return a receipt or a status. Limit the HTTP wait,
+// never the analysis itself. useManualReport recovers an uncertain start
+// with a read-only receipt lookup and retries interrupted status reads.
+async function reportRequest(path: string, init?: RequestInit): Promise<ReEvaluateResponse> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 15_000);
+  try {
+    return await apiFetch<ReEvaluateResponse>(path, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export async function reEvaluateSystem(systemId: string, requestId: string, expectedDays?: number): Promise<ReEvaluateResponse> {
+  return reportRequest(`/api/v1/systems/${systemId}/re-evaluate`, {
+    method: 'POST', body: JSON.stringify({request_id: requestId, expected_days: expectedDays}),
+  });
 }
 
 export async function checkReEvaluateStatus(systemId: string, jobId: string): Promise<ReEvaluateResponse> {
-  return apiFetch(`/api/v1/systems/${systemId}/re-evaluate-status/${jobId}`);
+  return reportRequest(`/api/v1/systems/${systemId}/re-evaluate-status/${encodeURIComponent(jobId)}`);
 }
 
 export interface RecalculateScoresResponse {
   ok: boolean;
-  /** New async flow: recalculation is queued and runs in background. */
-  recalc_status?: 'queued';
-  /** Legacy sync flow compatibility. */
+  /** Older servers can report queued before committing the update. */
+  recalc_status?: 'queued' | 'done';
   updated_rows?: number;
+  skipped_windows?: boolean;
 }
 
 export async function recalculateScores(systemId: string): Promise<RecalculateScoresResponse> {
@@ -556,8 +616,33 @@ export async function fetchSystemEvents(
   if (opts?.program?.length) params.set('program', opts.program.join(','));
   if (opts?.service?.length) params.set('service', opts.service.join(','));
   if (opts?.facility?.length) params.set('facility', opts.facility.join(','));
-  if (opts?.event_ids?.length) params.set('event_ids', opts.event_ids.join(','));
+  if (opts?.event_ids !== undefined) {
+    if (!opts.event_ids.length || opts.event_ids.some(id => typeof id !== 'string' || !/^[0-9a-zA-Z_-]{1,128}$/.test(id))) {
+      throw new Error('Invalid event reference.');
+    }
+    params.set('event_ids', opts.event_ids.join(','));
+  }
   return apiFetch(`/api/v1/systems/${systemId}/events?${params}`);
+}
+
+export interface ReportEvidence {
+  system_id: string;
+  window_id: string;
+  total: number;
+  events: Array<Pick<LogEvent, 'id' | 'system_id' | 'timestamp' | 'message' | 'severity' | 'host' | 'program'>>;
+}
+
+export function fetchReportEvidence(systemId: string, windowId: string, signal: AbortSignal): Promise<ReportEvidence> {
+  return apiFetch(`/api/v1/systems/${encodeURIComponent(systemId)}/meta/evidence?window_id=${encodeURIComponent(windowId)}`, { signal });
+}
+
+// Only for an explicit resolution proof lookup. The resolving analysis may
+// belong to an older window than the one currently selected in the panel.
+export function fetchResolutionWindows(systemId: string, resolvedAt: string): Promise<Array<{
+  id: string; system_id: string; trigger: string; from_ts: string; to_ts: string;
+}>> {
+  const params = new URLSearchParams({ system_id: systemId, to: resolvedAt, limit: '100' });
+  return apiFetch(`/api/v1/windows?${params}`);
 }
 
 export async function fetchSystemMeta(
@@ -593,6 +678,7 @@ export async function createSystem(data: {
 export async function updateSystem(
   id: string,
   data: {
+    expected_version?: string;
     name?: string;
     description?: string;
     retention_days?: number | null;
@@ -609,8 +695,9 @@ export async function updateSystem(
   });
 }
 
-export async function deleteSystem(id: string): Promise<void> {
-  return apiFetch(`/api/v1/systems/${id}`, { method: 'DELETE' });
+export async function deleteSystem(id: string, version?: string): Promise<void> {
+  const check = version === undefined ? '' : `?expected_version=${encodeURIComponent(version)}`;
+  return apiFetch(`/api/v1/systems/${id}${check}`, { method: 'DELETE' });
 }
 
 export interface TimezoneDetectionResult {
@@ -655,8 +742,10 @@ export async function fetchSources(systemId?: string): Promise<LogSource[]> {
 }
 
 export async function createSource(data: {
+  request_id: string;
   system_id: string;
   label: string;
+  description?: string | null;
   selector: Record<string, string> | Record<string, string>[];
   priority?: number;
   parse_profile?: string | null;
@@ -670,7 +759,9 @@ export async function createSource(data: {
 export async function updateSource(
   id: string,
   data: {
+    expected_version: string;
     label?: string;
+    description?: string | null;
     selector?: Record<string, string> | Record<string, string>[];
     priority?: number;
     parse_profile?: string | null;
@@ -682,8 +773,9 @@ export async function updateSource(
   });
 }
 
-export async function deleteSource(id: string): Promise<void> {
-  return apiFetch(`/api/v1/sources/${id}`, { method: 'DELETE' });
+export async function deleteSource(id: string, version?: string): Promise<void> {
+  const check = version === undefined ? '' : `?expected_version=${encodeURIComponent(version)}`;
+  return apiFetch(`/api/v1/sources/${id}${check}`, { method: 'DELETE' });
 }
 
 // ── AI Configuration ─────────────────────────────────────────
@@ -704,7 +796,26 @@ export interface ReasoningEffortOption {
   hint: string;
 }
 
+export interface ModelProfile {
+  id: string;
+  label: string;
+  model: string;
+  scoring_model: string;
+  meta_model: string;
+  rag_model: string;
+}
+
+export interface ModelPricing {
+  input: number;
+  cachedInput?: number;
+  output: number;
+  long?: { input: number; cachedInput: number; output: number };
+}
+
 export interface AiConfigResponse {
+  model_pricing?: Record<string, ModelPricing>;
+  model_profiles?: ModelProfile[];
+  recommended_profile?: string;
   model: string;
   base_url: string;
   reasoning_effort: string;
@@ -718,6 +829,14 @@ export interface AiConfigResponse {
 
 export async function fetchAiConfig(): Promise<AiConfigResponse> {
   return apiFetch('/api/v1/ai-config');
+}
+
+/** Profile changes always use the saved connection. Never send form values or credentials here. */
+export async function applyModelProfile(profile: string): Promise<{ ok: true }> {
+  return apiFetch('/api/v1/ai-config/profile', {
+    method: 'POST',
+    body: JSON.stringify({ profile }),
+  });
 }
 
 export async function updateAiConfig(data: {
@@ -1076,6 +1195,9 @@ export async function fetchEventScores(
 /** A grouped row — one entry per unique event pattern (template). */
 export interface GroupedEventScoreRecord {
   group_key: string;
+  /** ID and time of the event chosen to represent this group, if supplied. */
+  event_id?: string;
+  timestamp?: string;
   message: string;
   severity: string | null;
   program: string | null;
@@ -1089,15 +1211,17 @@ export interface GroupedEventScoreRecord {
   last_seen: string;
   hosts: string[];
   source_ips: string[];
-  /** Present only when show_acknowledged=true; true if the group contains acknowledged events. */
+  /** Present when acknowledged events are included. */
+  acknowledged_count?: number;
   acknowledged?: boolean;
 }
 
 export async function fetchGroupedEventScores(
   systemId: string,
-  opts?: { criterion_id?: number; limit?: number; min_score?: number; show_acknowledged?: boolean },
+  opts?: { window_id?: string; criterion_id?: number; limit?: number; min_score?: number; show_acknowledged?: boolean },
 ): Promise<GroupedEventScoreRecord[]> {
   const params = new URLSearchParams();
+  if (opts?.window_id) params.set('window_id', opts.window_id);
   if (opts?.criterion_id) params.set('criterion_id', String(opts.criterion_id));
   if (opts?.limit) params.set('limit', String(opts.limit));
   if (opts?.min_score !== undefined) params.set('min_score', String(opts.min_score));
@@ -1105,12 +1229,19 @@ export async function fetchGroupedEventScores(
   return apiFetch(`/api/v1/systems/${systemId}/event-scores/grouped?${params}`);
 }
 
+/** Page cursors are opaque and valid only for the same group, criterion and filters. */
+export type GroupEventDetail = EventScoreRecord & { group_key?: string; page_cursor?: string };
+
 export async function fetchGroupedEventDetails(
   systemId: string,
   groupKey: string,
-  opts?: { criterion_id?: number; limit?: number },
-): Promise<EventScoreRecord[]> {
+  opts?: { window_id?: string; criterion_id?: number; limit?: number; show_acknowledged?: boolean; min_score?: number; after?: string },
+): Promise<GroupEventDetail[]> {
   const params = new URLSearchParams();
+  if (opts?.after) params.set('after', opts.after);
+  if (opts?.window_id) params.set('window_id', opts.window_id);
+  if (opts?.show_acknowledged) params.set('show_acknowledged', 'true');
+  if (opts?.min_score !== undefined) params.set('min_score', String(opts.min_score));
   if (opts?.criterion_id) params.set('criterion_id', String(opts.criterion_id));
   if (opts?.limit) params.set('limit', String(opts.limit));
   return apiFetch(`/api/v1/systems/${systemId}/event-scores/grouped/${encodeURIComponent(groupKey)}/events?${params}`);
@@ -1174,6 +1305,8 @@ export async function fetchLlmUsage(opts?: {
 // ── Event Search / Explorer ──────────────────────────────────
 
 export interface SearchEventsParams {
+  received_through?: string;
+  include_total?: boolean;
   q?: string;
   q_mode?: 'fulltext' | 'contains';
   system_id?: string;
@@ -1192,15 +1325,19 @@ export interface SearchEventsParams {
 }
 
 export interface SearchEventsResponse {
+  received_through?: string;
   events: LogEvent[];
-  total: number;
+  total: number | null;
+  applied_from?: string;
   page: number;
   limit: number;
   has_more: boolean;
 }
 
-export async function searchEvents(params: SearchEventsParams): Promise<SearchEventsResponse> {
+export async function searchEvents(params: SearchEventsParams, signal?: AbortSignal): Promise<SearchEventsResponse> {
   const qs = new URLSearchParams();
+  if (params.received_through) qs.set('received_through', params.received_through);
+  if (params.include_total !== undefined) qs.set('include_total', String(params.include_total));
   if (params.q) qs.set('q', params.q);
   if (params.q_mode) qs.set('q_mode', params.q_mode);
   if (params.system_id) qs.set('system_id', params.system_id);
@@ -1216,7 +1353,7 @@ export async function searchEvents(params: SearchEventsParams): Promise<SearchEv
   if (params.sort_dir) qs.set('sort_dir', params.sort_dir);
   if (params.page) qs.set('page', String(params.page));
   if (params.limit) qs.set('limit', String(params.limit));
-  return apiFetch(`/api/v1/events/search?${qs}`);
+  return apiFetch(`/api/v1/events/search?${qs}`, { signal });
 }
 
 export interface EventFacets {
@@ -1280,6 +1417,9 @@ export interface AskAiParams {
 export interface AskAiResponse {
   answer: string;
   context_used: number;
+  /** Absent for legacy servers or if the history write failed. */
+  history_id?: string;
+  created_at?: string;
 }
 
 export async function askAi(params: AskAiParams): Promise<AskAiResponse> {
@@ -1319,6 +1459,7 @@ export async function clearRagHistory(systemId?: string): Promise<{ deleted: num
 // ── Event Acknowledgement ────────────────────────────────────
 
 export interface AckEventsParams {
+  period_hours?: 1 | 24 | 168;
   system_id?: string;
   from?: string;
   to?: string;
@@ -1327,7 +1468,7 @@ export interface AckEventsParams {
 export interface AckEventsResponse {
   acknowledged: number;
   message: string;
-  recalc_status?: 'queued';
+  recalc_status?: 'queued' | 'completed' | 'pending_scoring' | 'failed';
 }
 
 export async function acknowledgeEvents(params: AckEventsParams): Promise<AckEventsResponse> {
@@ -1337,7 +1478,7 @@ export async function acknowledgeEvents(params: AckEventsParams): Promise<AckEve
   });
 }
 
-export async function unacknowledgeEvents(params: AckEventsParams): Promise<{ unacknowledged: number; recalc_status?: 'queued'; message: string }> {
+export async function unacknowledgeEvents(params: AckEventsParams): Promise<{ unacknowledged: number; pending_scoring?: number; outside_scoring_horizon?: number; recalc_status?: 'queued' | 'completed' | 'pending_scoring' | 'failed'; message: string }> {
   return apiFetch('/api/v1/events/unacknowledge', {
     method: 'POST',
     body: JSON.stringify(params),
@@ -1353,7 +1494,7 @@ export interface AckGroupParams {
 
 export interface AckGroupResponse {
   acknowledged: number;
-  recalc_status?: 'queued';
+  recalc_status?: 'queued' | 'completed' | 'pending_scoring' | 'failed';
   message: string;
 }
 
@@ -1364,7 +1505,7 @@ export async function acknowledgeEventGroup(params: AckGroupParams): Promise<Ack
   });
 }
 
-export async function unacknowledgeEventGroup(params: AckGroupParams): Promise<{ unacknowledged: number; recalc_status?: 'queued'; message: string }> {
+export async function unacknowledgeEventGroup(params: AckGroupParams): Promise<{ unacknowledged: number; pending_scoring?: number; outside_scoring_horizon?: number; recalc_status?: 'queued' | 'completed' | 'pending_scoring' | 'failed'; message: string }> {
   return apiFetch('/api/v1/events/unacknowledge-group', {
     method: 'POST',
     body: JSON.stringify(params),
@@ -1385,10 +1526,10 @@ export interface EventDetail {
   acknowledged_at: string | null;
 }
 
-export async function fetchEventsByIds(ids: string[]): Promise<{ events: EventDetail[] }> {
+export async function fetchEventsByIds(ids: string[], systemId: string): Promise<{ events: EventDetail[] }> {
   return apiFetch('/api/v1/events/by-ids', {
     method: 'POST',
-    body: JSON.stringify({ ids }),
+    body: JSON.stringify({ ids, system_id: systemId }),
   });
 }
 
@@ -1531,22 +1672,61 @@ export interface PipelineConfig {
   /** @deprecated Use scoring_chunk_size. Kept for backward compat reading. */
   scoring_limit_per_run?: number;
   effective_score_meta_weight: number;
+  effective_score_mode: 'guarded' | 'blend';
   multiline_reassembly: boolean;
   max_future_drift_seconds: number;
   max_event_message_length: number;
   normalize_sql_statements: boolean;
 }
 
+export interface VectorIndexDiagnostics {
+  state: 'disabled' | 'starting' | 'idle' | 'indexing' | 'retrying' | 'stalled' | 'unknown';
+  failures: number;
+  since: string | null;
+  last_success_at: string | null;
+  recovered_at: string | null;
+  reason: 'encoding' | 'timeout' | 'database' | null;
+}
+
 export interface PipelineConfigResponse {
   config: PipelineConfig;
   defaults: PipelineConfig;
+  config_version?: string;
+  forced_mode?: PipelineConfig['effective_score_mode'] | null;
+  queue?: {
+    ready: number;
+    deferred: number;
+    leased: number;
+    legacy_held: number;
+    diagnostics?: {
+      observed_at?: string;
+      vector_index?: VectorIndexDiagnostics;
+      provider_pause?: { reason: 'quota' | 'auth' | 'unknown'; until: string | null } | null;
+      postgres?: {
+        systems: number;
+        input: 'events_in_period' | 'no_events_in_period' | 'not_applicable';
+        latest_event_at: string | null;
+        oldest_pending_event_at: string | null;
+        oldest_pending_event_age_seconds: number | null;
+      };
+      progress?: {
+        last_template_score_at: string | null;
+        last_meta_at: string | null;
+        last_meta_window_end: string | null;
+      };
+      scoring_retries?: { templates: number; systems: number; next_at: string | null };
+    } | null;
+    failed: number;
+    oldest_window_end: string | null;
+    next_due: string | null;
+  };
 }
 
 export async function fetchPipelineConfig(): Promise<PipelineConfigResponse> {
   return apiFetch('/api/v1/pipeline-config');
 }
 
-export async function updatePipelineConfig(data: Partial<PipelineConfig>): Promise<{ config: PipelineConfig; defaults: PipelineConfig }> {
+export async function updatePipelineConfig(data: Partial<PipelineConfig> & { config_version?: string }): Promise<{ config: PipelineConfig; defaults: PipelineConfig }> {
   return apiFetch('/api/v1/pipeline-config', {
     method: 'PUT',
     body: JSON.stringify(data),
@@ -1986,6 +2166,7 @@ export function createScoreStream(onMessage: (data: unknown) => void): EventSour
 
 export interface NormalBehaviorTemplate {
   id: string;
+  version?: string;
   system_id: string | null;
   pattern: string;
   pattern_regex: string;
@@ -2008,8 +2189,34 @@ export interface NormalBehaviorPreview {
   program: string | null;
 }
 
+export type NormalRuleMask = Pick<NormalBehaviorTemplate, 'system_id' | 'pattern' | 'host_pattern' | 'program_pattern'>;
+
+export interface NormalRuleImpact {
+  from: string;
+  to: string;
+  /** Oldest event in a truncated sample, absent on earlier servers. */
+  oldest?: string;
+  examined: number;
+  matched: number;
+  error_plus: number;
+  systems: number;
+  truncated: boolean;
+  external: boolean;
+}
+
+export async function fetchNormalRuleImpact(
+  { system_id, pattern, host_pattern, program_pattern }: NormalRuleMask, signal: AbortSignal,
+): Promise<NormalRuleImpact> {
+  // This read-only action is restricted to an authenticated user session.
+  if (!getSessionToken()) throw new ApiResponseError('User session required.', 403);
+  return apiFetch('/api/v1/normal-behavior-templates/impact', {
+    method: 'POST', signal,
+    body: JSON.stringify({ system_id, pattern, host_pattern, program_pattern, pattern_format: 'regex' }),
+  });
+}
+
 export async function previewNormalBehavior(
-  params: { event_id?: string; message?: string; host?: string; program?: string },
+  params: { event_id?: string; event_system_id?: string; message?: string; host?: string; program?: string },
 ): Promise<NormalBehaviorPreview> {
   return apiFetch('/api/v1/normal-behavior-templates/preview', {
     method: 'POST',
@@ -2020,6 +2227,7 @@ export async function previewNormalBehavior(
 export async function createNormalBehaviorTemplate(
   params: {
     event_id?: string;
+    event_system_id?: string;
     system_id?: string | null;
     pattern?: string;
     host_pattern?: string | null;
@@ -2032,7 +2240,7 @@ export async function createNormalBehaviorTemplate(
 ): Promise<NormalBehaviorTemplate> {
   return apiFetch('/api/v1/normal-behavior-templates', {
     method: 'POST',
-    body: JSON.stringify(params),
+    body: JSON.stringify({ ...params, pattern_format: params.pattern === undefined ? undefined : 'regex' }),
   });
 }
 
@@ -2049,6 +2257,8 @@ export async function fetchNormalBehaviorTemplates(
 export async function updateNormalBehaviorTemplate(
   id: string,
   updates: {
+    expected_version?: string;
+    confirm_sample_mismatch?: true;
     pattern?: string;
     host_pattern?: string | null;
     program_pattern?: string | null;
@@ -2059,12 +2269,13 @@ export async function updateNormalBehaviorTemplate(
 ): Promise<NormalBehaviorTemplate> {
   return apiFetch(`/api/v1/normal-behavior-templates/${id}`, {
     method: 'PUT',
-    body: JSON.stringify(updates),
+    body: JSON.stringify({ ...updates, pattern_format: updates.pattern === undefined ? undefined : 'regex' }),
   });
 }
 
-export async function deleteNormalBehaviorTemplate(id: string): Promise<void> {
-  await apiFetch(`/api/v1/normal-behavior-templates/${id}`, {
+export async function deleteNormalBehaviorTemplate(id: string, version?: string): Promise<void> {
+  const query = version ? '?' + new URLSearchParams({ expected_version: version }) : '';
+  await apiFetch(`/api/v1/normal-behavior-templates/${id}${query}`, {
     method: 'DELETE',
   });
 }
@@ -2125,21 +2336,22 @@ export async function fetchDiscoverySuggestionCount(): Promise<{ count: number }
 
 export async function acceptDiscoverySuggestion(
   id: string,
-  opts?: { name?: string; replay_events?: boolean },
+  opts: { name?: string; replay_events?: boolean; expected_split_by_program: boolean },
 ): Promise<{ system_id: string; name: string }> {
   return apiFetch(`/api/v1/discovery/suggestions/${id}/accept`, {
     method: 'POST',
-    body: JSON.stringify(opts ?? {}),
+    body: JSON.stringify(opts),
   });
 }
 
 export async function mergeDiscoverySuggestion(
   id: string,
   systemId: string,
+  expectedSplitByProgram: boolean,
 ): Promise<{ system_id: string; name: string }> {
   return apiFetch(`/api/v1/discovery/suggestions/${id}/merge`, {
     method: 'POST',
-    body: JSON.stringify({ system_id: systemId }),
+    body: JSON.stringify({ system_id: systemId, expected_split_by_program: expectedSplitByProgram }),
   });
 }
 

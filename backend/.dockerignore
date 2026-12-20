@@ -7,3 +7,5 @@ dist
 .gitignore
 .vscode
 *.md
+bench/
+bootstrap-secrets.txt

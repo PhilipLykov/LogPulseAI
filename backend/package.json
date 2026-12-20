@@ -1,6 +1,6 @@
 {
   "name": "logpulse-ai-backend",
-  "version": "0.9.8-beta",
+  "version": "0.10.0-beta",
   "description": "AI Log Audit and Analysis Solution - Backend",
   "private": true,
   "type": "module",
@@ -13,7 +13,7 @@
     "seed": "tsx node_modules/.bin/knex seed:run --knexfile knexfile.ts",
     "db:setup": "npm run migrate && npm run seed",
     "lint": "tsc --noEmit",
-    "test": "tsx --test src/modules/llm/*.test.ts"
+    "test": "tsx --test --test-concurrency=2 src/modules/*/*.test.ts"
   },
   "dependencies": {
     "@elastic/elasticsearch": "^9.3.1",
@@ -28,6 +28,7 @@
     "uuid": "^11.0.0"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.3.14",
     "@types/bcryptjs": "^2.4.6",
     "@types/node": "^22.0.0",
     "pino-pretty": "^13.0.0",

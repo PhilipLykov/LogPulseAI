@@ -4,15 +4,28 @@ import { getDb } from '../../db/index.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { PERMISSIONS } from '../../middleware/permissions.js';
 import { localTimestamp } from '../../config/index.js';
-import { normalizeEntry, computeNormalizedHash, flattenECS, cleanTransportAddress, applyTimezoneOffset, applyTimezoneByName, clampFutureTimestamp } from './normalize.js';
+import { DeliveryPrecision, loadPrecisionBoundary } from './deliveryPrecision.js';
+import { discardRemainder, hasDeliveryHeader, makeSyslogTimeCorrection, expandStructuredLogs, normalizeEntry, computeNormalizedHash, flattenECS, resolveIngestOrigin, applyTimezoneOffset, applyTimezoneByName, clampFutureTimestamp } from './normalize.js';
 import { redactEvent } from './redact.js';
-import { matchSource, getSourceHints } from './sourceMatch.js';
+import { matchSource, getSourceHints, invalidateSourceCache, lockBatchSources } from './sourceMatch.js';
+import { ingestLedger, newFlow, DeliveryBatch, startFlowSnapshot } from './ingestFlow.js';
+import { textPrefix } from '../llm/textPrefix.js';
+import { adaptFluentOtlp } from './fluentOtlp.js';
+import { adaptSyslog, resolveSyslogSource, syslogHeader } from './syslogWire.js';
 import { reassembleMultilineEntries } from './multiline.js';
 import type { MultilineSourceHint } from './multiline.js';
 import { applyProfileExtraction, getParseProfile } from './parseProfiles.js';
 import type { IngestEntry, IngestResponse } from '../../types/index.js';
 
 const MAX_BATCH_SIZE = 1000;
+// A collector flush may exceed the public API limit during retries. Keep the
+// HTTP body limit and a separate hard cap, with small SQL inserts throughout.
+const MAX_COLLECTOR_BATCH = 8192;
+
+// In-memory only. Multiline spreads the head's properties, and every JSON
+// line inherits its envelope's index. A symbol cannot arrive from the wire,
+// be serialized or participate in normalized fields, hashes or metadata size.
+const ORIGINAL_INDEX = Symbol('ingest.originalIndex');
 
 /**
  * Extract the entries array from the request body.
@@ -31,7 +44,7 @@ function extractEntries(body: unknown): unknown[] | null {
   }
 
   if (typeof body === 'object') {
-    const obj = body as Record<string, unknown>;
+    const obj = adaptFluentOtlp(body) as Record<string, unknown>;
 
     // Format 1: { events: [...] }
     if (Array.isArray(obj.events)) {
@@ -39,7 +52,7 @@ function extractEntries(body: unknown): unknown[] | null {
     }
 
     // Format 3: single event object (must have "message" to be a valid event)
-    if (typeof obj.message === 'string' || typeof obj.msg === 'string') {
+    if (['message', 'msg', 'short_message', 'body'].some(key => typeof obj[key] === 'string')) {
       return [obj];
     }
   }
@@ -75,6 +88,8 @@ function normalizeMessageFieldForMultiline(entry: unknown): unknown {
  * OWASP: A01 (auth), A03 (parameterized queries via Knex).
  */
 export async function registerIngestRoutes(app: FastifyInstance): Promise<void> {
+  const boundary = await loadPrecisionBoundary(getDb());
+  startFlowSnapshot(app);
   app.post(
     '/api/v1/ingest',
     { preHandler: requireAuth(PERMISSIONS.INGEST) },
@@ -82,17 +97,25 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
       const rawEntries = extractEntries(request.body);
 
       if (!rawEntries) {
+        ingestLedger.record({ bad_requests: 1 });
         return reply.code(400).send({
           error: 'Request body must be: {"events":[...]}, a JSON array [...], or a single event object.',
         });
       }
 
-      if (rawEntries.length > MAX_BATCH_SIZE) {
+      const limit = rawEntries.length > MAX_BATCH_SIZE &&
+        rawEntries.every(v => v !== null && typeof v === 'object' && (v as IngestEntry).collector === 'fluent-bit')
+        ? MAX_COLLECTOR_BATCH : MAX_BATCH_SIZE;
+      if (rawEntries.length > limit) {
+        ingestLedger.record({ oversized: rawEntries.length, bad_requests: 1 });
         return reply.code(400).send({
-          error: `Batch too large. Maximum ${MAX_BATCH_SIZE} events per request.`,
+          error: `Batch too large. Maximum ${limit} events per request.`,
         });
       }
 
+      const flow = newFlow();
+      flow.raw = rawEntries.length;
+      flow.batches = 1;
       const db = getDb();
 
       // ── Load pipeline config ────────────────────────────────────
@@ -109,28 +132,33 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
       // ── Multiline reassembly (e.g. PostgreSQL continuation lines) ──
       // Merges related multi-line log entries into a single event before
       // normalisation.  Controlled by pipeline_config.multiline_reassembly.
-      let entries = rawEntries.map((entry) => normalizeMessageFieldForMultiline(entry));
+      // ── Timestamp correction settings ──────────────────────────
+      const maxFutureDriftSeconds = typeof pipelineCfg.max_future_drift_seconds === 'number'
+        ? pipelineCfg.max_future_drift_seconds
+        : 300; // default: 5 minutes
+      let entries = rawEntries.map((entry,index) => {
+        const adapted = normalizeMessageFieldForMultiline(
+          adaptSyslog(adaptFluentOtlp(entry), maxFutureDriftSeconds));
+        return adapted && typeof adapted === 'object' && !Array.isArray(adapted)
+          ? { ...adapted, [ORIGINAL_INDEX]:index } : adapted;
+      });
       const multilineEnabled = pipelineCfg.multiline_reassembly !== false; // default: enabled
       if (multilineEnabled) {
-        let sourceHints: MultilineSourceHint[] = [];
+        let sourceHints: MultilineSourceHint[] | undefined;
         try {
           sourceHints = await getSourceHints(db);
         } catch {
-          // Non-critical — fallback to generic multiline behavior.
+          // Without a reliable rule set, keep all original records separate.
         }
         const before = entries.length;
-        entries = reassembleMultilineEntries(entries, sourceHints);
+        if (sourceHints?.length) entries = reassembleMultilineEntries(entries, sourceHints, false, request.ip, flow);
+        flow.merged = before - entries.length;
         if (entries.length < before) {
           app.log.debug(
             `[${localTimestamp()}] Multiline reassembly: ${before} → ${entries.length} entries (merged ${before - entries.length})`,
           );
         }
       }
-
-      // ── Timestamp correction settings ──────────────────────────
-      const maxFutureDriftSeconds = typeof pipelineCfg.max_future_drift_seconds === 'number'
-        ? pipelineCfg.max_future_drift_seconds
-        : 300; // default: 5 minutes
 
       const maxEventMsgLen = typeof pipelineCfg.max_event_message_length === 'number'
         ? pipelineCfg.max_event_message_length
@@ -173,14 +201,25 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
         message_sample: string; received_at: string;
       }> = [];
 
-      let accepted = 0;
+      let inserted = 0;
       let rejected = 0;
       let futureClamped = 0;
       const errors: string[] = [];
       const receivedAt = new Date().toISOString(); // Single timestamp for entire batch
 
+      // Bound total work after expansion. A complete input envelope is kept
+      // intact when the remaining capacity cannot accommodate all its lines.
+      entries = expandStructuredLogs(entries, receivedAt, Math.max(0, MAX_BATCH_SIZE - entries.length));
+
+      flow.expanded = entries.length - (flow.raw - flow.merged);
+      const deliveries = new DeliveryBatch();
+      const precision = new DeliveryPrecision(boundary);
+      let accepted = 0;
+      const correctClock = makeSyslogTimeCorrection(receivedAt);
+      const clockWarnings = new Map<string,number>();
+
       // Collect rows for batch insert
-      const rows: any[] = [];
+      const unique: any[] = [];
 
       for (let i = 0; i < entries.length; i++) {
         const entry = entries[i];
@@ -188,6 +227,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
         // Guard: skip null/undefined/non-object entries
         if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
           rejected++;
+          flow.invalid++;
           errors.push(`Entry ${i}: must be a non-null object.`);
           continue;
         }
@@ -197,12 +237,14 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
         const normalized = normalizeEntry(entry as IngestEntry);
         if (!normalized) {
           rejected++;
+          flow.blank++;
           errors.push(`Entry ${i}: missing or empty "message" field.`);
           continue;
         }
 
         if (normalized.message.length > maxEventMsgLen) {
-          normalized.message = normalized.message.slice(0, maxEventMsgLen) + ' [...truncated]';
+          flow.truncated++;
+          normalized.message = textPrefix(normalized.message, maxEventMsgLen) + ' [...truncated]';
         }
 
         // 1b. Source-IP resolution: ensure source_ip reflects the REAL origin.
@@ -217,32 +259,22 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
         //   b) If source_ip is a Docker/container-internal IP but the syslog
         //      `host` field contains what looks like a real (non-internal) IP,
         //      prefer `host` — it came from the syslog header and is reliable.
-        if (!normalized.source_ip && request.ip) {
-          normalized.source_ip = cleanTransportAddress(request.ip) ?? request.ip;
-        } else if (
-          normalized.source_ip &&
-          normalized.host &&
-          normalized.source_ip !== normalized.host &&
-          isDockerInternalIp(normalized.source_ip) &&
-          isIpv4Address(normalized.host) &&
-          !isDockerInternalIp(normalized.host)
-        ) {
-          // The syslog host header has a real device IP; source_ip is NATted.
-          app.log.debug(
-            `[${localTimestamp()}] Docker NAT detected: source_ip=${normalized.source_ip} → using syslog host=${normalized.host}`,
-          );
-          normalized.source_ip = normalized.host;
+        const header = syslogHeader(entry);
+        if (header) {
+          if (header.invalid) flow.syslog_invalid++;
+          else flow.syslog_v1++;
+          if (header.recoveredEmpty) flow.syslog_empty_recovered++;
+          if (header.fallbackClock) flow.syslog_clock_fallback++;
         }
-        // Also back-fill host if it was left empty (normalizer falls back host→source_ip,
-        // but that runs before this fallback).
-        if (!normalized.host && normalized.source_ip) {
-          normalized.host = normalized.source_ip;
-        }
+        resolveIngestOrigin(normalized, request.ip, !!header);
 
         // 2. Source match
-        const match = await matchSource(db, normalized);
+        const routed = header ? await resolveSyslogSource(db, normalized, header) : undefined;
+        const match = routed ? routed.match : await matchSource(db, normalized);
+        if (routed?.compatibility) flow.syslog_compat++;
         if (!match) {
           rejected++;
+          flow.unmatched++;
           errors.push(`Entry ${i}: no matching log source found.`);
 
           // Buffer unmatched event for auto-discovery (non-blocking)
@@ -253,26 +285,12 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
               program: normalized.program || null,
               facility: normalized.facility || null,
               severity: normalized.severity || null,
-              message_sample: (normalized.message || '').slice(0, 512),
+              message_sample: textPrefix(redactEvent(normalized).message, 512),
               received_at: normalized.timestamp || new Date().toISOString(),
             });
           }
 
           continue;
-        }
-
-        // Buffer catch-all matches for discovery so the grouping engine can
-        // suggest more specific systems even when a catch-all source exists.
-        if (match.isCatchAll && discoveryEnabled) {
-          discoveryRows.push({
-            host: normalized.host || null,
-            source_ip: normalized.source_ip || null,
-            program: normalized.program || null,
-            facility: normalized.facility || null,
-            severity: normalized.severity || null,
-            message_sample: (normalized.message || '').slice(0, 512),
-            received_at: normalized.timestamp || new Date().toISOString(),
-          });
         }
 
         // 2b. Apply parse-profile extraction after source match.
@@ -298,6 +316,12 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
           }
         }
 
+        // Raw RFC 3164 time may be zone-less even when the collector added a Z.
+        const beforeClock = normalized.timestamp;
+        normalized.timestamp = correctClock(entry as IngestEntry, normalized.timestamp,
+          tzNameMap.get(match.system_id), tzOffsetMap.get(match.system_id));
+
+        if (beforeClock !== normalized.timestamp) flow.corrected++;
         // 2c. Future-timestamp guard: clamp to now if too far ahead
         if (maxFutureDriftSeconds > 0) {
           const { timestamp: clampedTs, clamped } = clampFutureTimestamp(
@@ -306,11 +330,9 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
           );
           if (clamped) {
             futureClamped++;
-            app.log.warn(
-              `[${localTimestamp()}] Future timestamp clamped: ${normalized.timestamp} → ${clampedTs} ` +
-              `(system=${match.system_id}, host=${normalized.host ?? '?'})`,
-            );
+            clockWarnings.set(match.system_id, (clockWarnings.get(match.system_id) ?? 0) + 1);
             normalized.timestamp = clampedTs;
+            discardRemainder(normalized);
           }
         }
 
@@ -318,10 +340,33 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
         const redacted = redactEvent(normalized);
 
         // 4. Compute normalized hash (on redacted content)
-        const normalizedHash = computeNormalizedHash(redacted);
+        const normalizedHash = precision.key(redacted, match);
+        accepted++;
+        if (!redacted.severity) flow.missing_level++;
+        const payload = entry as IngestEntry;
+        if (!payload.timestamp && !payload.time && !payload['@timestamp']) flow.unstable_time++;
 
-        // 5. Build row
-        rows.push({
+        const original = rawEntries[(entry as { [ORIGINAL_INDEX]:number })[ORIGINAL_INDEX]];
+        if (!deliveries.take(match.system_id,normalizedHash,payload,
+          hasDeliveryHeader(redacted) ? () => computeNormalizedHash(redacted,match,true) : undefined,
+          original as Record<string,unknown>)) continue;
+
+        // Buffer catch-all matches for discovery so the grouping engine can
+        // suggest more specific systems even when a catch-all source exists.
+        if (match.isCatchAll && discoveryEnabled) {
+          discoveryRows.push({
+            host: normalized.host || null,
+            source_ip: normalized.source_ip || null,
+            program: normalized.program || null,
+            facility: normalized.facility || null,
+            severity: normalized.severity || null,
+            message_sample: textPrefix(redacted.message, 512),
+            received_at: normalized.timestamp || new Date().toISOString(),
+          });
+        }
+
+        // 5. Build only one row per independent delivery.
+        unique.push({
           id: uuidv4(),
           system_id: match.system_id,
           log_source_id: match.log_source_id,
@@ -341,23 +386,40 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
           normalized_hash: normalizedHash,
           external_id: redacted.external_id ?? null,
         });
+      }
 
-        accepted++;
+      // Do not create another Docker warning for every corrected syslog line.
+      if (futureClamped) {
+        app.log.warn({ futureClamped, counts: Object.fromEntries(clockWarnings) },
+          'Future timestamps clamped in ingest batch');
       }
 
       // Batch insert inside a transaction (all-or-nothing)
-      if (rows.length > 0) {
+      if (unique.length > 0) {
         try {
-          await db.transaction(async (trx) => {
+          const persisted = await db.transaction(async (trx) => {
+            if (!await lockBatchSources(trx, unique)) return false;
             const CHUNK_SIZE = 100;
-            for (let i = 0; i < rows.length; i += CHUNK_SIZE) {
-              await trx('events')
-                .insert(rows.slice(i, i + CHUNK_SIZE))
+            for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
+              const pending = await precision.excludeLegacy(trx,unique.slice(i, i + CHUNK_SIZE));
+              if (!pending.length) continue;
+              const stored = await trx('events')
+                .insert(pending)
                 .onConflict(['normalized_hash', 'timestamp'])
-                .ignore();
+                .ignore()
+                .returning('system_id');
+              for (const row of stored) deliveries.inserted(row.system_id);
+              inserted += stored.length;
             }
+            return true;
           });
+          if (!persisted) {
+            invalidateSourceCache();
+            ingestLedger.record({ aborted: flow.raw, unsuccessful: 1 });
+            return reply.code(503).send({ error: 'Sources changed during ingestion. Retry this batch.' });
+          }
         } catch (err) {
+          ingestLedger.record({ aborted: flow.raw, unsuccessful: 1 });
           app.log.error(`[${localTimestamp()}] Ingest batch insert failed: ${err}`);
           return reply.code(500).send({ error: 'Failed to persist events.' });
         }
@@ -365,19 +427,28 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
 
       // Flush discovery buffer (non-blocking, fire-and-forget)
       if (discoveryRows.length > 0) {
-        db('discovery_buffer')
-          .insert(discoveryRows)
+        db.batchInsert('discovery_buffer',discoveryRows,250)
           .catch((err: any) => {
             app.log.debug(`[${localTimestamp()}] Discovery buffer insert failed: ${err.message}`);
           });
       }
 
+      // Preserve the existing accepted count and successful response on idempotent replay.
+      const diagnostics = ingestLedger.recordSources(deliveries);
+      const duplicates = accepted - inserted;
+      ingestLedger.record({
+        ...flow, ...diagnostics, accepted, inserted, clamped: futureClamped,
+        within_batch: accepted - unique.length, previously_seen: unique.length - inserted,
+        precise_records: precision.records, precision_splits: precision.splits(unique), legacy_replays: precision.legacyReplays,
+        separated: deliveries.separated, partial: Number(!!accepted && !!rejected),
+        unsuccessful: Number(!accepted),
+      });
       app.log.debug(
-        { accepted, rejected, futureClamped, ip: request.ip },
+        { accepted, inserted, duplicates, rejected, futureClamped, ip: request.ip },
         `[${localTimestamp()}] Ingest complete`,
       );
 
-      const response: IngestResponse = { accepted, rejected };
+      const response: IngestResponse & { inserted: number; duplicates: number } = { accepted, inserted, duplicates, rejected };
       if (errors.length > 0) {
         response.errors = errors;
       }
@@ -385,25 +456,4 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
       return reply.code(accepted > 0 ? 200 : 400).send(response);
     },
   );
-}
-
-// ── Docker NAT helpers ──────────────────────────────────────────
-
-/**
- * Check if an IP belongs to Docker/container-internal ranges.
- *
- * Conservative: only 172.16.0.0/12 (Docker's default) and loopback.
- * Does NOT include 10.0.0.0/8 or 192.168.0.0/16 because those are
- * commonly used in real enterprise networks and should not be treated
- * as "Docker internal."
- */
-function isDockerInternalIp(ip: string): boolean {
-  return /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
-         ip === '127.0.0.1' ||
-         ip === '::1';
-}
-
-/** Check if a string looks like a dotted IPv4 address. */
-function isIpv4Address(value: string): boolean {
-  return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value);
 }

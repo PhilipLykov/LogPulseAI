@@ -2,6 +2,22 @@ import type { Knex } from 'knex';
 import { localTimestamp } from '../../config/index.js';
 import { logger } from '../../config/logger.js';
 
+/** PostgreSQL aliases e = events and n = applicable normal behavior rule.
+ * Keep the short, often selective fields ahead of the log body. CASE makes
+ * that order explicit. Missing fields match the empty string as in JS. */
+export const NORMAL_MATCH_SQL = `CASE
+  WHEN n.program_pattern IS NOT NULL AND COALESCE(e.program, '') !~* n.program_pattern THEN FALSE
+  WHEN n.host_pattern IS NOT NULL AND COALESCE(e.host, '') !~* n.host_pattern THEN FALSE
+  ELSE e.message ~* n.pattern_regex END`;
+
+/** Correlated form for multi-system lookups. A single-system query may
+ * instead preselect its rules once and use NORMAL_MATCH_SQL directly. */
+export const NOT_NORMAL_SQL = `NOT EXISTS (
+  SELECT 1 FROM normal_behavior_templates n
+  WHERE n.enabled AND (n.system_id IS NULL OR n.system_id=e.system_id)
+    AND ${NORMAL_MATCH_SQL}
+)`;
+
 /**
  * Normal Behavior Templates — regex pattern generation, matching, and loading.
  *
@@ -13,14 +29,8 @@ import { logger } from '../../config/logger.js';
  * Patterns are stored as full regex strings (anchored with ^ … $) so
  * users can express precise match conditions.
  *
- * Generated patterns are intentionally SIMPLE:
- *   [^ ]+     — any non-space token (UUIDs, MACs, interfaces, etc.)
- *   [0-9]+    — any number
- *   .*        — anything (between known delimiters)
- *   [0-9a-f]+ — hex values
- *
- * No {n} or {n,m} quantifiers — they add complexity without value and
- * can cause compatibility issues between JS regex and PostgreSQL ~*.
+ * Suggestions match the complete example including codes, quantities, levels
+ * and endpoint identities. Broader patterns require an explicit operator edit.
  */
 
 // ── Types ────────────────────────────────────────────────────
@@ -69,191 +79,23 @@ export function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\/]/g, '\\$&');
 }
 
-// ── Context-Aware Regex Generation ───────────────────────────
-
 /**
- * Replacement rules applied in order.  Each rule has a detection regex
- * (runs in JavaScript to find variable parts) and a replacement string
- * (stored in the database, matched by both JS RegExp and PostgreSQL ~*).
- *
- * Replacement patterns are intentionally kept SIMPLE:
- *   - `[^ ]+`   for structured tokens (UUIDs, MACs, interfaces)
- *   - `[0-9]+`  for standalone numbers
- *   - `.*`      only inside quotes or between known delimiters
- * No `{n}` or `{n,m}` quantifiers — they add complexity without value.
- *
- * Order matters: more specific patterns (UUIDs, MACs, IPs) must run
- * before the generic "standalone numbers" rule.
- */
-const REPLACEMENT_RULES: Array<{ detect: RegExp; replacement: string; tag: string }> = [
-  // UUIDs (8-4-4-4-12 hex) → any non-space token
-  {
-    detect: /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi,
-    replacement: '[^ ]+',
-    tag: 'UUID',
-  },
-  // MAC addresses (colon/dash separated) → any non-space token
-  {
-    detect: /\b[0-9a-f]{2}([:-])[0-9a-f]{2}(?:\1[0-9a-f]{2}){4}\b/gi,
-    replacement: '[^ ]+',
-    tag: 'MAC',
-  },
-  // MAC addresses (Cisco dot notation aabb.ccdd.eeff) → any non-space token
-  {
-    detect: /\b[0-9a-f]{4}\.[0-9a-f]{4}\.[0-9a-f]{4}\b/gi,
-    replacement: '[^ ]+',
-    tag: 'MAC_DOT',
-  },
-  // IPv4 with CIDR (must come before plain IPv4)
-  {
-    detect: /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\/\d{1,2}\b/g,
-    replacement: '[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+/[0-9]+',
-    tag: 'IPv4_CIDR',
-  },
-  // IPv4 addresses (plain)
-  {
-    detect: /\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}\b/g,
-    replacement: '[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+',
-    tag: 'IPv4',
-  },
-  // IPv6 addresses → any non-space token
-  {
-    detect: /\b[0-9a-f]{1,4}(:[0-9a-f]{1,4}){2,7}\b/gi,
-    replacement: '[^ ]+',
-    tag: 'IPv6',
-  },
-  // Network interface names (Cisco/HP/Juniper long form) → non-space token
-  {
-    detect: /\b(?:(?:Ten)?(?:Hundred)?(?:Gigabit)?(?:Fast)?Ethernet|Gi|Fa|Te|Hu|Eth|eth|ens|em|enp\d+s)\d+(?:\/\d+)*/gi,
-    replacement: '[^ ]+',
-    tag: 'IFACE',
-  },
-  // Network interface names (Port-channel, Vlan, Loopback, etc.) → non-space token
-  {
-    detect: /\b(?:Port-channel|Po|po|Vlan|vlan|Loopback|Lo|Tunnel|Tu|BVI|bvi|mgmt|Mgmt)\d+\b/gi,
-    replacement: '[^ ]+',
-    tag: 'IFACE2',
-  },
-  // "Switch N", "Stack N", "Unit N", "Slot N", "Module N"
-  {
-    detect: /\b(?:Switch|Stack|Unit|Slot|Module|Member|Node)\s+\d+\b/gi,
-    replacement: '[^ ]+ [0-9]+',
-    tag: 'DEVICE_ID',
-  },
-  // MST/STP instance identifiers
-  {
-    detect: /\b(?:MST|MSTI|STP)\d+\b/gi,
-    replacement: '[^ ]+',
-    tag: 'STP_ID',
-  },
-  // Hex strings (0x-prefixed 4+ chars)
-  {
-    detect: /\b0x[0-9a-f]{4,}\b/gi,
-    replacement: '0x[0-9a-f]+',
-    tag: 'HEX',
-  },
-  // Long standalone hex strings (16+ chars, e.g. session tokens)
-  {
-    detect: /\b[0-9a-f]{16,}\b/gi,
-    replacement: '[0-9a-f]+',
-    tag: 'HEX_LONG',
-  },
-  // File/directory paths (2+ segments) → /non-space
-  {
-    detect: /(?:\/[\w.+-]+){2,}/g,
-    replacement: '/[^ ]+',
-    tag: 'PATH',
-  },
-  // Double-quoted strings
-  {
-    detect: /"[^"]*"/g,
-    replacement: '"[^"]*"',
-    tag: 'DQUOTE',
-  },
-  // Single-quoted strings
-  {
-    detect: /'[^']*'/g,
-    replacement: "'[^']*'",
-    tag: 'SQUOTE',
-  },
-  // Numeric suffix after underscore (e.g., disk_03, cpu_0, port_8080)
-  // Must come before NUM — underscore is a word character so \b won't fire.
-  {
-    detect: /_\d+\b/g,
-    replacement: '_[0-9]+',
-    tag: 'UNDERSCORE_NUM',
-  },
-  // Standalone numbers (not inside words) — must be last
-  {
-    detect: /\b\d+\b/g,
-    replacement: '[0-9]+',
-    tag: 'NUM',
-  },
-];
-
-/**
- * Generate a context-aware regex pattern from a raw event message.
- *
- * Instead of the old wildcard `*` approach, this function:
- * 1. Scans the message for known variable parts (IPs, UUIDs, numbers, …)
- * 2. Replaces each with a targeted regex character class
- * 3. Escapes all remaining literal text
- * 4. Wraps the result in `^ … $` anchors (case-insensitive matching)
- *
- * Optionally generates host_pattern and program_pattern from event metadata.
+ * An arbitrary number or token can be the only indication of a fault. Even
+ * an interface name, path or hex string may encode its scope or error code.
+ * Do not guess which fields are disposable, including in multiline messages.
+ * Existing operator-authored expressions are never rewritten here.
  */
 export function generateNormalPattern(
   message: string,
   host?: string | null,
   program?: string | null,
 ): GeneratedPattern {
-  // ── Build message regex ──────────────────────────────────
-  //
-  // Strategy: tokenise the message into "literal" and "placeholder" segments.
-  // We process replacement rules in order, using sentinel tokens (\x00N\x00)
-  // to protect already-replaced regions from further modification.
-
-  interface Token { type: 'literal' | 'placeholder'; value: string }
-  let tokens: Token[] = [{ type: 'literal', value: message }];
-
-  for (const rule of REPLACEMENT_RULES) {
-    const next: Token[] = [];
-    for (const tok of tokens) {
-      if (tok.type !== 'literal') {
-        next.push(tok);
-        continue;
-      }
-      // Split this literal on the detection regex
-      let lastIndex = 0;
-      const text = tok.value;
-      // Reset regex lastIndex for global patterns
-      rule.detect.lastIndex = 0;
-      let match: RegExpExecArray | null;
-      while ((match = rule.detect.exec(text)) !== null) {
-        if (match.index > lastIndex) {
-          next.push({ type: 'literal', value: text.slice(lastIndex, match.index) });
-        }
-        next.push({ type: 'placeholder', value: rule.replacement });
-        lastIndex = match.index + match[0].length;
-        // Guard against zero-length matches
-        if (match[0].length === 0) { rule.detect.lastIndex++; }
-      }
-      if (lastIndex < text.length) {
-        next.push({ type: 'literal', value: text.slice(lastIndex) });
-      }
-    }
-    tokens = next;
-  }
-
-  // Assemble final regex string
-  const regexParts = tokens.map((tok) =>
-    tok.type === 'literal' ? escapeRegex(tok.value) : tok.value,
-  );
-  const pattern = `^${regexParts.join('')}$`;
-
-  // ── Host / program patterns ──────────────────────────────
-  const host_pattern = host ? `^${escapeRegex(host)}$` : null;
-  const program_pattern = program ? `^${escapeRegex(program)}$` : null;
+  // A browser textarea normalizes CRLF to LF. Represent both explicitly.
+  const exact = (text: string) => '^' + escapeRegex(text)
+    .replace(/\r/g, '\\r').replace(/\n/g, '\\n') + '$';
+  const pattern = exact(message);
+  const host_pattern = host ? exact(host) : null;
+  const program_pattern = program ? exact(program) : null;
 
   return { pattern, host_pattern, program_pattern };
 }
@@ -300,7 +142,7 @@ function safeCompileRegex(source: string, label: string, templateId: string): Re
     return new RegExp(source, 'i');
   } catch {
     logger.error(
-      `[${localTimestamp()}] Invalid ${label} regex in normal_behavior_template ${templateId}: ${source}`,
+      `[${localTimestamp()}] Invalid ${label} regex in normal_behavior_template ${templateId}`,
     );
     return null;
   }
@@ -313,10 +155,10 @@ function compileTemplate(template: NormalBehaviorTemplate): CompiledTemplate {
     ...template,
     _compiledRegex: messageRegex ?? /(?!)/, // never-match fallback
     _compiledHostRegex: template.host_pattern
-      ? safeCompileRegex(template.host_pattern, 'host', template.id)
+      ? safeCompileRegex(template.host_pattern, 'host', template.id) ?? /(?!)/
       : null,
     _compiledProgramRegex: template.program_pattern
-      ? safeCompileRegex(template.program_pattern, 'program', template.id)
+      ? safeCompileRegex(template.program_pattern, 'program', template.id) ?? /(?!)/
       : null,
   };
 }
@@ -376,15 +218,21 @@ export function matchesNormalBehavior(
  * Load and compile all active normal-behavior templates relevant to a system.
  * Returns global templates (system_id IS NULL) plus system-specific ones.
  *
- * Results are compiled once and can be reused for the entire pipeline run.
+ * For score publication, lock the relevant rows in a stable order after
+ * locking their systems. FOR SHARE blocks edits to non-key columns as well.
  */
 export async function loadNormalBehaviorTemplates(
   db: Knex,
   systemId?: string,
+  lockForSystems?: readonly string[],
 ): Promise<CompiledTemplate[]> {
   let query = db('normal_behavior_templates').where({ enabled: true });
 
-  if (systemId) {
+  if (lockForSystems) {
+    if (!db.isTransaction) throw new Error('Normal rule locks require a transaction');
+    query = query.andWhere(q => q.whereNull('system_id').orWhereIn('system_id', lockForSystems))
+      .orderBy('id').forShare();
+  } else if (systemId) {
     query = query.andWhere(function () {
       this.whereNull('system_id').orWhere('system_id', systemId);
     });

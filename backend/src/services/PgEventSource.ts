@@ -7,8 +7,17 @@
  */
 
 import type { Knex } from 'knex';
+import { ACK_LOCK_CLASS, ackKey } from './ackRevision.js';
+import { expireEvents } from '../modules/maintenance/retention.js';
+import { deleteStoredEvents } from './localEventDeletion.js';
 import { getDb } from '../db/index.js';
+import { CRITERIA } from '../types/index.js';
+import { PORT_SECURITY_EVIDENCE_SQL } from '../modules/pipeline/systemScore.js';
+import { NORMAL_MATCH_SQL } from '../modules/pipeline/normalBehavior.js';
+import { EVENT_OR_SKIP_JOIN, NORMAL_SKIP, skipMatch } from '../modules/pipeline/normalSkip.js';
+import { windowOrigins } from './EventSource.js';
 import type {
+  WindowEvidence,
   EventSource,
   LogEvent,
   EventSearchFilters,
@@ -92,6 +101,112 @@ const TRACE_COLUMNS = [
   'events.raw',
 ];
 
+export type AckScope = AckFilters & { groupKey?: string };
+export type AckCount = { count: number; pending_scoring: number; outside_scoring_horizon: number };
+
+/** A single conditional UPDATE scopes both the read and the write. ES ranges
+ * require a transaction-local ack_targets snapshot prepared by EsEventSource. */
+export async function changeStoredAck(db: Knex, scope: AckScope, undo: boolean, es = false): Promise<AckCount> {
+  if (!db.isTransaction) return db.transaction(trx => changeStoredAck(trx,scope,undo,es));
+  const key = ackKey(scope.system_id);
+  // The evidence reader takes the matching shared lock only during local
+  // publication. A rollback, including a failed audit, cancels both changes.
+  await db.raw("SET LOCAL lock_timeout = '2s'");
+  await db.raw('SELECT pg_advisory_xact_lock(?,hashtext(?))',[ACK_LOCK_CLASS,key]);
+  const result = await updateStoredAck(db,scope,undo,es);
+  if (result.count) {
+    await db.raw(`INSERT INTO app_config (key,value) VALUES (?,to_jsonb(gen_random_uuid()))
+                  ON CONFLICT (key) DO UPDATE SET value=excluded.value`,[key]);
+  }
+  return result;
+}
+
+async function updateStoredAck(db: Knex, scope: AckScope, undo: boolean, es: boolean): Promise<AckCount> {
+  if ((es || scope.groupKey !== undefined) && !scope.system_id) throw new Error('Missing ACK system');
+  if (scope.system_id !== undefined && !scope.system_id.trim()) throw new Error('Invalid ACK system');
+  if (scope.groupKey !== undefined && !scope.groupKey.trim()) throw new Error('Invalid ACK group');
+  const table = es ? 'es_event_metadata' : 'events';
+  const id = es ? 'e.es_event_id' : 'e.id::text';
+  const timestamp = es ? 'e.event_timestamp' : 'e.timestamp';
+  const predicates: string[] = [];
+  const values: string[] = [];
+  if (scope.system_id) {
+    predicates.push('e.system_id = ?');
+    values.push(scope.system_id);
+  }
+  if (scope.groupKey) {
+    // Equivalent to the GET's COALESCE(template_id::text, id::text), with
+    // indexable UUID equality and no UUID cast for opaque ES document IDs.
+    const template = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/.test(scope.groupKey) ? 'e.template_id' : 'e.template_id::text';
+    predicates.push(`(${template} = ? OR (e.template_id IS NULL AND ${id} = ?))`);
+    values.push(scope.groupKey, scope.groupKey);
+  } else if (es) {
+    if (!undo) {
+      const inserted = await db.raw(`
+        INSERT INTO es_event_metadata AS e (system_id, es_event_id, event_timestamp, acknowledged_at)
+        SELECT ?, id, stamp, now() FROM ack_targets
+        ON CONFLICT (system_id, es_event_id) DO UPDATE
+        SET acknowledged_at = excluded.acknowledged_at, event_timestamp = COALESCE(e.event_timestamp, excluded.event_timestamp)
+        WHERE e.acknowledged_at IS NULL AND (e.event_timestamp IS NULL OR e.event_timestamp = excluded.event_timestamp)
+      `, [scope.system_id!]);
+      return { count: inserted.rowCount, pending_scoring: 0, outside_scoring_horizon: 0 };
+    }
+    predicates.push('EXISTS (SELECT FROM ack_targets t WHERE t.id=e.es_event_id AND (e.event_timestamp IS NULL OR e.event_timestamp=t.stamp))');
+  } else {
+    predicates.push('e.timestamp <= ?');
+    values.push(scope.to);
+    if (scope.from) {
+      predicates.push('e.timestamp >= ?');
+      values.push(scope.from);
+    }
+  }
+  const where = predicates.join(' AND ');
+  if (!undo) {
+    // Keep the underlying scores visible to show_acknowledged and available
+    // for undo. Scoring and effective maxima exclude acknowledged_at directly.
+    const changed = await db.raw(`UPDATE ${table} e SET acknowledged_at=now()
+      WHERE ${where} AND e.acknowledged_at IS NULL`, values);
+    return { count: changed.rowCount, pending_scoring: 0, outside_scoring_horizon: 0 };
+  }
+
+  // Older ACKs deleted the score rows while leaving scored_at populated.
+  // Those cannot be distinguished from a sparse all-zero score. Put missing
+  // evidence back in the scoring queue without touching shared score IDs.
+  // An exact Mark OK skip already has a known reason. Undo only changes
+  // acknowledgement and must not convert that exclusion to a paid replay.
+  const changed = await db.raw(`
+    WITH changed AS (
+      UPDATE ${table} e SET acknowledged_at=NULL,
+        scored_at=CASE WHEN e.scored_at IS NOT NULL AND EXISTS (
+          SELECT FROM event_scores s WHERE s.event_id=${id}
+            AND (s.score_type='event' OR ${skipMatch('e',es)})
+        ) THEN e.scored_at END
+        ${es && !scope.groupKey ? ', event_timestamp=COALESCE(e.event_timestamp, (SELECT stamp FROM ack_targets WHERE id=e.es_event_id))' : ''}
+      WHERE ${where} AND e.acknowledged_at IS NOT NULL
+      RETURNING e.system_id, e.scored_at, ${timestamp} AS stamp
+    ), pending AS (
+      SELECT system_id, min(stamp) AS lo, max(stamp) AS hi
+      FROM changed WHERE scored_at IS NULL AND system_id IS NOT NULL
+        AND stamp BETWEEN now()-interval '7 days' AND now()
+      GROUP BY system_id
+    ), remember AS (
+      -- Keep one durable range per affected system. A later undo replaces
+      -- the generation even if the previous range happened to be identical.
+      INSERT INTO app_config AS a (key, value)
+      SELECT 'ack-recalc:' || system_id::text, jsonb_build_object(
+        'lo',lo,'hi',hi,'generation',gen_random_uuid(),'due',now())
+      FROM pending ORDER BY system_id
+      ON CONFLICT (key) DO UPDATE SET value = excluded.value || jsonb_build_object(
+        'lo',GREATEST(now()-interval '7 days',LEAST((a.value->>'lo')::timestamptz,(excluded.value->>'lo')::timestamptz)),
+        'hi',GREATEST((a.value->>'hi')::timestamptz,(excluded.value->>'hi')::timestamptz))
+    )
+    SELECT COUNT(*)::int AS count, COUNT(*) FILTER (WHERE scored_at IS NULL)::int AS pending_scoring,
+      COUNT(*) FILTER (WHERE scored_at IS NULL AND (stamp IS NULL OR stamp < now()-interval '7 days' OR stamp > now()))::int AS outside_scoring_horizon
+    FROM changed
+  `, values);
+  return changed.rows[0];
+}
+
 // ── Implementation ───────────────────────────────────────────────
 
 export class PgEventSource implements EventSource {
@@ -112,8 +227,12 @@ export class PgEventSource implements EventSource {
     const rawPage = filters.page ?? 1;
     const page = Number.isFinite(rawPage) && rawPage >= 1 ? Math.floor(rawPage) : 1;
     const rawLimit = filters.limit ?? DEFAULT_LIMIT;
-    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, rawLimit), MAX_LIMIT) : DEFAULT_LIMIT;
+    const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, Math.floor(rawLimit)), MAX_LIMIT) : DEFAULT_LIMIT;
     const offset = (page - 1) * limit;
+    let appliedFrom: string | undefined;
+    // Bound navigation by arrival time, not log time. Late batches can
+    // contain backdated entries. This is not an MVCC snapshot across calls.
+    const through = filters.received_through ?? (filters.include_total === false ? new Date().toISOString() : undefined);
     const parsedFrom = from && !isNaN(Date.parse(from)) ? from : undefined;
     const parsedTo = to && !isNaN(Date.parse(to)) ? to : undefined;
 
@@ -121,10 +240,10 @@ export class PgEventSource implements EventSource {
     const sortDirection = filters.sort_dir === 'asc' ? 'asc' : 'desc';
 
     // Build base query
-    const baseQuery = this.db('events')
-      .join('monitored_systems', 'events.system_id', 'monitored_systems.id');
+    const baseQuery = this.db('events');
 
     if (system_id) baseQuery.where('events.system_id', system_id);
+    if (through) baseQuery.where('events.received_at', '<=', through);
 
     if (severity) {
       const severities = severity.split(',').map(s => s.trim().toLowerCase()).filter(s => s.length > 0);
@@ -182,10 +301,10 @@ export class PgEventSource implements EventSource {
 
         // Keep unbounded substring scans from traversing very old partitions.
         if (!parsedFrom && !parsedTo) {
-          const lookbackFrom = new Date(
+          appliedFrom = new Date(
             Date.now() - CONTAINS_DEFAULT_LOOKBACK_DAYS * 24 * 60 * 60 * 1000,
           ).toISOString();
-          baseQuery.where('events.timestamp', '>=', lookbackFrom);
+          baseQuery.where('events.timestamp', '>=', appliedFrom);
         }
 
         baseQuery.where('events.message', 'ILIKE', `%${escapeLike(trimmed)}%`);
@@ -197,53 +316,67 @@ export class PgEventSource implements EventSource {
       }
     }
 
-    // Count total
-    const countResult = await baseQuery.clone().clearSelect().clearOrder()
-      .count('events.id as total').first();
-    const total = Number(countResult?.total ?? 0);
+    const joined = baseQuery.clone().join('monitored_systems', 'events.system_id', 'monitored_systems.id');
 
-    // Fetch page
-    const rows = await baseQuery.clone()
+    // Counting the global feed can scan every partition. A single lookahead
+    // row gives the page and has_more from one statement snapshot instead.
+    let total: number | null = null;
+    if (filters.include_total !== false) {
+      const countResult = await joined.clone().clearSelect().clearOrder()
+        .count('events.id as total').first();
+      total = Number(countResult?.total ?? 0);
+    }
+
+    // Each system can contribute at most offset + take rows to that same
+    // prefix of the global order. Probe the existing (system_id, timestamp)
+    // indexes instead of sorting every partition. Keep selective searches and
+    // deep pages on the ordinary plan so sparse matches don't force long walks.
+    const take = total === null ? limit + 1 : limit;
+    const browse = sortColumn === 'timestamp' && !system_id && offset + take <= 1001
+      && !q?.trim() && !severity && !host && !source_ip && !program && !service && !trace_id;
+    const query = browse
+      ? this.db('monitored_systems').joinRaw('CROSS JOIN LATERAL (?) AS events', [
+        baseQuery.clone().select('events.*').whereRaw('events.system_id = monitored_systems.id')
+          .orderBy('events.timestamp', sortDirection).orderBy('events.id', 'asc').limit(offset + take),
+      ])
+      : joined;
+    const rows = await query
       .select(...SEARCH_COLUMNS)
       .orderBy(`events.${sortColumn}`, sortDirection)
       .orderBy('events.id', 'asc')
-      .limit(limit)
+      .limit(take)
       .offset(offset);
 
     return {
-      events: rows.map(normaliseRow),
+      events: rows.slice(0, limit).map(normaliseRow),
       total,
+      ...(through ? { received_through: through } : {}),
+      ...(appliedFrom ? { applied_from: appliedFrom } : {}),
       page,
       limit,
-      has_more: offset + limit < total,
+      has_more: total === null ? rows.length > limit : offset + limit < total,
     };
   }
 
   async getFacets(systemId: string | undefined, days: number): Promise<EventFacets> {
     const since = new Date(Date.now() - days * 24 * 60 * 60 * 1000).toISOString();
 
-    const baseWhere = (col: string) => {
-      const q = this.db('events')
-        .where('events.timestamp', '>=', since)
-        .whereNotNull(col)
-        .where(col, '!=', '');
-      if (systemId) q.where('events.system_id', systemId);
-      return q;
-    };
-
-    const [severities, hosts, sourceIps, programs] = await Promise.all([
-      baseWhere('events.severity').distinct('events.severity as value').orderBy('value').limit(FACET_LIMIT),
-      baseWhere('events.host').distinct('events.host as value').orderBy('value').limit(FACET_LIMIT),
-      baseWhere('events.source_ip').distinct('events.source_ip as value').orderBy('value').limit(FACET_LIMIT),
-      baseWhere('events.program').distinct('events.program as value').orderBy('value').limit(FACET_LIMIT),
-    ]);
-
-    return {
-      severities: severities.map((r: any) => r.value),
-      hosts: hosts.map((r: any) => r.value),
-      source_ips: sourceIps.map((r: any) => r.value),
-      programs: programs.map((r: any) => r.value),
-    };
+    // One traversal of the selected partitions instead of four simultaneous
+    // DISTINCT queries. Grouping sets yield independent value lists, never a
+    // cross-product. Keep the existing server collation and limit per column.
+    const values = (col: 'severity' | 'host' | 'source_ip' | 'program') =>
+      `ARRAY(SELECT ${col}::text FROM buckets WHERE ${col} IS NOT NULL AND ${col} <> ''
+             ORDER BY buckets.${col} LIMIT ${FACET_LIMIT})`;
+    const result = await this.db.raw(`
+      WITH buckets AS MATERIALIZED (
+        SELECT severity, host, source_ip, program FROM events
+        WHERE "timestamp" >= ? ${systemId ? 'AND system_id = ?' : ''}
+        GROUP BY GROUPING SETS (severity, host, source_ip, program)
+      )
+      SELECT ${values('severity')} AS severities, ${values('host')} AS hosts,
+             ${values('source_ip')} AS source_ips, ${values('program')} AS programs
+    `, systemId ? [since, systemId] : [since]);
+    return result.rows[0];
   }
 
   async traceEvents(
@@ -325,27 +458,69 @@ export class PgEventSource implements EventSource {
 
   // ── AI pipeline ────────────────────────────────────────────
 
-  async getUnscoredEvents(
-    systemId: string | undefined,
-    limit: number,
-  ): Promise<LogEvent[]> {
-    // Use scored_at column instead of expensive LEFT JOIN with event_scores.
-    // 7-day lookback matches the dashboard score window and quota-poison repair.
-    const recentCutoff = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
-
-    let query = this.db('events')
+  private pendingEvents(recentCutoff: string, now: number) {
+    return this.db('events')
       .whereNull('scored_at')
       .whereNull('acknowledged_at')
       .where('timestamp', '>=', recentCutoff)
-      .select('id', 'system_id', 'message', 'severity', 'host', 'program', 'log_source_id')
-      .orderBy('timestamp', 'desc')
-      .limit(limit);
+      .where('timestamp', '<=', new Date(now).toISOString())
+      .select('id', 'system_id', 'message', 'severity', 'host', 'program', 'service', 'source_ip', 'log_source_id',
+        'facility', 'connector_id', 'received_at', this.db.raw('"timestamp"::text AS "timestamp"'),
+        this.db.raw(`(received_at >= "timestamp" AND received_at < "timestamp" + interval '15 seconds') AS access_on_time`));
+  }
 
-    if (systemId) {
-      query = query.where('system_id', systemId);
+  // One small page across all local systems. Once an unknown template is
+  // linked, only the regular scorer should see it again. Exclude retained PG
+  // rows for systems now configured to read Elasticsearch.
+  async getIdleCandidates(limit: number, systemId?: string): Promise<LogEvent[]> {
+    if (!Number.isInteger(limit) || limit < 1) return [];
+    const now = Date.now();
+    const query = this.pendingEvents(new Date(now - 15 * 60_000).toISOString(), now)
+      .whereNull('template_id')
+      .whereIn('system_id', this.db('monitored_systems').select('id').where('event_source', 'postgresql'));
+    if (systemId) query.where('system_id', systemId);
+    return query.orderBy('events.timestamp', 'asc').orderBy('id', 'asc').limit(Math.min(2000, limit));
+  }
+
+  async getUnscoredEvents(
+    systemId: string | undefined,
+    limit: number,
+    liveFrom?: string,
+    deferredTemplates?: readonly string[],
+  ): Promise<LogEvent[]> {
+    if (!Number.isInteger(limit) || limit <= 0) return [];
+    const now = Date.now();
+    const recentCutoff = new Date(now - 7 * 86_400_000).toISOString();
+    const query = this.pendingEvents(recentCutoff, now);
+    if (systemId) query.where('system_id', systemId);
+
+    // Apply before all three LIMITs. Keep unlinked arrivals eligible and
+    // check the template again after assignment in the scoring worker.
+    if (deferredTemplates?.length) {
+      query.where(q => q.whereNull('template_id').orWhereNotIn('template_id', [...deferredTemplates]));
     }
 
-    return query;
+    // Bounded index walks in opposite directions. In small queues the
+    // ranges overlap. Only collapse identical partition keys. Reused UUIDs
+    // at different timestamps must reach the scoring ownership check.
+    const reserve = Math.max(1, Math.floor(limit / 4));
+    const oldest = await query.clone().orderBy('events.timestamp', 'asc').orderBy('id', 'asc').limit(reserve);
+    if (oldest.length < reserve || limit === 1) return oldest;
+    const newest = await query.clone().orderBy('events.timestamp', 'desc').orderBy('id', 'desc').limit(limit - reserve);
+    const key = (row: {id: string; timestamp: string}) => row.id + '/' + row.timestamp;
+    // A long queue can strand the last unfinished records of a closed
+    // window between the oldest and newest pages. Give these first turn.
+    const due = liveFrom && systemId && limit >= 4 && oldest.length + newest.length === limit
+      ? await query.clone().where('events.timestamp', '>=', liveFrom)
+        .orderBy('events.timestamp','asc').orderBy('id','asc').limit(reserve)
+      : [];
+    const seen = new Set<string>();
+    return [...due, ...oldest, ...newest].filter(row => {
+      const id = key(row);
+      if (seen.has(id)) return false;
+      seen.add(id);
+      return true;
+    }).slice(0,limit);
   }
 
   async getEventsInTimeRange(
@@ -358,13 +533,115 @@ export class PgEventSource implements EventSource {
       .where({ system_id: systemId })
       .where('timestamp', '>=', fromTs)
       .where('timestamp', '<', toTs)
-      .select('id', 'message', 'severity', 'template_id', 'acknowledged_at', 'scored_at')
-      .orderBy('timestamp', 'asc');
+      .select('id', 'system_id', 'timestamp', 'host', 'program', 'message', 'severity', 'template_id', 'acknowledged_at', 'scored_at')
+      .orderBy('timestamp', 'asc')
+      .orderBy('id', 'asc');
 
     if (opts?.limit) query = query.limit(opts.limit);
     if (opts?.excludeAcknowledged) query = query.whereNull('acknowledged_at');
 
     return query;
+  }
+
+  /**
+   * Compute one snapshot for the entire interval. Keep messages out of the
+   * aggregate and sort. Only the selected representatives need their text.
+   */
+  async getWindowEvidence(
+    systemId: string,
+    fromTs: string,
+    toTs: string,
+    opts: { limit: number; excludeAcknowledged: boolean; filterNormal: boolean },
+  ): Promise<WindowEvidence> {
+    // Limit the rule scan to this system once per report. Keep it inside
+    // the evidence statement so every match uses the same PG snapshot.
+    const ruleSet = opts.filterNormal ? `applicable AS MATERIALIZED (
+      SELECT program_pattern, host_pattern, pattern_regex FROM normal_behavior_templates
+      WHERE enabled AND (system_id IS NULL OR system_id = ?)
+    ),` : '';
+    const normalFilter = opts.filterNormal
+      ? `AND NOT EXISTS (SELECT 1 FROM applicable n WHERE ${NORMAL_MATCH_SQL})` : '';
+    const scores = CRITERIA.map(({ id, slug }) =>
+      `COALESCE(MAX(s.score) FILTER (WHERE s.criterion_id = ${id}), 0) AS ${slug}`).join(', ');
+    const maxima = CRITERIA.map(({ slug }) =>
+      `COALESCE(MAX(${slug}) FILTER (WHERE NOT ack AND NOT omitted), 0) AS peak_${slug}`).join(', ');
+    // Reserve one positive witness per criterion before filling by global risk.
+    // The six top-1 reads operate on narrow, deduplicated rows only. One event
+    // can cover several criteria without spending several slots or adding counts.
+    const priority = 'risk DESC, confirmed DESC, timestamp, id';
+    const nominees = CRITERIA.map(({ slug }) =>
+      `(SELECT id, timestamp FROM representatives WHERE NOT ack AND ${slug} > 0
+        ORDER BY ${slug} DESC, ${priority} LIMIT 1)`).join(' UNION ALL ');
+    const { rows } = await this.db.raw(`
+      WITH ${ruleSet} per_event AS (
+        SELECT e.id, e.timestamp, COALESCE(e.template_id, e.id) AS group_id,
+               e.acknowledged_at IS NOT NULL AS ack, e.scored_at IS NULL AS pending,
+               BOOL_OR(s.score_type='${NORMAL_SKIP}') IS TRUE AS omitted,
+               BOOL_AND(COALESCE(e.severity IN ('debug','info','informational','notice','normal'), false)) AS routine,
+               BOOL_OR(${PORT_SECURITY_EVIDENCE_SQL}) AS confirmed,
+               COALESCE(MAX(s.score), 0) AS risk, ${scores}
+        FROM events e
+        LEFT JOIN event_scores s ON ${EVENT_OR_SKIP_JOIN}
+        WHERE e.system_id = ? AND e.timestamp >= ? AND e.timestamp < ?
+          ${opts.excludeAcknowledged ? 'AND e.acknowledged_at IS NULL' : ''}
+          ${normalFilter}
+        GROUP BY e.id, e.timestamp, e.template_id, e.acknowledged_at, e.scored_at
+      ), totals AS (
+        SELECT BOOL_AND(routine) FILTER (WHERE NOT ack AND NOT omitted) AS routine_levels,
+               BOOL_OR(confirmed) FILTER (WHERE NOT omitted) AS confirmed_security,
+               COUNT(*) FILTER (WHERE NOT ack AND NOT omitted) AS active,
+               COUNT(*) FILTER (WHERE NOT ack AND omitted) AS unassessed,
+               COUNT(*) FILTER (WHERE NOT ack AND pending) AS pending_count, ${maxima}
+        FROM per_event
+      ), ranked AS (
+        SELECT p.*, COUNT(*) OVER (PARTITION BY group_id, ack) AS occurrences,
+               MAX(timestamp) OVER (PARTITION BY group_id, ack) AS last_timestamp,
+               ROW_NUMBER() OVER (
+                 PARTITION BY group_id, ack ORDER BY ${priority}
+               ) AS position
+        FROM per_event p WHERE NOT p.omitted
+      ), representatives AS MATERIALIZED (
+        SELECT * FROM ranked
+        WHERE position = 1 AND (SELECT pending_count = 0 AND active > 0 FROM totals)
+      ), nominees AS (
+        ${nominees}
+      ), examples AS (
+        SELECT * FROM representatives
+        ORDER BY ack, ((id, timestamp) IN (SELECT id, timestamp FROM nominees)) DESC, ${priority} LIMIT ?
+      )
+      SELECT t.*, x.*, detail.message, detail.severity, detail.host, detail.program,
+             detail.source_ip, detail.log_source_id, detail.connector_id, detail.service
+      FROM totals t LEFT JOIN examples x ON true
+      -- Unqualified optional fields bind to the inner event columns when
+      -- present, otherwise to these NULL defaults in minimal schema fixtures.
+      CROSS JOIN (SELECT NULL::text AS host, NULL::text AS program,
+                  NULL::text AS source_ip, NULL::text AS log_source_id, NULL::text AS connector_id,
+                  NULL::text AS service) defaults
+      LEFT JOIN LATERAL (
+        SELECT e.message, e.severity, host, program, source_ip, log_source_id, connector_id, service FROM events e
+        WHERE e.id = x.id AND e.timestamp = x.timestamp AND e.system_id = ?
+      ) detail ON true
+      ORDER BY x.timestamp, x.id
+    `, [...(opts.filterNormal ? [systemId] : []), systemId, fromTs, toTs, opts.limit, systemId]);
+    const readScores = (row: Record<string, unknown>, prefix: string) =>
+      Object.fromEntries(CRITERIA.map(({ slug }) => [slug, Number(row[prefix + slug])]));
+    const origin = windowOrigins();
+    return {
+      active: Number(rows[0].active),
+      unassessed: Number(rows[0].unassessed),
+      confirmedPortSecurity: rows[0].confirmed_security === true,
+      allRoutineLevels: rows[0].routine_levels === true,
+      pending: Number(rows[0].pending_count),
+      maxima: readScores(rows[0], 'peak_'),
+      examples: rows.filter((row: any) => row.id != null).map((row: any) => ({
+        id: row.id, message: row.message, severity: row.severity ?? undefined,
+        timestamp: new Date(row.timestamp).toISOString(),
+        lastTimestamp: new Date(row.last_timestamp).toISOString(),
+        host: row.host ?? undefined, program: row.program ?? undefined, originIndex: origin(row),
+        ...(row.log_source_id ? { sourceId: row.log_source_id } : {}),
+        acknowledged: row.ack, count: Number(row.occurrences), scores: readScores(row, ''),
+      })),
+    };
   }
 
   async countEventsInTimeRange(
@@ -384,130 +661,21 @@ export class PgEventSource implements EventSource {
   // ── Acknowledgment ─────────────────────────────────────────
 
   async acknowledgeEvents(filters: AckFilters): Promise<number> {
-    const BATCH_SIZE = 5000;
-    let totalAcked = 0;
-    const ackTs = new Date().toISOString();
-
-    // Count first
-    let countQ = this.db('events').whereNull('acknowledged_at').where('timestamp', '<=', filters.to);
-    if (filters.from) countQ = countQ.where('timestamp', '>=', filters.from);
-    if (filters.system_id) countQ = countQ.where('system_id', filters.system_id);
-    const countResult = await countQ.count('id as cnt').first();
-    const total = Number(countResult?.cnt ?? 0);
-
-    if (total === 0) return 0;
-
-    while (totalAcked < total) {
-      let batchQ = this.db('events').whereNull('acknowledged_at').where('timestamp', '<=', filters.to);
-      if (filters.from) batchQ = batchQ.where('timestamp', '>=', filters.from);
-      if (filters.system_id) batchQ = batchQ.where('system_id', filters.system_id);
-
-      const ids = await batchQ.select('id').limit(BATCH_SIZE);
-      if (ids.length === 0) break;
-
-      const idStrings = ids.map((r: any) => r.id);
-
-      await this.db('events')
-        .whereIn('id', idStrings)
-        .update({ acknowledged_at: ackTs });
-
-      // Delete event_scores for acknowledged events so they no longer
-      // contribute to effective scores or appear in drill-downs.
-      // On unacknowledge the pipeline will re-score them automatically.
-      await this.db('event_scores')
-        .whereIn('event_id', idStrings.map(String))
-        .del();
-
-      totalAcked += ids.length;
-    }
-
-    return totalAcked;
+    return (await changeStoredAck(this.db, filters, false)).count;
   }
 
   async unacknowledgeEvents(filters: AckFilters): Promise<number> {
-    // Collect IDs of events being un-acknowledged so we can delete
-    // their (now-stale zeroed) scores and let the pipeline re-score them.
-    let idQuery = this.db('events')
-      .whereNotNull('acknowledged_at')
-      .where('timestamp', '<=', filters.to);
-    if (filters.from) idQuery = idQuery.where('timestamp', '>=', filters.from);
-    if (filters.system_id) idQuery = idQuery.where('system_id', filters.system_id);
-
-    const rows = await idQuery.select('id');
-    if (rows.length === 0) return 0;
-
-    const idStrings = rows.map((r: any) => String(r.id));
-
-    // Clear acknowledged_at and scored_at so the pipeline re-scores these events
-    let updateQ = this.db('events')
-      .whereNotNull('acknowledged_at')
-      .where('timestamp', '<=', filters.to);
-    if (filters.from) updateQ = updateQ.where('timestamp', '>=', filters.from);
-    if (filters.system_id) updateQ = updateQ.where('system_id', filters.system_id);
-    const count = await updateQ.update({ acknowledged_at: null, scored_at: null });
-
-    // Delete existing scores so the scoring pipeline re-scores these events
-    const CHUNK = 5000;
-    for (let i = 0; i < idStrings.length; i += CHUNK) {
-      await this.db('event_scores')
-        .whereIn('event_id', idStrings.slice(i, i + CHUNK))
-        .del();
-    }
-
-    return count;
+    return (await changeStoredAck(this.db, filters, true)).count;
   }
 
   // ── Maintenance & admin ────────────────────────────────────
 
   async deleteOldEvents(systemId: string, cutoffIso: string): Promise<BulkDeleteResult> {
-    // Step 1: Bulk delete scores
-    const scoreResult = await this.db.raw(
-      `DELETE FROM event_scores WHERE event_id IN (
-        SELECT id::text FROM events WHERE system_id = ? AND "timestamp" < ?
-      )`,
-      [systemId, cutoffIso],
-    );
-    const deletedScores = scoreResult.rowCount ?? 0;
-
-    // Step 2: Bulk delete events (leverages partition pruning on timestamp)
-    const eventResult = await this.db.raw(
-      `DELETE FROM events WHERE system_id = ? AND "timestamp" < ?`,
-      [systemId, cutoffIso],
-    );
-    const deletedEvents = eventResult.rowCount ?? 0;
-
-    return { deleted_events: deletedEvents, deleted_scores: deletedScores };
+    return expireEvents(this.db, 'postgresql', systemId, cutoffIso);
   }
 
   async bulkDeleteEvents(filters: BulkDeleteFilters): Promise<BulkDeleteResult> {
-    const conditions: string[] = [];
-    const params: any[] = [];
-
-    if (filters.from) { conditions.push(`"timestamp" >= ?`); params.push(filters.from); }
-    if (filters.to) { conditions.push(`"timestamp" <= ?`); params.push(filters.to); }
-    if (filters.system_id) { conditions.push(`system_id = ?`); params.push(filters.system_id); }
-
-    if (conditions.length === 0) {
-      return { deleted_events: 0, deleted_scores: 0 };
-    }
-
-    const where = `WHERE ${conditions.join(' AND ')}`;
-
-    // Step 1: Bulk delete scores via subquery (single SQL)
-    const scoreResult = await this.db.raw(
-      `DELETE FROM event_scores WHERE event_id IN (SELECT id::text FROM events ${where})`,
-      params,
-    );
-    const deletedScores = scoreResult.rowCount ?? 0;
-
-    // Step 2: Bulk delete events (leverages partition pruning on timestamp)
-    const eventResult = await this.db.raw(
-      `DELETE FROM events ${where}`,
-      params,
-    );
-    const deletedEvents = eventResult.rowCount ?? 0;
-
-    return { deleted_events: deletedEvents, deleted_scores: deletedScores };
+    return deleteStoredEvents(this.db, filters);
   }
 
   async totalEventCount(): Promise<number> {
@@ -515,14 +683,4 @@ export class PgEventSource implements EventSource {
     return Number(result?.cnt ?? 0);
   }
 
-  async cascadeDeleteSystem(systemId: string, trx: unknown): Promise<void> {
-    const t = trx as Knex.Transaction;
-
-    // Bulk delete scores via subquery (avoids loading all IDs into memory)
-    await t.raw(
-      `DELETE FROM event_scores WHERE event_id IN (SELECT id::text FROM events WHERE system_id = ?)`,
-      [systemId],
-    );
-    await t('events').where({ system_id: systemId }).del();
-  }
 }

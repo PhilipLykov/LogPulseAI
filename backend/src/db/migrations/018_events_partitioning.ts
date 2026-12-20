@@ -19,19 +19,56 @@ import type { Knex } from 'knex';
  *  - Monthly partitions are created for existing data + 3 months ahead
  *  - A default partition catches any out-of-range timestamps
  */
-export const config = { transaction: false }; // Cannot run in transaction
+// All DDL here uses ordinary transactional PostgreSQL commands. Knex wraps
+// migrations in a transaction. Direct callers must receive the same guarantee.
+export const config = { transaction: true };
+
+// 017 appended source_ip at the end. The partitioned table places it after
+// host. Use the same explicit projection for both upgrade and rollback.
+const eventColumns = `id, system_id, log_source_id, connector_id, received_at, "timestamp",
+  message, severity, host, source_ip, service, facility, program, trace_id, span_id,
+  raw, normalized_hash, external_id, template_id, acknowledged_at`;
+
+async function lockEvents(knex: Knex): Promise<'r' | 'p'> {
+  // A prior nontransactional version could leave a new empty root beside
+  // events_old, or an unfinished rollback beside events_regular. Neither
+  // table is safe to discard or merge automatically.
+  const pending = await knex.raw(`
+    SELECT to_regclass('public.events_old') IS NOT NULL
+        OR to_regclass('public.events_regular') IS NOT NULL AS unfinished
+  `);
+  if (pending.rows[0].unfinished) {
+    throw new Error('Migration 018 incomplete: inspect events_old / events_regular before retrying');
+  }
+  // Lock before counting. Include child tables on rollback to fence direct
+  // leaf inserts too. Refuse a busy database instead of queuing writers.
+  await knex.raw('LOCK TABLE public.events IN ACCESS EXCLUSIVE MODE NOWAIT');
+  const { rows } = await knex.raw(`
+    SELECT relkind, EXISTS (SELECT 1 FROM public.app_config
+      WHERE key='events_partitioned' AND value #>> '{}'='true') AS marked
+    FROM pg_class WHERE oid='public.events'::regclass AND oid='events'::regclass
+  `);
+  const kind = rows[0]?.relkind;
+  if ((kind !== 'r' && kind !== 'p') || (kind === 'p') !== rows[0].marked) {
+    throw new Error('Migration 018 incomplete: check public.events and the events_partitioned flag');
+  }
+  return kind;
+}
+
+async function copyEvents(
+  knex: Knex, from: 'events_old' | 'events', to: 'events' | 'events_regular', expected: string,
+): Promise<void> {
+  const result = await knex.raw(`
+    INSERT INTO public.?? (${eventColumns}) SELECT ${eventColumns} FROM public.??
+  `, [to, from]);
+  if (String(result.rowCount) !== String(expected)) {
+    throw new Error('Migration 018: copied row count does not match the locked source');
+  }
+}
 
 export async function up(knex: Knex): Promise<void> {
-  // ── Guard: check if already partitioned ────────────────────
-  const partCheck = await knex.raw(`
-    SELECT relkind FROM pg_class
-    WHERE relname = 'events' AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public')
-  `);
-  if (partCheck.rows.length > 0 && partCheck.rows[0].relkind === 'p') {
-    // Already a partitioned table — skip
-    console.log('[Migration 018] events table is already partitioned, skipping.');
-    return;
-  }
+  if (!knex.isTransaction) return knex.transaction(up);
+  if (await lockEvents(knex) === 'p') return;
 
   // ── 1. Determine date range for partitions ─────────────────
   const rangeResult = await knex.raw(`
@@ -46,57 +83,26 @@ export async function up(knex: Knex): Promise<void> {
 
   console.log(`[Migration 018] Events table has ${totalRows} rows (${min_ts} to ${max_ts})`);
 
-  // ── 2. Drop FK from event_scores → events ──────────────────
-  //    (Partitioned tables in PG require PK to include partition key,
-  //     so the FK from event_scores(event_id) → events(id) won't work.)
-  try {
-    // Find the FK constraint name dynamically
-    const fkResult = await knex.raw(`
-      SELECT conname FROM pg_constraint
-      WHERE conrelid = 'event_scores'::regclass
-        AND confrelid = 'events'::regclass
-        AND contype = 'f'
-    `);
-    for (const row of fkResult.rows) {
-      await knex.raw(`ALTER TABLE event_scores DROP CONSTRAINT IF EXISTS "${row.conname}"`);
-      console.log(`[Migration 018] Dropped FK constraint: ${row.conname}`);
-    }
-  } catch (err: any) {
-    console.warn(`[Migration 018] Could not drop event_scores FK: ${err.message}`);
-  }
-
-  // ── 3. Drop all indexes on events (they'll be recreated) ───
-  const indexResult = await knex.raw(`
-    SELECT indexname FROM pg_indexes
-    WHERE tablename = 'events' AND schemaname = 'public'
-      AND indexname NOT LIKE 'events_pkey'
-  `);
-  for (const row of indexResult.rows) {
-    await knex.raw(`DROP INDEX IF EXISTS "${row.indexname}"`);
-  }
-
-  // ── 4. Drop all FK constraints FROM events TO other tables ──
-  const eventFks = await knex.raw(`
+  // Foreign keys and the old PK own dependencies. Drop them before indexes.
+  // Never catch a PostgreSQL failure and keep going in an aborted transaction.
+  const scoreFks = await knex.raw(`
     SELECT conname FROM pg_constraint
-    WHERE conrelid = 'events'::regclass AND contype = 'f'
+    WHERE conrelid='event_scores'::regclass AND confrelid='events'::regclass AND contype='f'
   `);
-  for (const row of eventFks.rows) {
-    await knex.raw(`ALTER TABLE events DROP CONSTRAINT IF EXISTS "${row.conname}"`);
-    console.log(`[Migration 018] Dropped events FK: ${row.conname}`);
+  for (const { conname } of scoreFks.rows) {
+    await knex.raw('ALTER TABLE event_scores DROP CONSTRAINT ??', [conname]);
   }
-
-  // ── 5. Drop PK on events ──────────────────────────────────
-  try {
-    await knex.raw(`ALTER TABLE events DROP CONSTRAINT IF EXISTS events_pkey`);
-  } catch {
-    // PK might have a different name
-    const pkResult = await knex.raw(`
-      SELECT conname FROM pg_constraint
-      WHERE conrelid = 'events'::regclass AND contype = 'p'
-    `);
-    for (const row of pkResult.rows) {
-      await knex.raw(`ALTER TABLE events DROP CONSTRAINT IF EXISTS "${row.conname}"`);
-    }
+  const constraints = await knex.raw(`
+    SELECT conname FROM pg_constraint WHERE conrelid='events'::regclass AND contype IN ('p','f')
+  `);
+  for (const { conname } of constraints.rows) {
+    await knex.raw('ALTER TABLE events DROP CONSTRAINT ??', [conname]);
+  }
+  const indexes = await knex.raw(`
+    SELECT indexname FROM pg_indexes WHERE tablename='events' AND schemaname='public'
+  `);
+  for (const { indexname } of indexes.rows) {
+    await knex.raw('DROP INDEX public.??', [indexname]);
   }
 
   // ── 6. Rename old table ───────────────────────────────────
@@ -188,17 +194,7 @@ export async function up(knex: Knex): Promise<void> {
   console.log(`[Migration 018] Created ${partCount} monthly partitions + 1 default`);
 
   // ── 9. Copy data ────────────────────────────────────────────
-  if (totalRows > 0) {
-    console.log(`[Migration 018] Copying ${totalRows} rows from events_old...`);
-
-    // PostgreSQL's partition routing handles inserting into the correct partition automatically
-    await knex.raw(`
-      INSERT INTO events
-      SELECT * FROM events_old
-    `);
-
-    console.log(`[Migration 018] Copied ${totalRows} rows`);
-  }
+  await copyEvents(knex, 'events_old', 'events', total_rows);
 
   // ── 10. Recreate indexes on the partitioned table ──────────
   //     (PostgreSQL auto-creates these on each partition)
@@ -293,15 +289,9 @@ export async function up(knex: Knex): Promise<void> {
 }
 
 export async function down(knex: Knex): Promise<void> {
-  // Check if events is actually partitioned
-  const partCheck = await knex.raw(`
-    SELECT relkind FROM pg_class
-    WHERE relname = 'events' AND relnamespace = (SELECT oid FROM pg_namespace WHERE nspname = 'public')
-  `);
-  if (partCheck.rows.length === 0 || partCheck.rows[0].relkind !== 'p') {
-    console.log('[Migration 018 down] events table is not partitioned, skipping.');
-    return;
-  }
+  if (!knex.isTransaction) return knex.transaction(down);
+  if (await lockEvents(knex) === 'r') return;
+  const count = await knex.raw('SELECT count(*) AS total FROM public.events');
 
   // ── 1. Create regular events table ────────────────────────
   await knex.raw(`
@@ -330,10 +320,10 @@ export async function down(knex: Knex): Promise<void> {
   `);
 
   // ── 2. Copy data ──────────────────────────────────────────
-  await knex.raw(`INSERT INTO events_regular SELECT * FROM events`);
+  await copyEvents(knex, 'events', 'events_regular', count.rows[0].total);
 
   // ── 3. Drop partitioned table (cascades partitions) ───────
-  await knex.raw(`DROP TABLE events CASCADE`);
+  await knex.raw(`DROP TABLE events`);
 
   // ── 4. Rename ─────────────────────────────────────────────
   await knex.raw(`ALTER TABLE events_regular RENAME TO events`);
@@ -355,6 +345,12 @@ export async function down(knex: Knex): Promise<void> {
     ALTER TABLE events
     ADD CONSTRAINT events_template_id_foreign
     FOREIGN KEY (template_id) REFERENCES message_templates(id) ON DELETE SET NULL
+  `);
+
+  await knex.raw(`
+    ALTER TABLE events
+    ADD CONSTRAINT events_connector_id_foreign
+    FOREIGN KEY (connector_id) REFERENCES connectors(id) ON DELETE SET NULL
   `);
 
   // ── 6. Recreate event_scores FK ───────────────────────────

@@ -1,8 +1,11 @@
 import { v4 as uuidv4 } from 'uuid';
+import { createHash } from 'node:crypto';
 import type { Knex } from 'knex';
 import { logger } from '../../config/logger.js';
 import { localTimestamp } from '../../config/index.js';
-import { sendNotification, type AlertPayload } from './channels.js';
+import { alertPercentages, deliveryDelay, sendNotification, TelegramDeliveryError, type AlertPayload } from './channels.js';
+import { loadScorePolicy } from '../pipeline/systemScore.js';
+import { storageExplanation } from './storageEvidence.js';
 import { CRITERIA } from '../../types/index.js';
 
 /** Dashboard base URL — used to build deep-links in notification payloads.
@@ -30,253 +33,541 @@ function buildDashboardLink(systemId: string): string | undefined {
   }
 }
 
+interface Observation {
+  rule_id: string;
+  channel_id: string;
+  system_id: string;
+  criterion_id: number;
+  effective_value: number;
+  max_event_score?: number;
+  meta_score?: number;
+  guarded?: boolean;
+  trigger_config: { criterion_id?: number; min_score?: number };
+  filters: { system_ids?: string[] } | null;
+  notify_only_on_state_change: boolean;
+  throttle_interval_seconds: number | null;
+  send_recovery: boolean;
+  window_end: string;
+  last_firing_at: Date | null;
+  state: 'firing' | 'resolved' | null;
+  silenced: boolean;
+  pending: boolean;
+  observed_at: Date;
+  chat_ref?: string | null;
+  previous_recipient?: string | null;
+}
+
+// One marker per channel. Never copy the token, raw chat or channel configuration
+// into an outbox, log, or history. Keep the first pre-upgrade episode intact.
+function telegramRecipient(channel: string, ref: unknown) {
+  if (typeof ref !== 'string') return;
+  const chat = ref.startsWith('env:') ? process.env[ref.slice(4)] : ref;
+  // An unavailable reference is a transient delivery failure, not a new chat.
+  if (!chat) return;
+  return createHash('sha256').update(channel + ':' + chat).digest('hex');
+}
+
+/** Called with the channel row locked. Preserve watermarks and audit history.
+ * A different chat starts its own episode on the next real observation. */
+export async function resetTelegramRecipient(trx: Knex, channel: string): Promise<void> {
+  const current = await trx('notification_channels').where({id:channel,type:'telegram'}).first('config');
+  if (!current) return;
+  const recipient = telegramRecipient(channel,current.config?.chat_id);
+  await trx.raw(`WITH removed AS (
+    DELETE FROM alert_outbox WHERE channel_id=? RETURNING id
+  ) DELETE FROM app_config m USING removed d WHERE m.key='alert-followup:'||d.id`,[channel]);
+  await trx('alert_state').whereIn('rule_id',
+    trx('notification_rules').where({ channel_id: channel }).select('id'))
+    .update({ state: 'resolved', last_firing_at: null });
+  await trx.raw(`
+    INSERT INTO app_config(key,value)
+    VALUES (?,jsonb_build_object('recipient',?::text,'since',extract(epoch from clock_timestamp())))
+    ON CONFLICT(key) DO UPDATE SET value=excluded.value
+  `, ['alert_recipient:'+channel,recipient ?? 'unavailable']);
+}
+
+// An outstanding attempt is not evidence of delivery. Look up the last receipt
+// only during a pending transition, excluding history from a previous recipient.
+async function lastReceipt(trx: Knex, key: {rule_id:string; system_id:string; criterion_id:number}, channel: string) {
+  return trx('alert_history as h').where({ ...key, channel_id: channel })
+    .whereRaw(`NOT EXISTS (SELECT 1 FROM app_config b WHERE b.key='alert_recipient:'||h.channel_id
+      AND b.value->'since' > to_jsonb(extract(epoch FROM h.created_at)))`)
+    .orderBy('created_at','desc').orderBy('id','desc').first('state','created_at');
+}
+
+// The alias is always supplied by our SQL. Recheck silences on retries, too.
+function silenceSql(alias: 'es' | 'q'): string {
+  return `EXISTS (
+    SELECT 1 FROM silences s
+    WHERE s.enabled AND s.starts_at <= now() AND s.ends_at > now()
+      AND (s.scope @> '{"global":true}'::jsonb OR
+           s.scope->'system_ids' @> jsonb_build_array(${alias}.system_id) OR
+           s.scope->'rule_ids' @> jsonb_build_array(r.id))
+  )`;
+}
+
+/** Decide once per newer observation, even when no notification is warranted. */
+export function decideAlert(row: Observation) {
+  const threshold = row.trigger_config?.min_score ?? 0.75;
+  const target = row.trigger_config?.criterion_id;
+  const systems = row.filters?.system_ids ?? [];
+  if (!Number.isFinite(threshold) || threshold < 0 || threshold > 1 ||
+      (target != null && Number(target) !== row.criterion_id) ||
+      !Array.isArray(systems) || (systems.length && !systems.includes(row.system_id))) return;
+
+  const firing = row.effective_value >= threshold;
+  const announced = row.state === 'firing' && row.last_firing_at !== null;
+  // A change from 0.50 to 0.40 in the contextual score removes the guarded
+  // floor. Retain the existing episode while its very high evidence persists.
+  // No below-threshold opening, repeat message or override for other criteria.
+  if (!firing && announced && row.guarded && threshold <= 0.8 &&
+      (row.criterion_id === 1 || row.criterion_id === 6) &&
+      (row.max_event_score ?? 0) >= Math.fround(0.9) && Math.fround(row.meta_score ?? 0) >= Math.fround(0.4)) {
+    return { state: 'firing' as const, last_firing_at: row.last_firing_at, threshold, enqueue: false };
+  }
+  const cooled = !row.last_firing_at || new Date(row.observed_at).getTime() -
+    new Date(row.last_firing_at).getTime() >= (row.throttle_interval_seconds ?? 0) * 1000;
+  const repeat = !row.notify_only_on_state_change && !row.pending && cooled;
+  // Silence blocks delivery. Retain a recovery owed to a previously queued
+  // opening even if no more measurements arrive after the silence expires.
+  const enqueue = firing ? !row.silenced && (!announced || repeat) : announced && row.send_recovery;
+
+  // An opening muted by a silence is eligible on the first still-high observation after it ends.
+  // A low resets the episode whether or not the operator requested a recovery message.
+  return {
+    state: firing ? 'firing' as const : 'resolved' as const,
+    last_firing_at: firing ? (enqueue ? row.observed_at : row.last_firing_at) : null,
+    threshold,
+    enqueue,
+  };
+}
+
 /**
- * Alert evaluation loop.
- *
- * For each enabled rule:
- * 1. Find (system, criterion) pairs meeting the trigger condition.
- * 2. Check silences — skip if active.
- * 3. Check state: is this a new firing, repeat, or resolution?
- * 4. Apply throttle: skip if within throttle_interval_seconds.
- * 5. Send notification (firing or resolved).
- * 6. Write alert_history.
- *
- * IMPORTANT: windowId is required. Without it, all historical effective scores
- * would trigger alerts, causing runaway spam.
+ * Advance the watermark and enqueue atomically. Serialize only observations of the
+ * same system (including the first observation, which has no alert_state row yet).
+ * Keep all outbound HTTP outside the lock and outside the database transaction.
  */
 export async function evaluateAlerts(db: Knex, windowId: string): Promise<number> {
-  if (!windowId) {
-    logger.warn(`[${localTimestamp()}] evaluateAlerts called without windowId, skipping.`);
-    return 0;
-  }
+  if (!windowId) return 0;
 
-  let sent = 0;
+  const queued = await db.transaction(async (trx) => {
+    const owner = await trx('windows as w')
+      .join('monitored_systems as m', 'm.id', 'w.system_id')
+      .where('w.id', windowId)
+      .forNoKeyUpdate('m')
+      .first('m.id');
+    if (!owner) return false;
 
-  // Pre-fetch active silences once to avoid N+1 queries per firing pair
-  const activeSilences = await loadActiveSilences(db);
+    // Compare timestamps in PostgreSQL to retain microsecond precision. A missing
+    // criterion, invalid score or different owner never constitutes a recovery.
+    const { rows } = await trx.raw<{ rows: Observation[] }>(`
+      SELECT r.id AS rule_id, r.channel_id, r.trigger_config, r.filters,
+             r.notify_only_on_state_change, r.throttle_interval_seconds,
+             r.send_recovery AND r.enabled AND c.enabled AS send_recovery,
+             CASE WHEN c.type='telegram' THEN c.config->>'chat_id' END AS chat_ref,
+             binding.value->>'recipient' AS previous_recipient,
+             es.system_id, es.criterion_id, es.effective_value, es.max_event_score, es.meta_score,
+             w.to_ts::text AS window_end, now() AS observed_at,
+             a.state, a.last_firing_at, (NOT r.enabled OR NOT c.enabled OR ${silenceSql('es')}) AS silenced,
+             EXISTS (SELECT 1 FROM alert_outbox q WHERE q.rule_id = r.id
+                     AND q.system_id = es.system_id AND q.criterion_id = es.criterion_id) AS pending
+      FROM windows w
+      JOIN effective_scores es ON es.window_id = w.id AND es.system_id = w.system_id
+      CROSS JOIN notification_rules r
+      JOIN notification_channels c ON c.id = r.channel_id
+      LEFT JOIN app_config binding ON binding.key='alert_recipient:'||c.id
+      LEFT JOIN alert_state a ON a.rule_id = r.id AND a.system_id = es.system_id
+                             AND a.criterion_id = es.criterion_id
+      WHERE w.id = ? AND w.system_id = ? AND r.trigger_type = 'threshold'
+        AND ((r.enabled AND c.enabled) OR (a.state='firing' AND EXISTS (
+          SELECT 1 FROM alert_outbox q WHERE q.rule_id=r.id AND q.system_id=es.system_id
+            AND q.criterion_id=es.criterion_id)))
+        AND es.effective_value BETWEEN 0 AND 1
+        AND (a.observed_until IS NULL OR a.observed_until < w.to_ts)
+      ORDER BY r.id, es.criterion_id FOR SHARE OF r,c
+    `, [windowId, owner.id]);
 
-  const rules = await db('notification_rules')
-    .where('notification_rules.enabled', true)
-    .join('notification_channels', 'notification_rules.channel_id', 'notification_channels.id')
-    .where('notification_channels.enabled', true)
-    .select(
-      'notification_rules.*',
-      'notification_channels.type as channel_type',
-      'notification_channels.config as channel_config',
-      'notification_channels.name as channel_name',
-    );
-
-  for (const rule of rules) {
-    try {
-      if (rule.trigger_type !== 'threshold') continue; // schedule rules handled elsewhere
-
-      const triggerConfig = typeof rule.trigger_config === 'string'
-        ? JSON.parse(rule.trigger_config)
-        : rule.trigger_config;
-
-      const filters = rule.filters
-        ? (typeof rule.filters === 'string' ? JSON.parse(rule.filters) : rule.filters)
-        : {};
-
-      const channelConfig = typeof rule.channel_config === 'string'
-        ? JSON.parse(rule.channel_config)
-        : rule.channel_config;
-
-      const minScore = triggerConfig.min_score ?? 0.75;
-      const criterionId = triggerConfig.criterion_id;
-      const systemIds: string[] = filters.system_ids ?? [];
-
-      // Get effective scores for this window that exceed threshold
-      let query = db('effective_scores')
-        .where('effective_value', '>=', minScore)
-        .where('window_id', windowId);
-
-      if (criterionId) {
-        query = query.where('criterion_id', criterionId);
-      }
-
-      if (systemIds.length > 0) {
-        query = query.whereIn('system_id', systemIds);
-      }
-
-      const firingPairs = await query.select('system_id', 'criterion_id', 'effective_value', 'window_id');
-
-      // Track which (system, criterion) pairs are currently firing
-      const firingSet = new Set(firingPairs.map((p: any) => `${p.system_id}:${p.criterion_id}`));
-
-      // Process firings
-      for (const pair of firingPairs) {
-        // Check silence
-        if (checkSilenced(activeSilences, rule.id, pair.system_id)) continue;
-
-        // Check last alert state
-        const lastAlert = await db('alert_history')
-          .where({ rule_id: rule.id, system_id: pair.system_id, criterion_id: pair.criterion_id })
-          .orderBy('created_at', 'desc')
-          .first();
-
-        const wasFiring = lastAlert?.state === 'firing';
-
-        // State-change-only mode
-        if (rule.notify_only_on_state_change && wasFiring) continue;
-
-        // Throttle check
-        if (wasFiring && rule.throttle_interval_seconds) {
-          const throttleMs = rule.throttle_interval_seconds * 1000;
-          const lastAt = new Date(lastAlert.created_at).getTime();
-          if (Date.now() - lastAt < throttleMs) continue;
+    if (!rows.length) return false;
+    const guarded = (await loadScorePolicy(trx)).mode === 'guarded';
+    const updates = [];
+    const deliveries = [];
+    const bound = new Set<string>();
+    for (const row of rows) {
+      const key = { rule_id: row.rule_id, system_id: row.system_id, criterion_id: row.criterion_id };
+      const recipient = telegramRecipient(row.channel_id,row.chat_ref);
+      if (recipient && recipient !== row.previous_recipient) {
+        if (!bound.has(row.channel_id)) {
+          if (row.previous_recipient) await resetTelegramRecipient(trx, row.channel_id);
+          else await trx('app_config').insert({key:'alert_recipient:'+row.channel_id,
+            value:{recipient}}).onConflict('key').ignore();
+          bound.add(row.channel_id);
         }
-
-        // Build payload
-        const system = await db('monitored_systems').where({ id: pair.system_id }).first();
-        const criterion = CRITERIA.find((c) => c.id === Number(pair.criterion_id));
-        const severity = scoreSeverity(pair.effective_value);
-
-        const scorePct = (pair.effective_value * 100).toFixed(0);
-        const thresholdPct = (minScore * 100).toFixed(0);
-
-        const payload: AlertPayload = {
-          title: `[${severity.toUpperCase()}] ${criterion?.name ?? 'Score'} alert — ${system?.name ?? 'Unknown'}`,
-          body: `${criterion?.name ?? 'Score'} score reached ${scorePct}% (threshold: ${thresholdPct}%) for system "${system?.name ?? 'Unknown'}".`,
-          severity,
-          variant: 'firing',
-          link: buildDashboardLink(pair.system_id),
-          system_name: system?.name,
-          criterion: criterion?.name,
-        };
-
-        // Send
-        try {
-          await sendNotification(rule.channel_type, { type: rule.channel_type, ...channelConfig }, payload);
-          sent++;
-        } catch {
-          // Already logged by sendNotification
-          continue;
+        if (row.previous_recipient) {
+          row.state='resolved';
+          row.last_firing_at=null;
+          row.pending=false;
         }
-
-        // Write history
-        await db('alert_history').insert({
-          id: uuidv4(),
-          rule_id: rule.id,
-          channel_id: rule.channel_id,
-          system_id: pair.system_id,
-          window_id: pair.window_id,
-          criterion_id: pair.criterion_id,
-          state: 'firing',
-          severity,
+      }
+      let retain = guarded;
+      let unconfirmed = false;
+      if (row.pending && row.state === 'firing') {
+        const receipt = await lastReceipt(trx,key,row.channel_id);
+        if (!row.last_firing_at && receipt?.state === 'firing') {
+          // The timer may not have reconciled a muted low followed by a
+          // muted high. Never remove an attempted or in-flight transition.
+          const cancelled = await trx('alert_outbox as q').where(key)
+            .where({state:'resolved',attempts:0})
+            .whereRaw(`NOT EXISTS (SELECT 1 FROM alert_outbox peer
+              WHERE peer.rule_id=q.rule_id AND peer.system_id=q.system_id
+                AND peer.criterion_id=q.criterion_id AND peer.id<>q.id)`).del();
+          if (cancelled) row.last_firing_at = receipt.created_at;
+        }
+        if (receipt?.state !== 'firing') {
+          retain=false;
+          unconfirmed = !!row.last_firing_at;
+        }
+      }
+      const next = decideAlert({ ...row, guarded: retain });
+      if (!next) continue;
+      if (unconfirmed && !row.silenced && next.state==='firing' && !next.enqueue) {
+        // A retry still owns the original idempotency key. Remember just the
+        // latest eligible window in case ACK later invalidates that opening.
+        // A watermark alone cannot tell us if this high was muted.
+        await trx.raw(`
+          INSERT INTO app_config(key,value)
+          SELECT 'alert-followup:'||q.id,to_jsonb(?::uuid)
+          FROM alert_outbox q
+          WHERE q.rule_id=? AND q.system_id=? AND q.criterion_id=? AND q.channel_id=?
+            AND q.state='firing' AND q.threshold=? AND q.window_end<?::timestamptz
+            AND NOT EXISTS (SELECT FROM alert_outbox peer
+              WHERE peer.rule_id=q.rule_id AND peer.system_id=q.system_id
+                AND peer.criterion_id=q.criterion_id AND peer.id<>q.id)
+          ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        `,[windowId,row.rule_id,row.system_id,row.criterion_id,row.channel_id,next.threshold,row.window_end]);
+      }
+      updates.push({ ...key, observed_until: row.window_end, state: next.state, last_firing_at: next.last_firing_at });
+      if (next.enqueue) {
+        deliveries.push({
+          ...key, id: uuidv4(), channel_id: row.channel_id, window_id: windowId, window_end: row.window_end,
+          state: next.state, score: row.effective_value, threshold: next.threshold,
         });
       }
-
-      // Process resolutions
-      if (rule.send_recovery) {
-        // Find previously firing (system, criterion) pairs for this rule.
-        // Check the most recent alert state for each pair.
-        const previousFirings = await db('alert_history')
-          .where({ rule_id: rule.id })
-          .groupBy('system_id', 'criterion_id')
-          .select(
-            'system_id',
-            'criterion_id',
-            db.raw('MAX(created_at) as last_at'),
-          );
-
-        for (const prev of previousFirings) {
-          const key = `${prev.system_id}:${prev.criterion_id}`;
-
-          // Skip if this pair is still firing in the current window
-          if (firingSet.has(key)) continue;
-
-          // Get actual last state (the group only gives us the latest timestamp)
-          const lastState = await db('alert_history')
-            .where({ rule_id: rule.id, system_id: prev.system_id, criterion_id: prev.criterion_id })
-            .orderBy('created_at', 'desc')
-            .first();
-
-          // Only send resolution if the last state was 'firing'
-          if (lastState?.state !== 'firing') continue;
-
-          if (checkSilenced(activeSilences, rule.id, prev.system_id)) continue;
-
-          const system = await db('monitored_systems').where({ id: prev.system_id }).first();
-          const criterion = CRITERIA.find((c) => c.id === Number(prev.criterion_id));
-
-          const thresholdPct = (minScore * 100).toFixed(0);
-
-          const payload: AlertPayload = {
-            title: `[RESOLVED] ${criterion?.name ?? 'Score'} — ${system?.name ?? 'Unknown'}`,
-            body: `${criterion?.name ?? 'Score'} score has dropped below ${thresholdPct}% threshold for system "${system?.name ?? 'Unknown'}". Situation appears to have improved.`,
-            severity: 'resolved',
-            variant: 'resolved',
-            link: buildDashboardLink(prev.system_id),
-            system_name: system?.name,
-            criterion: criterion?.name,
-          };
-
-          try {
-            await sendNotification(rule.channel_type, { type: rule.channel_type, ...channelConfig }, payload);
-            sent++;
-          } catch {
-            continue;
-          }
-
-          await db('alert_history').insert({
-            id: uuidv4(),
-            rule_id: rule.id,
-            channel_id: rule.channel_id,
-            system_id: prev.system_id,
-            window_id: windowId,
-            criterion_id: prev.criterion_id,
-            state: 'resolved',
-            severity: 'resolved',
-          });
-        }
-      }
-    } catch (err) {
-      logger.error(`[${localTimestamp()}] Alert evaluation error for rule ${rule.id}:`, err);
     }
-  }
 
-  if (sent > 0) {
-    logger.debug(`[${localTimestamp()}] Alert evaluation: ${sent} notifications sent.`);
-  }
-
-  return sent;
+    if (updates.length) {
+      await trx('alert_state').insert(updates).onConflict(['rule_id', 'system_id', 'criterion_id'])
+        .merge(['observed_until', 'state', 'last_firing_at']);
+    }
+    if (deliveries.length) await trx('alert_outbox').insert(deliveries);
+    return deliveries.length > 0;
+  });
+  // Previously queued deliveries already have an independent retry timer.
+  return queued ? drainAlertOutbox(db) : 0;
 }
 
-/** Pre-parsed silence with scope extracted once. */
-interface ParsedSilence {
+interface Delivery {
   id: string;
-  scope: { global?: boolean; system_ids?: string[]; rule_ids?: string[] };
+  channel_id: string;
+  recipient: string | null;
+  window_id: string | null;
+  attempts: number;
+  state: 'firing' | 'resolved';
+  system_id: string;
+  criterion_id: number;
+  score: number;
+  checked_score: number;
+  threshold: number;
+  window_end: Date;
+  channel_type: string;
+  channel_config: Record<string, unknown>;
+  system_name: string;
 }
 
-/** Load all currently active silences once (called at start of evaluation cycle). */
-async function loadActiveSilences(db: Knex): Promise<ParsedSilence[]> {
-  const now = new Date().toISOString();
-  const rows = await db('silences')
-    .where({ enabled: true })
-    .where('starts_at', '<=', now)
-    .where('ends_at', '>', now); // Exclusive end (silence expires AT ends_at, not after)
+type Claim = (Delivery & { retired: false }) | { retired: true };
 
-  const result: ParsedSilence[] = [];
-  for (const silence of rows) {
-    try {
-      const scope = typeof silence.scope === 'string' ? JSON.parse(silence.scope) : silence.scope;
-      result.push({ id: silence.id, scope });
-    } catch {
-      logger.error(`[${localTimestamp()}] Skipping silence ${silence.id}: corrupted scope JSON`);
+async function claimDelivery(db: Knex): Promise<Claim | undefined> {
+  // Lease one row at a time. A delayed opening blocks only its own subsequent
+  // transitions. A crashed worker's lease expires without a separate repair job.
+  // Reconcile only a due head. A send already in progress must first close
+  // its lease (or expire) so a successful opening can reach history.
+  const mode = process.env.LOGPULSE_SCORE_MODE;
+  const { rows } = await db.raw<{ rows: Claim[] }>(`
+    WITH claim AS (
+      SELECT q.*, a.state AS current_state, a.last_firing_at, a.observed_until,
+             binding.value->>'recipient' AS recipient, es.effective_value AS checked_score,
+             -- A queued low can disappear after Reopen or recalculation. Require
+             -- the same measurement below both limits. Compare decimal values
+             -- as read by the evaluator: a double threshold can sit between REALs.
+             (q.state='resolved' AND (
+                es.effective_value IS NULL OR es.effective_value NOT BETWEEN 0 AND 1
+                OR to_jsonb(es.effective_value) >= to_jsonb(q.threshold)
+                OR to_jsonb(es.effective_value) >= limits.active
+                -- Mirror decideAlert's hold after a guarded score change.
+                OR (es.criterion_id IN (1,6) AND es.max_event_score >= 0.9::real
+                  AND es.meta_score >= 0.4::real AND limits.active <= '0.8'::jsonb
+                  AND coalesce(?::text, (SELECT value->>'effective_score_mode'
+                    FROM app_config WHERE key='pipeline_config'), 'blend')='guarded')
+             )) AS revoked_drop,
+             limits.active NOT BETWEEN '0'::jsonb AND '1'::jsonb OR
+             (r.filters->'system_ids' IS NOT NULL AND r.filters->'system_ids' <> '[]'::jsonb
+               AND NOT (r.filters->'system_ids' @> jsonb_build_array(q.system_id))) OR
+             (r.trigger_config->>'criterion_id' IS NOT NULL
+               AND r.trigger_config->>'criterion_id' <> q.criterion_id::text) OR
+             (q.state='resolved' AND NOT r.send_recovery) OR
+             (q.state='firing' AND (
+                es.effective_value IS NULL OR es.effective_value NOT BETWEEN 0 AND 1
+                OR to_jsonb(es.effective_value) < to_jsonb(q.threshold)
+                OR to_jsonb(es.effective_value) < limits.active
+             )) AS obsolete,
+             c.type AS channel_type, c.config AS channel_config, m.name AS system_name
+      FROM alert_outbox q
+      JOIN alert_state a USING (rule_id,system_id,criterion_id)
+      JOIN notification_rules r ON r.id = q.rule_id AND r.enabled AND r.channel_id = q.channel_id
+      CROSS JOIN LATERAL (
+        SELECT coalesce(nullif(r.trigger_config->'min_score','null'::jsonb),'0.75'::jsonb) AS active
+      ) limits
+      LEFT JOIN effective_scores es ON es.window_id=q.window_id
+        AND es.system_id=q.system_id AND es.criterion_id=q.criterion_id
+      JOIN notification_channels c ON c.id = q.channel_id AND c.enabled
+      LEFT JOIN app_config binding ON binding.key='alert_recipient:'||c.id
+      JOIN monitored_systems m ON m.id = q.system_id
+      WHERE q.due_at <= now() AND NOT ${silenceSql('q')}
+        -- A retry can still see a pre-ACK maximum while scoring is
+        -- incomplete. Leave this head untouched until the recorded range
+        -- is refreshed. Include the same lookback as repeatedFailuresSQL.
+        AND NOT EXISTS (
+          SELECT FROM app_config pending
+          JOIN windows target ON target.id=q.window_id AND target.system_id=q.system_id
+          WHERE pending.key='ack-recalc:'||q.system_id::text
+            AND target.to_ts>(pending.value->>'lo')::timestamptz
+            AND target.from_ts<=(pending.value->>'hi')::timestamptz+interval '30 minutes'
+        )
+        AND NOT EXISTS (SELECT 1 FROM app_config pause
+           WHERE pause.key='alert_retry:'||q.channel_id
+             AND pause.value->'until' > to_jsonb(extract(epoch from now())))
+        AND NOT EXISTS (
+          SELECT 1 FROM alert_outbox earlier
+          WHERE earlier.rule_id = q.rule_id AND earlier.system_id = q.system_id
+            AND earlier.criterion_id = q.criterion_id AND earlier.window_end < q.window_end
+        )
+      ORDER BY q.due_at, q.window_end, q.criterion_id
+      LIMIT 1 FOR UPDATE OF q SKIP LOCKED FOR NO KEY UPDATE OF m SKIP LOCKED
+    ), decision AS (
+      SELECT q.*, successor.id AS next_id,
+        q.obsolete OR q.revoked_drop OR CASE WHEN q.state='firing' THEN
+          -- Repeats cannot queue while pending. A successor therefore
+          -- means this episode ended, even if the next episode is high.
+          q.current_state='resolved' OR q.last_firing_at IS NULL OR successor.id IS NOT NULL
+        ELSE
+          -- A high seen only under silence superseded the muted low.
+          -- Otherwise preserve recovery -> opening delivery order.
+          q.current_state='firing' AND q.last_firing_at IS NULL AND successor.id IS NULL
+        END AS retired
+      FROM claim q
+      LEFT JOIN LATERAL (
+        SELECT later.id FROM alert_outbox later
+        WHERE later.rule_id=q.rule_id AND later.system_id=q.system_id
+          AND later.criterion_id=q.criterion_id AND later.window_end>q.window_end
+        ORDER BY later.window_end LIMIT 1
+      ) successor ON true
+    ), cancelled AS (
+      DELETE FROM alert_outbox q USING decision d
+      WHERE q.id=d.id AND d.retired
+      RETURNING q.*, d.next_id, d.obsolete, d.revoked_drop, d.observed_until, d.current_state
+    ), followup AS (
+      DELETE FROM app_config m USING cancelled old
+      WHERE m.key='alert-followup:'||old.id RETURNING old.id,m.value
+    ), recipient AS (
+      SELECT old.*, h.state AS delivered, h.created_at AS delivered_at
+      FROM cancelled old LEFT JOIN LATERAL (
+        SELECT state, created_at FROM alert_history
+        WHERE rule_id=old.rule_id AND system_id=old.system_id
+          AND criterion_id=old.criterion_id AND channel_id=old.channel_id
+          AND NOT EXISTS (SELECT 1 FROM app_config b WHERE b.key='alert_recipient:'||old.channel_id
+            AND b.value->'since' > to_jsonb(extract(epoch from alert_history.created_at)))
+        ORDER BY created_at DESC, id DESC LIMIT 1
+      ) h ON true
+    ), fresh_opening AS (
+      -- Only replace a rejected, now obsolete opening. Give the new window
+      -- its own key and re-run normal delivery checks, including ACK waits.
+      INSERT INTO alert_outbox(id,rule_id,system_id,criterion_id,channel_id,window_id,window_end,state,score,threshold)
+      SELECT gen_random_uuid(),old.rule_id,old.system_id,old.criterion_id,old.channel_id,
+             w.id,w.to_ts,'firing',es.effective_value::text::double precision,old.threshold
+      FROM recipient old JOIN followup f ON f.id=old.id
+      JOIN windows w ON w.system_id=old.system_id AND w.to_ts=old.observed_until AND to_jsonb(w.id)=f.value
+      JOIN effective_scores es ON es.window_id=w.id AND es.system_id=w.system_id AND es.criterion_id=old.criterion_id
+      WHERE old.state='firing' AND old.obsolete AND old.next_id IS NULL AND old.current_state='firing'
+        AND old.delivered IS DISTINCT FROM 'firing' AND old.observed_until>old.window_end
+        AND to_jsonb(w)->>'trigger'='time' AND es.effective_value BETWEEN 0 AND 1
+        AND to_jsonb(es.effective_value)>=to_jsonb(old.threshold)
+      RETURNING id
+    ), revoked AS (
+      SELECT * FROM recipient
+      WHERE revoked_drop AND NOT obsolete AND delivered='firing'
+    ), duplicate AS (
+      -- Only the immediately paired, unattempted reopening is redundant.
+      -- A subsequent real low still belongs to the original opening.
+      DELETE FROM alert_outbox high USING revoked old
+      WHERE high.id=old.next_id AND high.channel_id=old.channel_id
+        AND high.state='firing' AND high.attempts=0
+      RETURNING high.window_end
+    ), replacement AS (
+      -- A second low while waiting did not enqueue another notification.
+      -- Use only an unambiguous observation at the exact latest watermark.
+      -- Give it its own id and recheck it as a fresh head before delivery.
+      INSERT INTO alert_outbox(id,rule_id,system_id,criterion_id,channel_id,window_id,window_end,state,score,threshold)
+      SELECT gen_random_uuid(),old.rule_id,old.system_id,old.criterion_id,old.channel_id,
+             w.id,w.to_ts,'resolved',es.effective_value::text::double precision,old.threshold
+      FROM revoked old
+      JOIN windows w ON w.system_id=old.system_id AND w.to_ts=old.observed_until
+      JOIN effective_scores es ON es.window_id=w.id AND es.system_id=w.system_id AND es.criterion_id=old.criterion_id
+      WHERE old.next_id IS NULL AND old.current_state='resolved' AND old.observed_until>old.window_end
+        AND to_jsonb(w)->>'trigger'='time'
+        AND es.effective_value BETWEEN 0 AND 1 AND to_jsonb(es.effective_value)<to_jsonb(old.threshold)
+        AND NOT EXISTS (SELECT 1 FROM windows peer
+          WHERE peer.system_id=w.system_id AND peer.to_ts=w.to_ts AND peer.id<>w.id)
+      RETURNING id
+    ), restore_episode AS (
+      SELECT old.id FROM revoked old
+      WHERE (old.next_id IS NULL AND NOT EXISTS (SELECT 1 FROM replacement))
+         OR (old.current_state='firing' AND EXISTS (
+              SELECT 1 FROM duplicate d WHERE NOT EXISTS (
+                SELECT 1 FROM alert_outbox later
+                WHERE later.rule_id=old.rule_id AND later.system_id=old.system_id
+                  AND later.criterion_id=old.criterion_id AND later.window_end>d.window_end)))
+    ), continued AS (
+      -- No recovery was sent between the two highs. Preserve the confirmed
+      -- opening so a later real low can close it, without a duplicate high.
+      UPDATE alert_state a SET state='firing',
+        last_firing_at=CASE WHEN old.delivered='firing' THEN old.delivered_at END
+      FROM recipient old
+      WHERE a.rule_id=old.rule_id AND a.system_id=old.system_id AND a.criterion_id=old.criterion_id
+        AND ((a.state='firing' AND old.next_id IS NULL
+          AND ((old.state='resolved' AND old.delivered='firing' AND a.last_firing_at IS NULL)
+            OR (old.state='firing' AND old.obsolete AND NOT EXISTS (SELECT FROM fresh_opening))))
+          OR old.id IN (SELECT id FROM restore_episode))
+    ), orphan AS (
+      -- A timeout is not a receipt. Cancel only the directly paired low
+      -- if this recipient has no confirmed opening. A failed reminder
+      -- must leave the recovery of a successfully delivered opening intact.
+      DELETE FROM alert_outbox low USING recipient old
+      WHERE old.state='firing' AND low.id=old.next_id AND low.state='resolved'
+        AND low.attempts=0 AND low.channel_id=old.channel_id
+        AND old.delivered IS DISTINCT FROM 'firing'
+    ), leased AS (
+      UPDATE alert_outbox q SET due_at = now() + interval '60 seconds', attempts = q.attempts + 1
+      FROM decision d WHERE q.id=d.id AND NOT d.retired
+      RETURNING q.*
+    )
+    SELECT l.*, d.retired, d.channel_type, d.channel_config, d.system_name, d.recipient, d.checked_score
+    FROM decision d LEFT JOIN leased l ON l.id=d.id WHERE d.retired OR l.id IS NOT NULL
+  `, [mode === 'blend' || mode === 'guarded' ? mode : null]);
+  return rows[0];
+}
+
+/**
+ * Call on a periodic tick even when no new windows are available.
+ * Network delivery is at least once. Webhooks receive a stable idempotency key.
+ * A crash between provider acceptance and DB confirmation can repeat an external send.
+ */
+export async function drainAlertOutbox(db: Knex): Promise<number> {
+  let sent = 0;
+  // Avoid twelve consecutive network timeouts blocking a pipeline tick.
+  const deadline = Date.now() + 5_000;
+  for (let i = 0; i < 12 && Date.now() < deadline; i++) {
+    const item = await claimDelivery(db);
+    if (!item) break;
+    if (item.retired) continue;
+    // Covers out-of-band channel edits and changed env: references after a
+    // restart. Recheck under lock so an old lease cannot erase newer data.
+    if (item.channel_type === 'telegram') {
+      const current = telegramRecipient(item.channel_id,item.channel_config?.chat_id);
+      if (current && item.recipient && current !== item.recipient) {
+        await db.transaction(async trx => {
+          const channel = await trx('notification_channels').where({id:item.channel_id}).forUpdate().first('config');
+          const lease = await trx('alert_outbox').where({id:item.id,attempts:item.attempts}).forUpdate().first('id');
+          if (lease && channel && telegramRecipient(item.channel_id,channel.config?.chat_id) === current) {
+            await resetTelegramRecipient(trx,item.channel_id);
+          }
+        });
+        continue;
+      }
     }
+    const firing = item.state === 'firing';
+    // Telegram reports the current evidence from the lease snapshot. Do not
+    // rewrite a webhook body already associated with an idempotency key.
+    const score = item.channel_type === 'telegram' ? item.checked_score : item.score;
+    const severity = firing ? scoreSeverity(score) : 'resolved';
+    const criterion = CRITERIA.find((c) => c.id === item.criterion_id)?.name ?? 'Score';
+    const title = `[${severity.toUpperCase()}] ${criterion}${firing ? ' alert' : ''} — ${item.system_name}`;
+    let explanation = '';
+    if (firing && item.criterion_id === 6 && item.window_id) {
+      try {
+        explanation = await storageExplanation(db, item.system_id, item.window_id);
+      } catch {
+        // Diagnostic enrichment must never suppress or delay retries of the opening itself.
+        logger.warn('Could not load optional storage evidence for alert ' + item.id);
+      }
+    }
+    const pct = alertPercentages(score, item.threshold, 'body');
+    const payload: AlertPayload = {
+      title, variant: item.state, severity, criterion, system_name: item.system_name,
+      link: buildDashboardLink(item.system_id),
+      body: `${criterion} score${pct.score ? ' ' + pct.score : ''} ${firing ? 'reached or exceeded' : 'fell below'} ` +
+        `the ${pct.threshold} threshold for "${item.system_name}" at ${new Date(item.window_end).toISOString()}.${explanation}`,
+    };
+    if (item.channel_type === 'telegram') {
+      payload.observation = { score: Number(score), threshold: Number(item.threshold),
+        windowEnd: new Date(item.window_end).toISOString(), storageFull: explanation.includes('errno 28') };
+    }
+    try {
+      await sendNotification(item.channel_type, { ...item.channel_config, type: item.channel_type }, payload, item.id);
+    } catch (err) {
+      const delay = deliveryDelay(item.attempts, err);
+      const retryAfter = err instanceof TelegramDeliveryError ? err.retryAfter : 0;
+      // The provider cooldown applies to all criteria and new arrivals
+      // on this channel. Ordinary backoff stays local to one delivery.
+      await db.raw(`
+        WITH rejected AS (
+          UPDATE alert_outbox SET due_at=now()+?::int*interval '1 second'
+          WHERE id=? AND attempts=? RETURNING channel_id
+        )
+        INSERT INTO app_config(key,value)
+        SELECT 'alert_retry:'||channel_id, jsonb_build_object('until',extract(epoch from now())+?::int)
+        FROM rejected WHERE ?::int > 0
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+          WHERE app_config.value->'until' IS NULL OR app_config.value->'until' < excluded.value->'until'
+      `, [delay,item.id,item.attempts,retryAfter,retryAfter]);
+      logger.warn(`[${localTimestamp()}] Alert ${item.id} delivery attempt ${item.attempts} failed, retry in ${delay}s.`);
+      continue;
+    }
+    // The attempt number fences out expired workers. Moving to history is atomic.
+    const delivered = await db.transaction<number>(async trx => {
+      await trx('monitored_systems').where({id:item.system_id}).forNoKeyUpdate().first('id');
+      const result = await trx.raw<{rows: {id:string}[]}>(`
+      WITH completed AS (
+        DELETE FROM alert_outbox WHERE id = ? AND attempts = ? RETURNING *
+      ), cleared AS (
+        DELETE FROM app_config m USING completed d WHERE m.key='alert-followup:'||d.id
+      ), confirmed AS (
+        -- A long provider outage must not consume the reminder interval.
+        -- Do not modify a newer episode while finishing an in-flight send.
+        UPDATE alert_state a SET last_firing_at=now() FROM completed d
+        WHERE d.state='firing' AND a.state='firing' AND a.last_firing_at IS NOT NULL
+          AND a.rule_id=d.rule_id AND a.system_id=d.system_id AND a.criterion_id=d.criterion_id
+          AND NOT EXISTS (SELECT 1 FROM alert_outbox later WHERE later.rule_id=d.rule_id
+            AND later.system_id=d.system_id AND later.criterion_id=d.criterion_id
+            AND later.window_end>d.window_end)
+      )
+      INSERT INTO alert_history (id, rule_id, channel_id, system_id, window_id, criterion_id, state, severity)
+      SELECT id, rule_id, channel_id, system_id, window_id, criterion_id, state, ? FROM completed
+      RETURNING id
+      `, [item.id, item.attempts, severity]);
+      return result.rows.length;
+    });
+    sent += delivered;
   }
-  return result;
-}
-
-/** Synchronous check against pre-fetched silences (no DB hit per call). */
-function checkSilenced(silences: ParsedSilence[], ruleId: string, systemId: string): boolean {
-  for (const s of silences) {
-    if (s.scope.global) return true;
-    if (s.scope.system_ids?.includes(systemId)) return true;
-    if (s.scope.rule_ids?.includes(ruleId)) return true;
-  }
-  return false;
+  return sent;
 }
 
 function scoreSeverity(score: number): string {

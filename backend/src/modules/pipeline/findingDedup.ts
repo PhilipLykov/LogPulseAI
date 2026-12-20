@@ -20,6 +20,9 @@ export interface FindingCandidate {
   text: string;
   severity: 'critical' | 'high' | 'medium' | 'low' | 'info';
   criterion?: string;
+  event_refs?: number[];
+  confidence?: number;
+  mitre_techniques?: string[];
 }
 
 export interface OpenFinding {
@@ -79,9 +82,9 @@ const STOP_WORDS = new Set([
   'used', 'to', 'of', 'in', 'for', 'on', 'with', 'at', 'by', 'from',
   'as', 'into', 'through', 'during', 'before', 'after', 'above', 'below',
   'between', 'out', 'off', 'over', 'under', 'again', 'further', 'then',
-  'once', 'and', 'but', 'or', 'nor', 'not', 'so', 'yet', 'both', 'either',
-  'neither', 'each', 'every', 'all', 'any', 'few', 'more', 'most', 'other',
-  'some', 'such', 'no', 'only', 'own', 'same', 'than', 'too', 'very',
+  'once', 'and', 'but', 'or', 'so', 'yet', 'both', 'either',
+  'each', 'every', 'all', 'any', 'few', 'more', 'most', 'other',
+  'some', 'such', 'only', 'own', 'same', 'than', 'too', 'very',
   'just', 'because', 'if', 'when', 'while', 'where', 'how', 'what',
   'which', 'who', 'whom', 'this', 'that', 'these', 'those', 'it', 'its',
   'i', 'me', 'my', 'we', 'our', 'you', 'your', 'he', 'him', 'his',
@@ -95,49 +98,53 @@ const STOP_WORDS = new Set([
 
 // ── Text Normalization ─────────────────────────────────────────
 
-/**
- * Normalize finding text for comparison:
- * 1. Lowercase
- * 2. Replace UUIDs, container IDs (hex 12+), IP addresses with <ID>
- * 3. Remove punctuation (keep hyphens and underscores)
- * 4. Collapse whitespace
- * 5. Remove stop words
- */
+/** Strip the exact recurring-card wrapper generated at publication. The
+ * timestamp and "resolved" describe a previous episode, not the current one. */
 export function normalizeFindingText(text: string): string {
-  let t = text.toLowerCase();
-
-  // Replace UUIDs: xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx
-  t = t.replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/g, '<ID>');
-
-  // Replace long hex strings (container IDs, SHA hashes) — 12+ hex chars
-  t = t.replace(/\b[0-9a-f]{12,}\b/g, '<ID>');
-
-  // Replace IP addresses (v4)
-  t = t.replace(/\b\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}(:\d+)?\b/g, '<IP>');
-
-  // Remove LLM event references: "(events [1], [2], [3]...)" or "(event [5])"
-  t = t.replace(/\(events?\s*\[[\d\],\s\[]*\]\s*\)/g, '');
-
-  // Remove standalone [N] references (e.g. "[1]", "[42]", "[377]")
-  t = t.replace(/\[\d+\]/g, '');
-
-  // Replace ALL isolated numbers (event refs, counts, timestamps)
-  t = t.replace(/\b\d+\b/g, '<NUM>');
-
-  // Remove punctuation except hyphens, underscores, angle brackets (for our placeholders)
-  t = t.replace(/[^\w\s\-<>]/g, ' ');
-
-  // Collapse whitespace
-  t = t.replace(/\s+/g, ' ').trim();
-
-  return t;
+  const clean = text.replace(/^Recurring: (.+) \(previously resolved \d{4}-\d\d-\d\d \d\d:\d\d:\d\d\)$/s,'$1')
+    .normalize('NFKC').toLowerCase()
+    .replace(/\(events?\s*\[[\d\],\s\[]*\]\s*\)/g, ' ')
+    .replace(/(?<![\p{L}\p{N}_])\[\d+\]/gu, ' ')
+    .replace(/n['’]t\b/g, ' not');
+  return (clean.match(/[\p{L}\p{M}\p{N}_]+(?:[.:/-]+[\p{L}\p{M}\p{N}_]+)*/gu) ?? []).join(' ');
 }
 
-/** Extract word tokens from normalized text, filtering out stop words. */
 export function tokenize(normalizedText: string): string[] {
-  return normalizedText
-    .split(/\s+/)
-    .filter((w) => w.length > 1 && !STOP_WORDS.has(w));
+  return normalizedText.split(/\s+/).filter(w => w.length > 0 && !STOP_WORDS.has(w));
+}
+
+// A long common sentence must not drown out a different device, port or outcome.
+// Keep volatile counts out of this veto, but retain them for ordinary similarity.
+const identityLabel = /^(host|switch|router|device|node|port|interface|vlan|хост|узел|порт|коммутатор|интерфейс)$/;
+const polarity = /^(not|no|nor|neither|never|without|cannot|не|нет|без|никогда|up|down|available|unavailable|enabled|disabled|resolved|recovered|доступен|недоступен|восстановлен)$/;
+function evidenceKey(words: string[], text: string): string {
+  const keys = new Set<string>();
+  for (const [i, word] of words.entries()) {
+    if (polarity.test(word) || /[.:/_-]/.test(word) || (/\d/.test(word) && /\p{L}/u.test(word))) keys.add(word);
+    if (identityLabel.test(word) && words[i+1]) keys.add(word + '=' + words[i+1]);
+  }
+  // Preserve labelled outcomes and endpoint roles before punctuation and
+  // stop words disappear. In "46 HTTP 503 responses" only 503 is an outcome.
+  const raw = text.normalize('NFKC');
+  for (const [,label,value] of raw.matchAll(/\b((?:http[_ -]?)?status(?:[_ -]?code)?|http(?:\/\d(?:\.\d)?)?|errno|exit[_ -]?code)\b["']?(?:\s*[:=])?\s*["']?(-?\d{1,10})\b/gi)) {
+    const field = /^exit/i.test(label) ? 'exit' : /^errno/i.test(label) ? 'errno' : 'status';
+    keys.add(field+'='+value);
+  }
+  for (const [,method] of raw.matchAll(/\b(GET|HEAD|POST|PUT|PATCH|DELETE|OPTIONS|CONNECT|TRACE)\b/g)) {
+    keys.add('method='+method);
+  }
+  // HTTP paths can be case-sensitive. Preserve even single-segment paths.
+  for (const [,path] of raw.matchAll(/(?:^|[\s"'=(])(\/[^\s"'<>]*)/g)) {
+    keys.add('path='+path.replace(/[),.;]+$/,''));
+  }
+  for (const [,role,address] of raw.matchAll(/\b(from|to|src|dst|source|destination)\b(?:\s*[:=])?\s*((?:\d{1,3}\.){3}\d{1,3}(?::\d+)?)\b/gi)) {
+    keys.add(role.toLowerCase()+'='+address);
+  }
+  return [...keys].sort().join(' ');
+}
+
+function comparable(a: string[], b: string[], textA:string, textB:string): boolean {
+  return a.length > 0 && b.length > 0 && evidenceKey(a,textA) === evidenceKey(b,textB);
 }
 
 /**
@@ -145,9 +152,8 @@ export function tokenize(normalizedText: string): string[] {
  * Used for fast exact-match dedup.
  */
 export function computeFingerprint(text: string): string {
-  const normalized = normalizeFindingText(text);
-  const tokens = tokenize(normalized).sort(); // Sort for order-independence
-  const canonical = tokens.join(' ');
+  const tokens = tokenize(normalizeFindingText(text));
+  const canonical = tokens.length ? evidenceKey(tokens,text) + '|' + tokens.sort().join(' ') : text.normalize('NFKC');
   return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 32);
 }
 
@@ -158,11 +164,11 @@ export function computeFingerprint(text: string): string {
  * Used as fallback when corpus is too small for TF-IDF.
  */
 export function jaccardSimilarity(textA: string, textB: string): number {
-  const tokensA = new Set(tokenize(normalizeFindingText(textA)));
-  const tokensB = new Set(tokenize(normalizeFindingText(textB)));
-
-  if (tokensA.size === 0 && tokensB.size === 0) return 1.0;
-  if (tokensA.size === 0 || tokensB.size === 0) return 0.0;
+  const a = tokenize(normalizeFindingText(textA));
+  const b = tokenize(normalizeFindingText(textB));
+  if (!comparable(a, b, textA, textB)) return 0;
+  const tokensA = new Set(a);
+  const tokensB = new Set(b);
 
   let intersection = 0;
   for (const word of tokensA) {
@@ -236,10 +242,9 @@ export class TfIdfSimilarity {
    */
   similarityWithDoc(queryText: string, docIndex: number): number {
     const queryTokens = tokenize(normalizeFindingText(queryText));
-    // Include query terms in IDF calculation (add as extra document)
-    const queryVec = this.computeTfIdfVector(queryTokens);
     const docVec = this.docVectors[docIndex];
-    if (!docVec) return 0;
+    if (!docVec || !comparable(queryTokens, this.corpusDocs[docIndex], queryText, this.docTexts[docIndex])) return 0;
+    const queryVec = this.computeTfIdfVector(queryTokens);
 
     return cosineSimilarity(queryVec, docVec);
   }
@@ -248,7 +253,7 @@ export class TfIdfSimilarity {
    * Find the best matching corpus document for a query text.
    * Returns { index, similarity } or null if no match above minSimilarity.
    */
-  bestMatch(queryText: string, minSimilarity: number): {
+  bestMatch(queryText: string, minSimilarity: number, eligible: (index:number)=>boolean = () => true): {
     index: number;
     similarity: number;
   } | null {
@@ -259,6 +264,7 @@ export class TfIdfSimilarity {
     let bestSim = 0;
 
     for (let i = 0; i < this.docVectors.length; i++) {
+      if (!eligible(i) || !comparable(queryTokens, this.corpusDocs[i], queryText, this.docTexts[i])) continue;
       const sim = cosineSimilarity(queryVec, this.docVectors[i]);
       if (sim > bestSim) {
         bestSim = sim;
@@ -311,6 +317,7 @@ export function deduplicateFindings(
   openFindings: OpenFinding[],
   threshold: number = 0.6,
   maxNewFindings: number = 5,
+  sameScope: (candidate:FindingCandidate, other:FindingCandidate|OpenFinding)=>boolean = () => true,
 ): DedupResult {
   const stats = {
     llmReturned: newFindings.length,
@@ -331,14 +338,19 @@ export function deduplicateFindings(
     let isDupe = false;
     for (let i = 0; i < batchDeduped.length; i++) {
       const existing = batchDeduped[i];
-      // Same or no criterion? Check similarity
-      if (criterionMatch(finding.criterion, existing.criterion)) {
+      if (criterionMatch(finding.criterion, existing.criterion) && sameScope(finding,existing)) {
         const sim = jaccardSimilarity(finding.text, existing.text);
-        if (sim >= threshold) {
-          // Keep the higher severity one
-          if (isHigherSeverity(finding.severity, existing.severity)) {
-            batchDeduped[i] = finding;
+        if (sim > 0 && sim >= threshold) {
+          // Both sets of references use the same window's numbering.
+          const [winner, other] = isHigherSeverity(finding.severity, existing.severity)
+            ? [finding, existing] : [existing, finding];
+          const merged = { ...winner };
+          if (other.confidence != null) merged.confidence ??= other.confidence;
+          if (other.event_refs) merged.event_refs = [...new Set([...(winner.event_refs ?? []), ...other.event_refs])];
+          if (other.mitre_techniques) {
+            merged.mitre_techniques = [...new Set([...(winner.mitre_techniques ?? []), ...other.mitre_techniques])];
           }
+          batchDeduped[i] = merged;
           isDupe = true;
           stats.intraBatchDupes++;
           break;
@@ -368,7 +380,8 @@ export function deduplicateFindings(
     // First, try fingerprint exact match
     const fp = computeFingerprint(finding.text);
     const fpMatch = openFindings.find(
-      (of) => of.fingerprint === fp && criterionMatch(finding.criterion, of.criterion_slug),
+      (of) => of.fingerprint === fp && criterionMatch(finding.criterion, of.criterion_slug) && sameScope(finding,of)
+        && jaccardSimilarity(finding.text, of.text) === 1,
     );
     if (fpMatch && !matchedOpenIds.has(fpMatch.id)) {
       matchedOpenIds.add(fpMatch.id);
@@ -387,10 +400,16 @@ export function deduplicateFindings(
     if (!matched) {
       if (useTfIdf && tfidf) {
         // TF-IDF cosine similarity
-        const bestMatch = tfidf.bestMatch(finding.text, threshold);
+        // A higher-ranked match from a different sender must not mask the
+        // best eligible card, even if only cosine exceeds the threshold.
+        const bestMatch = tfidf.bestMatch(finding.text, threshold, i => {
+          const card = openFindings[i];
+          return !matchedOpenIds.has(card.id) && criterionMatch(finding.criterion,card.criterion_slug)
+            && sameScope(finding, card);
+        });
         if (bestMatch) {
           const openF = openFindings[bestMatch.index];
-          if (openF && criterionMatch(finding.criterion, openF.criterion_slug) && !matchedOpenIds.has(openF.id)) {
+          if (openF) {
             matchedOpenIds.add(openF.id);
             toUpdate.push({
               id: openF.id,
@@ -409,10 +428,10 @@ export function deduplicateFindings(
         // Fallback: Jaccard against each open finding with matching criterion
         for (const openF of openFindings) {
           if (matchedOpenIds.has(openF.id)) continue;
-          if (!criterionMatch(finding.criterion, openF.criterion_slug)) continue;
+          if (!criterionMatch(finding.criterion, openF.criterion_slug) || !sameScope(finding,openF)) continue;
 
           const sim = jaccardSimilarity(finding.text, openF.text);
-          if (sim >= threshold) {
+          if (sim > 0 && sim >= threshold) {
             matchedOpenIds.add(openF.id);
             toUpdate.push({
               id: openF.id,
@@ -454,8 +473,7 @@ export function deduplicateFindings(
 
 // ── Helpers ────────────────────────────────────────────────────
 
-/** Check if two criteria match (null matches anything). */
+/** Unclassified findings can only match other unclassified findings. */
 function criterionMatch(a: string | null | undefined, b: string | null | undefined): boolean {
-  if (!a || !b) return true; // null/undefined criterion matches anything
-  return a === b;
+  return (a ?? null) === (b ?? null);
 }

@@ -1,6 +1,8 @@
 import { useEffect, useState, useCallback } from 'react';
 import { NumericInput } from './NumericInput';
 import {
+  ApiResponseError,
+  captureSession,
   type PrivacyFilterConfig,
   type PrivacyConfigResponse,
   type CustomFilterPattern,
@@ -37,24 +39,35 @@ type ToggleField =
   | 'strip_program_field'
   | 'log_llm_requests';
 
+// Prevent duplicate submissions even when Settings is closed and reopened
+// while a request is in flight. The predicate is specific to one login.
+let pendingDelete: (() => boolean) | null = null;
+
 /** Format date for EU display */
 function toEuInput(d: Date): string {
   const dd = String(d.getDate()).padStart(2, '0');
   const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const yyyy = d.getFullYear();
+  const yyyy = String(d.getFullYear()).padStart(4, '0');
   const hh = String(d.getHours()).padStart(2, '0');
   const min = String(d.getMinutes()).padStart(2, '0');
   return `${dd}-${mm}-${yyyy} ${hh}:${min}`;
 }
 
-/** Parse DD-MM-YYYY HH:MM to ISO string. Returns null if invalid. */
+/** Parse a browser-local date. Omitting HH:MM means start of day. */
 function parseEuToIso(s: string): string | null {
-  const m = s.match(/^(\d{2})-(\d{2})-(\d{4})(?:\s+(\d{2}):(\d{2}))?$/);
+  const m = s.trim().match(/^(\d{2})-(\d{2})-(\d{4})(?:\s+(\d{2}):(\d{2}))?$/);
   if (!m) return null;
   const [, dd, mm, yyyy, hh, min] = m;
   const d = new Date(Number(yyyy), Number(mm) - 1, Number(dd), Number(hh ?? 0), Number(min ?? 0));
-  if (isNaN(d.getTime())) return null;
-  return d.toISOString();
+  // Date normalizes 31 February, 25:00 and nonexistent local DST times.
+  const expected = dd + '-' + mm + '-' + yyyy + ' ' + (hh ?? '00') + ':' + (min ?? '00');
+  if (!Number.isFinite(d.getTime()) || toEuInput(d) !== expected) return null;
+  const iso = d.toISOString();
+  return /^\d{4}-/.test(iso) ? iso : null;
+}
+
+function deleteBound(iso: string): string {
+  return toEuInput(new Date(iso)) + ':00 (' + iso + ')';
 }
 
 const FILTER_CATEGORIES: Array<{
@@ -99,7 +112,8 @@ export function PrivacySection({ onAuthError }: PrivacySectionProps) {
   const [deleteFrom, setDeleteFrom] = useState('');
   const [deleteTo, setDeleteTo] = useState('');
   const [deleteSystemId, setDeleteSystemId] = useState('');
-  const [deleteConfirmation, setDeleteConfirmation] = useState('');
+  const [deleteSession] = useState(() => captureSession());
+  const [deleteConfirmation, setDeleteConfirmation] = useState<{ scope: string; value: string } | null>(null);
   const [deleting, setDeleting] = useState(false);
   const [deleteResult, setDeleteResult] = useState<BulkDeleteResult | null>(null);
   const [deleteError, setDeleteError] = useState('');
@@ -134,6 +148,7 @@ export function PrivacySection({ onAuthError }: PrivacySectionProps) {
       // Default delete period: start of current year → now
       const now = new Date();
       const yearStart = new Date(now.getFullYear(), 0, 1);
+      setDeleteConfirmation(null);
       setDeleteFrom(toEuInput(yearStart));
       setDeleteTo(toEuInput(now));
     } catch (err: unknown) {
@@ -215,40 +230,51 @@ export function PrivacySection({ onAuthError }: PrivacySectionProps) {
     setCustomPatterns(updated);
   };
 
-  const handleBulkDelete = async () => {
-    if (deleteConfirmation !== 'YES') {
-      setDeleteError('You must type "YES" in the confirmation field to proceed.');
-      return;
-    }
+  // Both bounds are inclusive. Resolve once for the preview and reuse exactly
+  // these ISO values in the request, including around DST transitions.
+  const fromIso = deleteFrom ? parseEuToIso(deleteFrom) : undefined;
+  const toIso = deleteTo ? parseEuToIso(deleteTo) : undefined;
+  const selected = systems.find(s => s.id === deleteSystemId);
+  const scopeError = fromIso === null ? 'Enter a valid From date and local time.'
+    : toIso === null ? 'Enter a valid To date and local time.'
+    : fromIso && toIso && Date.parse(fromIso) > Date.parse(toIso) ? 'From must not be later than To.'
+    : deleteSystemId && (!selected || selected.event_source === 'elasticsearch') ? 'Choose a PostgreSQL system.'
+    : !deleteSystemId && !fromIso && !toIso ? 'Select a PostgreSQL system or enter at least one date.'
+    : '';
+  const filters = { from: fromIso ?? undefined, to: toIso ?? undefined, system_id: deleteSystemId || undefined };
+  const scopeKey = JSON.stringify(filters);
+  const confirmation = deleteConfirmation?.scope === scopeKey ? deleteConfirmation.value : '';
 
-    const fromIso = deleteFrom ? parseEuToIso(deleteFrom) : undefined;
-    const toIso = deleteTo ? parseEuToIso(deleteTo) : undefined;
-
-    if (deleteFrom && !fromIso) {
-      setDeleteError('Invalid "From" date format. Use DD-MM-YYYY HH:MM.');
-      return;
-    }
-    if (deleteTo && !toIso) {
-      setDeleteError('Invalid "To" date format. Use DD-MM-YYYY HH:MM.');
-      return;
-    }
-
-    setDeleting(true);
+  function resetDeleteScope() {
+    setDeleteConfirmation(null);
     setDeleteError('');
     setDeleteResult(null);
+  }
+
+  const handleBulkDelete = async () => {
+    if (deleting || scopeError || confirmation !== 'YES') return;
+    resetDeleteScope();
+    if (!deleteSession()) {
+      setDeleteError('Session changed. Reload this page before deleting events.');
+      return;
+    }
+    if (pendingDelete?.()) {
+      setDeleteError('A deletion is already in progress. Check stored events before starting another one.');
+      return;
+    }
+    pendingDelete = deleteSession;
+    setDeleting(true);
     try {
-      const result = await bulkDeleteEvents({
-        confirmation: 'YES',
-        from: fromIso ?? undefined,
-        to: toIso ?? undefined,
-        system_id: deleteSystemId || undefined,
-      });
-      setDeleteResult(result);
-      setDeleteConfirmation('');
+      const result = await bulkDeleteEvents({ ...filters, confirmation: 'YES' });
+      if (deleteSession()) setDeleteResult(result);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setDeleteError(msg);
+      if (!deleteSession()) return;
+      if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
+      setDeleteError(err instanceof ApiResponseError && err.status < 500 && err.status !== 408
+        ? err.message
+        : 'Could not confirm the deletion outcome. Check stored events and the audit log before submitting again.');
     } finally {
+      if (pendingDelete === deleteSession) pendingDelete = null;
       setDeleting(false);
     }
   };
@@ -551,7 +577,7 @@ export function PrivacySection({ onAuthError }: PrivacySectionProps) {
 
       {/* ═══════ Bulk Event Deletion ═══════ */}
       <div className="privacy-block privacy-danger-zone" style={{ marginTop: '24px' }}>
-        <button type="button" className="prompt-toggle" onClick={() => setShowBulkDelete((v) => !v)}>
+        <button type="button" className="prompt-toggle" aria-expanded={showBulkDelete} onClick={() => { setDeleteConfirmation(null); setShowBulkDelete(v => !v); }}>
           <span className={`prompt-chevron${showBulkDelete ? ' open' : ''}`}>&#9654;</span>
           <span style={{ color: 'var(--danger)' }}>Delete Stored Events</span>
         </button>
@@ -559,55 +585,83 @@ export function PrivacySection({ onAuthError }: PrivacySectionProps) {
         {showBulkDelete && (
           <div className="privacy-bulk-delete">
             <div className="privacy-danger-warning">
-              <strong>WARNING:</strong> This action permanently deletes events and their associated scores
-              from the database. This cannot be undone. Use with extreme caution.
+              <strong>Permanent deletion.</strong> Removes matching PostgreSQL events, their scores and only
+              analysis windows fully inside the selected period that contain deleted events.
+              Elasticsearch and systems with retained Elasticsearch metadata are excluded.
             </div>
+            <p className="field-hint">
+              Enter DD-MM-YYYY HH:MM in browser time. A date alone means midnight.
+              A blank date leaves that end open. An end time of 12:30 includes 12:30:00.000 and excludes later events.
+            </p>
 
             <div className="privacy-delete-filters">
               <div className="form-group">
-                <label>From (DD-MM-YYYY HH:MM)</label>
+                <label htmlFor="delete-from">From (DD-MM-YYYY HH:MM)</label>
                 <input
                   type="text"
-                  value={deleteFrom}
-                  onChange={(e) => setDeleteFrom(e.target.value)}
+                  id="delete-from" disabled={deleting} value={deleteFrom}
+                  onChange={(e) => { resetDeleteScope(); setDeleteFrom(e.target.value); }}
                   placeholder="DD-MM-YYYY HH:MM"
                   style={{ width: '200px' }}
                 />
               </div>
               <div className="form-group">
-                <label>To (DD-MM-YYYY HH:MM)</label>
+                <label htmlFor="delete-to">To (DD-MM-YYYY HH:MM)</label>
                 <input
                   type="text"
-                  value={deleteTo}
-                  onChange={(e) => setDeleteTo(e.target.value)}
+                  id="delete-to" disabled={deleting} value={deleteTo}
+                  onChange={(e) => { resetDeleteScope(); setDeleteTo(e.target.value); }}
                   placeholder="DD-MM-YYYY HH:MM"
                   style={{ width: '200px' }}
                 />
               </div>
               <div className="form-group">
-                <label>System (optional)</label>
+                <label htmlFor="delete-system">System (optional)</label>
                 <select
-                  value={deleteSystemId}
-                  onChange={(e) => setDeleteSystemId(e.target.value)}
+                  id="delete-system" disabled={deleting} value={deleteSystemId}
+                  onChange={(e) => { resetDeleteScope(); setDeleteSystemId(e.target.value); }}
                   style={{ width: '220px' }}
                 >
-                  <option value="">All systems</option>
+                  <option value="">All PostgreSQL systems</option>
                   {systems.map((s) => (
-                    <option key={s.id} value={s.id}>{s.name}</option>
+                    <option key={s.id} value={s.id} disabled={s.event_source === 'elasticsearch'}>
+                      {s.name}{s.event_source === 'elasticsearch' && ' (Elasticsearch)'}
+                    </option>
                   ))}
                 </select>
               </div>
             </div>
 
+            {scopeError ? (
+              <div className="error-msg" role="alert">{scopeError}</div>
+            ) : (
+              <div id="delete-scope" role="status" style={{ overflowWrap: 'anywhere' }}>
+                <strong>{selected ? selected.name : 'All eligible PostgreSQL systems'}</strong>
+                {selected && <> · {selected.id}</>}
+                <div>
+                  Browser time ({Intl.DateTimeFormat().resolvedOptions().timeZone})
+                  {(fromIso || toIso) && ' · Inclusive bounds with UTC equivalents'}
+                </div>
+                {!fromIso && !toIso ? <strong>All stored dates for this system</strong> : (
+                  <>
+                    <div>From {fromIso ? deleteBound(fromIso) : 'the earliest stored event'}</div>
+                    <div>To {toIso ? deleteBound(toIso) : 'the latest stored event'}</div>
+                  </>
+                )}
+              </div>
+            )}
+
             <div className="privacy-confirm-field">
               <label htmlFor="delete-confirm">
-                Type <strong>YES</strong> to confirm deletion:
+                Type <strong>YES</strong> to confirm this selection
               </label>
               <input
                 id="delete-confirm"
                 type="text"
-                value={deleteConfirmation}
-                onChange={(e) => setDeleteConfirmation(e.target.value)}
+                value={confirmation}
+                aria-describedby={scopeError ? undefined : 'delete-scope'}
+                disabled={deleting || !!scopeError}
+                onChange={(e) => setDeleteConfirmation({ scope: scopeKey, value: e.target.value })}
                 placeholder="Type YES"
                 style={{ width: '120px', fontWeight: 'bold', textAlign: 'center' }}
                 autoComplete="off"
@@ -617,15 +671,15 @@ export function PrivacySection({ onAuthError }: PrivacySectionProps) {
             <button
               className="btn btn-danger"
               onClick={handleBulkDelete}
-              disabled={deleting || deleteConfirmation !== 'YES'}
+              disabled={deleting || !!scopeError || confirmation !== 'YES'}
               style={{ marginTop: '12px' }}
             >
               {deleting ? 'Deleting…' : 'Delete Events Permanently'}
             </button>
 
-            {deleteError && <div className="error-msg" style={{ marginTop: '8px' }}>{deleteError}</div>}
+            {deleteError && <div role="alert" className="error-msg" style={{ marginTop: '8px' }}>{deleteError}</div>}
             {deleteResult && (
-              <div className={`privacy-delete-result ${deleteResult.deleted_events > 0 ? 'privacy-delete-result-success' : ''}`}>
+              <div role="status" className={`privacy-delete-result ${deleteResult.deleted_events > 0 ? 'privacy-delete-result-success' : ''}`}>
                 {deleteResult.message}
               </div>
             )}

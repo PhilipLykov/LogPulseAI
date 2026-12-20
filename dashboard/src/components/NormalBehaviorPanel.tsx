@@ -1,96 +1,164 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useRef } from 'react';
 import {
+  ApiResponseError,
+  captureSession,
   type NormalBehaviorTemplate,
   fetchNormalBehaviorTemplates,
   updateNormalBehaviorTemplate,
   deleteNormalBehaviorTemplate,
 } from '../api';
+import { isLiteralRule, useRuleCheck, confirmRuleRisk, checkLabel, sampleMatches, emptyAlternativeField } from '../utils/normalBehavior';
+import { RuleImpact } from './RuleImpact';
+
+function ruleError(err: unknown) {
+  if (err instanceof ApiResponseError && err.code === 'duplicate_rule') return 'This active rule already exists. Review the other enabled rules.';
+  return err instanceof Error ? err.message : String(err);
+}
+
+type Changes = Pick<Parameters<typeof updateNormalBehaviorTemplate>[1],
+  'pattern' | 'host_pattern' | 'program_pattern' | 'enabled' | 'notes'>;
 
 interface NormalBehaviorPanelProps {
   onAuthError: () => void;
+  systems: ReadonlyArray<{ id: string; name: string }>;
 }
 
-export function NormalBehaviorPanel({ onAuthError }: NormalBehaviorPanelProps) {
+export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPanelProps) {
+  const systemNames = new Map(systems.map(s => [s.id, s.name]));
+  const [sessionCurrent] = useState(() => captureSession());
   const [templates, setTemplates] = useState<NormalBehaviorTemplate[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
-  const [editingId, setEditingId] = useState<string | null>(null);
+  // A draft and each confirmation stay pinned to the version the operator saw.
+  const [original, setOriginal] = useState<NormalBehaviorTemplate | null>(null);
+  const editingId = original?.id;
   const [editPattern, setEditPattern] = useState('');
   const [editHostPattern, setEditHostPattern] = useState('');
   const [editProgramPattern, setEditProgramPattern] = useState('');
   const [editNotes, setEditNotes] = useState('');
+  const [conflict, setConflict] = useState<{ rule: NormalBehaviorTemplate; changes: Changes } | null>(null);
+  const check = useRuleCheck(editPattern, editHostPattern, editProgramPattern, original?.original_message);
+  const scopeChanged = original && (editPattern !== original.pattern || editHostPattern !== (original.host_pattern ?? '') ||
+    editProgramPattern !== (original.program_pattern ?? ''));
+  const checkBlocked = !!scopeChanged && !!(check.pending || check.invalid || check.unsafe);
   const [saving, setSaving] = useState(false);
-  const [deleteConfirm, setDeleteConfirm] = useState<string | null>(null);
+  const [deleteConfirm, setDeleteConfirm] = useState<NormalBehaviorTemplate | null>(null);
+  const [stale, setStale] = useState(false);
+  const [revision, setRevision] = useState(0);
+  const [impactId, setImpactId] = useState<string | null>(null);
+  const writing = useRef(false);
+  const impactErrors = useRef(0);
+  const active = useRef(false);
 
-  const loadTemplates = useCallback(async () => {
-    try {
-      setLoading(true);
-      setError('');
-      const data = await fetchNormalBehaviorTemplates();
-      setTemplates(data);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError(msg);
-    } finally {
-      setLoading(false);
+  useEffect(() => {
+    let current = true;
+    active.current = true;
+    if (sessionCurrent()) {
+      fetchNormalBehaviorTemplates().then(data => {
+        if (!current || !sessionCurrent()) return;
+        setTemplates(data);
+        setStale(false);
+      }).catch(err => {
+        if (!current || !sessionCurrent()) return;
+        if (err instanceof ApiResponseError && err.status === 401) onAuthError();
+        else { setStale(true); setError('Could not load the current rules. Reload before making changes.'); }
+      }).finally(() => { if (current) setLoading(false); });
     }
-  }, [onAuthError]);
+    return () => { current = false; active.current = false; };
+  }, [onAuthError, revision, sessionCurrent]);
 
-  useEffect(() => { loadTemplates(); }, [loadTemplates]);
+  function resetPrompt() {
+    setConflict(null);
+    if (!stale) setError('');
+  }
 
-  const handleToggleEnabled = useCallback(async (id: string, currentEnabled: boolean) => {
-    try {
-      const updated = await updateNormalBehaviorTemplate(id, { enabled: !currentEnabled });
-      setTemplates((prev) => prev.map((t) => (t.id === id ? updated : t)));
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError(msg);
-    }
-  }, [onAuthError]);
-
-  const handleStartEdit = useCallback((t: NormalBehaviorTemplate) => {
-    setEditingId(t.id);
-    setEditPattern(t.pattern);
-    setEditHostPattern(t.host_pattern ?? '');
-    setEditProgramPattern(t.program_pattern ?? '');
-    setEditNotes(t.notes ?? '');
-  }, []);
-
-  const handleSaveEdit = useCallback(async () => {
-    if (!editingId) return;
-    setSaving(true);
+  function reload() {
+    if (writing.current || !sessionCurrent()) return;
+    setOriginal(null);
+    setDeleteConfirm(null);
+    setConflict(null);
     setError('');
-    try {
-      const updated = await updateNormalBehaviorTemplate(editingId, {
-        pattern: editPattern,
-        host_pattern: editHostPattern.trim() || null,
-        program_pattern: editProgramPattern.trim() || null,
-        notes: editNotes.trim() || null,
-      });
-      setTemplates((prev) => prev.map((t) => (t.id === editingId ? updated : t)));
-      setEditingId(null);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError(msg);
-    } finally {
-      setSaving(false);
-    }
-  }, [editingId, editPattern, editHostPattern, editProgramPattern, editNotes, onAuthError]);
+    setLoading(true);
+    setRevision(r => r + 1);
+  }
 
-  const handleDelete = useCallback(async (id: string) => {
-    try {
-      await deleteNormalBehaviorTemplate(id);
-      setTemplates((prev) => prev.filter((t) => t.id !== id));
-      setDeleteConfirm(null);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError(msg);
+  function startEdit(rule: NormalBehaviorTemplate) {
+    if (!sessionCurrent() || stale || writing.current) return;
+    resetPrompt();
+    setOriginal(rule);
+    setEditPattern(rule.pattern);
+    setEditHostPattern(rule.host_pattern ?? '');
+    setEditProgramPattern(rule.program_pattern ?? '');
+    setEditNotes(rule.notes ?? '');
+  }
+
+  // Null denotes DELETE. A mismatch can only be confirmed with the unchanged
+  // request and a version, and never by a second press of the original action.
+  async function submit(rule: NormalBehaviorTemplate, changes: Changes | null, confirmMismatch = false) {
+    if (writing.current || stale || !sessionCurrent() || !active.current) return;
+    if (confirmMismatch && (!rule.version || conflict?.rule !== rule || conflict.changes !== changes)) return;
+    if (!confirmMismatch && conflict) return;
+    const activates = changes && (changes.enabled === true || (rule.enabled &&
+      (changes.pattern !== undefined || changes.host_pattern !== undefined || changes.program_pattern !== undefined)));
+    if (activates && impactId === rule.id && impactErrors.current > 0) {
+      const scope = rule.system_id === null ? 'all systems' : systemNames.get(rule.system_id) || rule.system_id;
+      if (!confirmRuleRisk(scope, impactErrors.current) || !sessionCurrent()) return;
     }
-  }, [onAuthError]);
+    writing.current = true;
+    setSaving(true);
+    resetPrompt();
+    try {
+      if (!changes) {
+        await deleteNormalBehaviorTemplate(rule.id, rule.version);
+        if (!active.current || !sessionCurrent()) return;
+        setTemplates(prev => prev.filter(t => t.id !== rule.id));
+        setDeleteConfirm(null);
+      } else {
+        const updated = await updateNormalBehaviorTemplate(rule.id, {
+          ...changes, expected_version: rule.version,
+          confirm_sample_mismatch: confirmMismatch || undefined,
+        });
+        if (!active.current || !sessionCurrent()) return;
+        if (updated?.id !== rule.id || updated.system_id !== rule.system_id || (rule.version && !updated.version)) {
+          throw new Error('Unconfirmed rule update');
+        }
+        setTemplates(prev => prev.map(t => t.id === rule.id ? updated : t));
+        setOriginal(null);
+      }
+    } catch (err) {
+      if (!active.current || !sessionCurrent()) return;
+      if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
+      const code = err instanceof ApiResponseError && err.status === 409 ? err.code : undefined;
+      if (code === 'sample_mismatch' && changes && rule.version && !confirmMismatch) {
+        setConflict({ rule, changes });
+      } else if (code === 'stale_version' || code === 'sample_mismatch' ||
+          (err instanceof ApiResponseError && err.status === 404)) {
+        setStale(true);
+        setError('This rule changed or its version could not be verified. Reload the list and review the latest rule before continuing.');
+      } else if (!(err instanceof ApiResponseError) || err.status >= 500 || err.status === 408) {
+        setStale(true);
+        setError('The change could not be confirmed. Reload and check the rule before retrying.');
+      } else setError(ruleError(err));
+    } finally {
+      writing.current = false;
+      if (active.current) setSaving(false);
+    }
+  }
+
+  function saveEdit() {
+    if (!original || checkBlocked || saving || stale) return;
+    const changes: Changes = {};
+    // Preserve surrounding spaces in nonblank expressions. The API treats
+    // blank optional filters as null. Leave untouched legacy fields alone.
+    if (editPattern !== original.pattern) changes.pattern = editPattern;
+    if (editHostPattern !== (original.host_pattern ?? '')) changes.host_pattern = editHostPattern.trim() ? editHostPattern : null;
+    if (editProgramPattern !== (original.program_pattern ?? '')) changes.program_pattern = editProgramPattern.trim() ? editProgramPattern : null;
+    if (editNotes !== (original.notes ?? '')) changes.notes = editNotes.trim() || null;
+    if (!Object.keys(changes).length) { setOriginal(null); return; }
+    void submit(original, changes);
+  }
+
+  if (!sessionCurrent()) return <p role="alert">Session changed. Reload to review rules.</p>;
 
   const safeDate = (ts: string): string => {
     try {
@@ -111,23 +179,32 @@ export function NormalBehaviorPanel({ onAuthError }: NormalBehaviorPanelProps) {
     <div className="normal-behavior-panel">
       <h3>Normal Behavior Templates</h3>
       <p className="nb-description">
-        Events matching these patterns are treated as normal behavior and excluded
-        from AI scoring and meta-analysis. Use the <strong>Mark OK</strong> button
-        on any event in the drill-down view to create a new template.
+        <strong>Mark OK</strong> excludes matches from AI scoring and analysis. New suggestions keep the full message,
+        including numbers and IDs. Matching ignores case and the separate severity field.
+        Existing rules keep their original scope. A broad regex can also hide failures.
+        Disabling a rule restores saved scores, but skipped events may have no assessment.
+        Past AI summaries stay unchanged. Global rules apply to all current and future systems.
+        Leading and trailing spaces in patterns are significant. A blank host or program filter matches every value.
       </p>
 
       {error && (
         <div className="error-msg" role="alert">
           {error}
-          <button className="error-dismiss" onClick={() => setError('')} aria-label="Dismiss">&times;</button>
+          {!stale && <button className="error-dismiss" onClick={() => setError('')} aria-label="Dismiss">&times;</button>}
         </div>
+      )}
+
+      {stale && !loading && (
+        <button className="btn btn-outline" onClick={reload} disabled={saving}>
+          {editingId ? 'Discard draft and reload rules' : 'Reload rules'}
+        </button>
       )}
 
       {loading && (
         <div className="settings-loading"><div className="spinner" /> Loading templates…</div>
       )}
 
-      {!loading && templates.length === 0 && (
+      {!loading && !error && templates.length === 0 && (
         <div className="nb-empty">
           <p>No normal behavior templates defined yet.</p>
           <p>
@@ -142,38 +219,81 @@ export function NormalBehaviorPanel({ onAuthError }: NormalBehaviorPanelProps) {
           <table className="nb-table" aria-label="Normal behavior templates">
             <thead>
               <tr>
-                <th>Enabled</th>
-                <th>Pattern (regex)</th>
+                <th>System / rule</th>
+                <th>Message pattern</th>
                 <th>Host</th>
                 <th>Program</th>
                 <th>Original Message</th>
-                <th>Created By</th>
                 <th>Created</th>
                 <th>Notes</th>
                 <th>Actions</th>
               </tr>
             </thead>
             <tbody>
-              {templates.map((t) => (
+              {templates.map((t) => {
+                const editing = editingId === t.id;
+                const scope = t.system_id === null ? 'All systems'
+                  : systemNames.get(t.system_id) || t.system_id || 'Scope unavailable';
+                const shortId = t.id.slice(0, 8);
+                const pattern = editing ? editPattern : t.pattern_regex || t.pattern;
+                const exact = isLiteralRule(pattern);
+                const unsafe = editing ? check.unsafe : emptyAlternativeField(pattern, t.host_pattern, t.program_pattern);
+                const cannotEnable = !!unsafe && !t.enabled;
+                const mismatchPrompt = conflict?.rule.id === t.id ? conflict : null;
+                const blocked = saving || !!editingId || !!deleteConfirm || stale || !!conflict;
+                const mismatch = editing ? !!check.mismatch : sampleMatches(pattern, t.original_message) === false;
+                return (
                 <tr key={t.id} className={t.enabled ? '' : 'nb-row-disabled'}>
-                  <td>
-                    <input
-                      type="checkbox"
-                      checked={t.enabled}
-                      onChange={() => handleToggleEnabled(t.id, t.enabled)}
-                      title={t.enabled ? 'Click to disable this template' : 'Click to enable this template'}
-                    />
+                  <td className="nb-filter-cell" style={{ overflowWrap: 'anywhere', minWidth: '125px' }}>
+                    <strong title={t.system_id ?? undefined}>{scope}</strong>
+                    {t.system_id === null && <div style={{ color: 'var(--yellow)' }}>
+                      Global · can hide critical events on every system
+                    </div>}
+                    <div>
+                      <input
+                        type="checkbox"
+                        aria-label={`Enable rule ${shortId} for ${scope}`}
+                        checked={t.enabled}
+                        disabled={blocked || cannotEnable}
+                        onChange={() => submit(t, { enabled: !t.enabled })}
+                        title={cannotEnable ? 'Fix the empty alternative or lone anchor before enabling this rule'
+                          : t.enabled ? 'Click to disable this template' : 'Click to enable this template'}
+                      />{' '}
+                      <code title={t.id}>{shortId}</code>
+                    </div>
                   </td>
-                  <td className="nb-pattern-cell">
-                    {editingId === t.id ? (
+                  <td className="nb-pattern-cell" style={impactId === t.id ? { opacity: 1 } : undefined}>
+                    <div style={{ color: exact ? 'var(--text-muted)' : 'var(--yellow)', marginBottom: 4 }}>
+                      {exact ? (mismatch ? 'Literal differs from original' : 'Exact message') : 'Regex · may match other messages'}
+                      {editing && <div role="status">{checkLabel(check, true)}</div>}
+                      {!editing && unsafe && <div style={{ color: 'var(--yellow)' }}>
+                        {checkLabel({ unsafe })}{cannotEnable && ' Edit before enabling.'}
+                      </div>}
+                    </div>
+                    {editing ? (
                       <textarea
                         className="nb-edit-pattern"
+                        aria-label="Message pattern"
+                        disabled={saving}
                         value={editPattern}
-                        onChange={(ev) => setEditPattern(ev.target.value)}
+                        onChange={(ev) => { resetPrompt(); setEditPattern(ev.target.value); }}
                         rows={2}
                       />
                     ) : (
-                      <code className="nb-pattern-code">{t.pattern}</code>
+                      <code className="nb-pattern-code" style={{ whiteSpace: 'pre-wrap' }}>{t.pattern}</code>
+                    )}
+                    {!stale && !saving && !deleteConfirm && (!editingId || editing) && (
+                      <RuleImpact errorCount={impactErrors}
+                        context={[t.id, t.version, t.enabled, editing, editing ? editNotes : null]}
+                        scope={t.enabled ? scope : scope + ' (inactive rule)'} sessionCurrent={sessionCurrent} onAuthError={onAuthError}
+                        selected={impactId === t.id} onSelect={() => setImpactId(t.id)}
+                        disabled={editing && (!!check.pending || !!check.invalid)}
+                        mask={{
+                          system_id: t.system_id, pattern,
+                          host_pattern: editing ? (editHostPattern.trim() ? editHostPattern : null) : t.host_pattern,
+                          program_pattern: editing ? (editProgramPattern.trim() ? editProgramPattern : null) : t.program_pattern,
+                        }}
+                      />
                     )}
                   </td>
                   <td className="nb-filter-cell">
@@ -181,12 +301,14 @@ export function NormalBehaviorPanel({ onAuthError }: NormalBehaviorPanelProps) {
                       <input
                         type="text"
                         className="nb-edit-filter"
+                        aria-label="Host pattern"
+                        disabled={saving}
                         value={editHostPattern}
-                        onChange={(ev) => setEditHostPattern(ev.target.value)}
+                        onChange={(ev) => { resetPrompt(); setEditHostPattern(ev.target.value); }}
                         placeholder="(any)"
                       />
                     ) : (
-                      <code className="nb-filter-code">{t.host_pattern ?? <span className="nb-any">(any)</span>}</code>
+                      <RuleFilter pattern={t.host_pattern} fallback="All hosts" />
                     )}
                   </td>
                   <td className="nb-filter-cell">
@@ -194,26 +316,29 @@ export function NormalBehaviorPanel({ onAuthError }: NormalBehaviorPanelProps) {
                       <input
                         type="text"
                         className="nb-edit-filter"
+                        aria-label="Program pattern"
+                        disabled={saving}
                         value={editProgramPattern}
-                        onChange={(ev) => setEditProgramPattern(ev.target.value)}
+                        onChange={(ev) => { resetPrompt(); setEditProgramPattern(ev.target.value); }}
                         placeholder="(any)"
                       />
                     ) : (
-                      <code className="nb-filter-code">{t.program_pattern ?? <span className="nb-any">(any)</span>}</code>
+                      <RuleFilter pattern={t.program_pattern} fallback="All programs" />
                     )}
                   </td>
                   <td className="nb-original-cell" title={t.original_message}>
                     <span className="nb-original-text">{t.original_message}</span>
                   </td>
-                  <td>{t.created_by}</td>
-                  <td style={{ whiteSpace: 'nowrap' }}>{safeDate(t.created_at)}</td>
+                  <td>{t.created_by}<br /><small style={{ whiteSpace: 'nowrap' }}>{safeDate(t.created_at)}</small></td>
                   <td>
                     {editingId === t.id ? (
                       <input
                         type="text"
                         className="nb-edit-notes"
+                        aria-label="Rule notes"
+                        disabled={saving}
                         value={editNotes}
-                        onChange={(ev) => setEditNotes(ev.target.value)}
+                        onChange={(ev) => { resetPrompt(); setEditNotes(ev.target.value); }}
                         placeholder="Optional notes…"
                       />
                     ) : (
@@ -221,34 +346,47 @@ export function NormalBehaviorPanel({ onAuthError }: NormalBehaviorPanelProps) {
                     )}
                   </td>
                   <td className="nb-actions-cell">
-                    {editingId === t.id ? (
+                    {mismatchPrompt ? (
+                      <>
+                        <p role="alert">The original example did not match or its source could not be verified. This rule may hide different events on {scope}.</p>
+                        <button className="btn btn-xs btn-danger" disabled={saving || stale}
+                          onClick={() => submit(mismatchPrompt.rule, mismatchPrompt.changes, true)}>
+                          {editing ? 'Save despite mismatch' : 'Enable despite mismatch'}
+                        </button>
+                        <button className="btn btn-xs btn-outline" onClick={resetPrompt} disabled={saving}>
+                          {editing ? 'Review draft' : 'Cancel'}
+                        </button>
+                      </>
+                    ) : editing ? (
                       <>
                         <button
                           className="btn btn-xs btn-primary"
-                          onClick={handleSaveEdit}
-                          disabled={saving || !editPattern.trim()}
+                          onClick={saveEdit}
+                          disabled={saving || stale || checkBlocked || !editPattern.trim()}
                         >
                           {saving ? 'Saving…' : 'Save'}
                         </button>
                         <button
                           className="btn btn-xs btn-outline"
-                          onClick={() => setEditingId(null)}
+                          onClick={() => { resetPrompt(); setOriginal(null); }}
                           disabled={saving}
                         >
                           Cancel
                         </button>
                       </>
-                    ) : deleteConfirm === t.id ? (
+                    ) : deleteConfirm?.id === t.id ? (
                       <>
-                        <span className="nb-delete-confirm-text">Delete?</span>
+                        <span className="nb-delete-confirm-text">Delete {shortId} for {scope}?</span>
                         <button
                           className="btn btn-xs btn-danger"
-                          onClick={() => handleDelete(t.id)}
+                          disabled={saving || stale}
+                          onClick={() => submit(deleteConfirm, null)}
                         >
                           Yes
                         </button>
                         <button
                           className="btn btn-xs btn-outline"
+                          disabled={saving}
                           onClick={() => setDeleteConfirm(null)}
                         >
                           No
@@ -258,14 +396,16 @@ export function NormalBehaviorPanel({ onAuthError }: NormalBehaviorPanelProps) {
                       <>
                         <button
                           className="btn btn-xs btn-outline"
-                          onClick={() => handleStartEdit(t)}
+                          disabled={blocked}
+                          onClick={() => startEdit(t)}
                           title="Edit pattern and notes"
                         >
                           Edit
                         </button>
                         <button
                           className="btn btn-xs btn-danger-outline"
-                          onClick={() => setDeleteConfirm(t.id)}
+                          disabled={blocked}
+                          onClick={() => { resetPrompt(); setDeleteConfirm(t); }}
                           title="Delete this template"
                         >
                           Delete
@@ -274,11 +414,22 @@ export function NormalBehaviorPanel({ onAuthError }: NormalBehaviorPanelProps) {
                     )}
                   </td>
                 </tr>
-              ))}
+                );
+              })}
             </tbody>
           </table>
         </div>
       )}
     </div>
+  );
+}
+
+function RuleFilter({ pattern, fallback }: { pattern: string | null; fallback: string }) {
+  if (!pattern) return <span className="nb-any">{fallback}</span>;
+  return (
+    <>
+      {!isLiteralRule(pattern) && <div style={{ color: 'var(--yellow)' }}>Regex</div>}
+      <code className="nb-filter-code" style={{ whiteSpace: 'pre-wrap' }}>{pattern}</code>
+    </>
   );
 }

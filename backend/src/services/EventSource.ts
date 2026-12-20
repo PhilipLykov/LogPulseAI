@@ -15,6 +15,7 @@ export interface LogEvent {
   system_id: string;
   system_name?: string;          // populated when joined with monitored_systems
   log_source_id?: string;
+  connector_id?: string | null;
   timestamp: string;
   received_at?: string;
   message: string;
@@ -32,10 +33,54 @@ export interface LogEvent {
   template_id?: string | null;
   normalized_hash?: string;
   scored_at?: string | null;
+  /** Internal window evidence. Only a positively verified exclusion sets this flag. */
+  normal_skipped?: boolean;
+}
+
+/** Complete counts and maxima are independent of the LLM example budget. */
+export interface WindowEvidence {
+  confirmedPortSecurity?: boolean;
+  allRoutineLevels?: boolean;
+  active: number;
+  pending: number;
+  /** Unmasked, unacknowledged events previously skipped under Mark as OK. */
+  unassessed?: number;
+  maxima: Record<string, number>;
+  examples: Array<{
+    id: string;
+    message: string;
+    severity?: string;
+    /** Representative time and latest occurrence in this template/ack group, both UTC. */
+    timestamp?: string;
+    lastTimestamp?: string;
+    program?: string;
+    host?: string;
+    /** Local to this window. Different senders can report the same host. */
+    originIndex?: number;
+    /** Internal lookup only, replaced by an alias before model submission. */
+    sourceId?: string;
+    count: number;
+    acknowledged: boolean;
+    scores: Record<string, number>;
+  }>;
+}
+
+/** Distinguish senders within one system without retaining raw source
+ * identifiers in the sample or exposing them in the model request. */
+export function windowOrigins() {
+  const seen = new Map<string, number>();
+  return (e: Pick<LogEvent, 'host'|'source_ip'|'log_source_id'|'connector_id'|'service'>) => {
+    if (!e.host && !e.source_ip && !e.log_source_id && !e.connector_id && !e.service) return;
+    const key = JSON.stringify([e.host, e.source_ip, e.log_source_id, e.connector_id, e.service]);
+    if (!seen.has(key)) seen.set(key, seen.size + 1);
+    return seen.get(key);
+  };
 }
 
 /** Filters for paginated event search. */
 export interface EventSearchFilters {
+  received_through?: string;     // PG ingestion cutoff for page turns on the live stream
+  include_total?: boolean;       // default true; false allows a page with one lookahead row
   q?: string;                    // full-text search query
   q_mode?: 'fulltext' | 'contains';
   system_id?: string;
@@ -55,8 +100,10 @@ export interface EventSearchFilters {
 
 /** Paginated search result. */
 export interface EventSearchResult {
+  received_through?: string;
   events: LogEvent[];
-  total: number;
+  total: number | null;           // null only if the caller opted out of an exact count
+  applied_from?: string;          // implicit lower bound of an otherwise undated contains search
   page: number;
   limit: number;
   has_more: boolean;
@@ -94,6 +141,7 @@ export interface BulkDeleteFilters {
 export interface BulkDeleteResult {
   deleted_events: number;
   deleted_scores: number;
+  deleted_windows?: number;
 }
 
 // ── The Interface ────────────────────────────────────────────────
@@ -154,6 +202,8 @@ export interface EventSource {
   getUnscoredEvents(
     systemId: string | undefined,
     limit: number,
+    liveFrom?: string,
+    deferredTemplates?: readonly string[],
   ): Promise<LogEvent[]>;
 
   /**
@@ -166,6 +216,14 @@ export interface EventSource {
     toTs: string,
     opts?: { limit?: number; excludeAcknowledged?: boolean },
   ): Promise<LogEvent[]>;
+
+  /** Storage-side aggregation, when available. */
+  getWindowEvidence?(
+    systemId: string,
+    fromTs: string,
+    toTs: string,
+    opts: { limit: number; excludeAcknowledged: boolean; filterNormal: boolean },
+  ): Promise<WindowEvidence>;
 
   /** Count events in a time range (for windowing decisions). */
   countEventsInTimeRange(
@@ -196,9 +254,4 @@ export interface EventSource {
   /** Total event count for a system (for stats display). */
   totalEventCount(): Promise<number>;
 
-  /**
-   * Cascade-delete all events (and related scores) for a system.
-   * Used when a monitored system is deleted.
-   */
-  cascadeDeleteSystem(systemId: string, trx: unknown): Promise<void>;
 }

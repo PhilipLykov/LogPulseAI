@@ -1,5 +1,7 @@
-import { useState, useEffect, useCallback, useRef } from 'react';
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react';
 import {
+  ApiResponseError,
+  captureSession,
   fetchDiscoveryConfig,
   updateDiscoveryConfig,
   fetchDiscoverySuggestions,
@@ -29,12 +31,18 @@ function formatEuDate(iso: string): string {
 }
 
 interface DiscoveryPanelProps {
+  ownerId?: string;
+  canManage: boolean;
   onAuthError: () => void;
   onNavigateToSystem?: (systemId: string) => void;
 }
 
-export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPanelProps) {
+export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSystem }: DiscoveryPanelProps) {
   const [config, setConfig] = useState<DiscoveryConfig | null>(null);
+  const [savedConfig, setSavedConfig] = useState<DiscoveryConfig | null>(null);
+  const savedSplit = savedConfig?.split_by_program === true;
+  const [mustRefresh, setMustRefresh] = useState(false);
+  const requestId = useRef(0);
   const [suggestions, setSuggestions] = useState<DiscoverySuggestion[]>([]);
   const [systems, setSystems] = useState<MonitoredSystem[]>([]);
   const [statusFilter, setStatusFilter] = useState<string>('pending');
@@ -48,115 +56,155 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
   const [ignoreText, setIgnoreText] = useState('');
   const [acceptedSystem, setAcceptedSystem] = useState<{ id: string; name: string } | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
-  const [batchBusy, setBatchBusy] = useState(false);
-  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+  const [processing, setProcessing] = useState(false);
+  const readBusy = processing || saving || mustRefresh || !savedConfig;
+  const batchBusy = !canManage || readBusy;
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number; accepting: boolean } | null>(null);
 
-  const loadConfig = useCallback(async () => {
-    try {
-      const cfg = await fetchDiscoveryConfig();
-      setConfig(cfg);
-      setIgnoreText((cfg.ignore_patterns ?? []).join('\n'));
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError('Failed to load discovery config.');
+  const [sessionCurrent] = useState(() => captureSession(ownerId));
+  const mounted = useRef(true);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+  function currentBatch() {
+    if (!mounted.current) return false;
+    if (sessionCurrent()) return true;
+    setProcessing(false);
+    setBatchProgress(null);
+    setMustRefresh(true);
+    setError('Session changed. Reload the page and review the remaining suggestions.');
+    return false;
+  }
+
+  const loadSuggestions = useCallback(async (filter: string, refresh = false, refreshSystems = refresh) => {
+    if (!sessionCurrent()) {
+      setError('Session changed. Reload the page.');
+      setLoading(false);
+      return;
     }
-  }, [onAuthError]);
-
-  const loadSuggestions = useCallback(async () => {
+    const id = ++requestId.current;
+    if (refresh) setLoading(true);
     try {
-      const data = await fetchDiscoverySuggestions(statusFilter);
+      const [data, cfg, targets] = await Promise.all([
+        fetchDiscoverySuggestions(filter),
+        refresh ? fetchDiscoveryConfig() : null,
+        refreshSystems ? fetchSystems() : null,
+      ]);
+      if (id !== requestId.current || !mounted.current || !sessionCurrent()) return;
+      if ((refresh && (!cfg || typeof cfg.split_by_program !== 'boolean' || typeof cfg.auto_accept !== 'boolean')) ||
+          (refreshSystems && !Array.isArray(targets))) {
+        throw new Error('Invalid Discovery settings.');
+      }
+      if (targets) {
+        setSystems(targets);
+        const available = new Set(targets.filter(t => t.event_source !== 'elasticsearch').map(t => t.id));
+        setMergeTargets(prev => Object.fromEntries(Object.entries(prev).filter(([, id]) => available.has(id))));
+      }
+      if (cfg) {
+        setConfig(cfg);
+        setSavedConfig(cfg);
+        setIgnoreText((cfg.ignore_patterns ?? []).join('\n'));
+        setMergeTargets({});
+        setMustRefresh(false);
+      }
       setSuggestions(data);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError('Failed to load suggestions.');
+      if (id !== requestId.current || !mounted.current || !sessionCurrent()) return;
+      if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
+      setSuggestions([]);
+      setMustRefresh(true);
+      setError('Failed to load Discovery. Refresh before making changes.');
+    } finally {
+      if (id === requestId.current && mounted.current) setLoading(false);
     }
-  }, [statusFilter, onAuthError]);
-
-  const loadSystems = useCallback(async () => {
-    try {
-      const data = await fetchSystems();
-      setSystems(data);
-    } catch { /* ignore */ }
-  }, []);
-
-  const isInitialMount = useRef(true);
+  }, [sessionCurrent, onAuthError]);
 
   useEffect(() => {
-    setLoading(true);
-    Promise.all([loadConfig(), loadSuggestions(), loadSystems()])
-      .finally(() => setLoading(false));
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  useEffect(() => {
-    if (isInitialMount.current) { isInitialMount.current = false; return; }
-    loadSuggestions();
+    void loadSuggestions('pending', true);
   }, [loadSuggestions]);
 
+  // Send only fields edited here. Saving an unrelated limit must not revert
+  // another operator's choice of grouping mode or auto-accept.
+  const changes: Partial<DiscoveryConfig> = Object.fromEntries(
+    Object.entries(config ?? {}).filter(([key, value]) => key !== 'ignore_patterns' &&
+      value !== savedConfig?.[key as keyof DiscoveryConfig]),
+  );
+  if (ignoreText !== (savedConfig?.ignore_patterns ?? []).join('\n')) {
+    changes.ignore_patterns = ignoreText.split('\n').map(line => line.trim()).filter(Boolean);
+  }
+  const dirty = Object.keys(changes).length > 0;
+  const refreshDiscovery = () => {
+    if (processing || saving || !currentBatch()) return;
+    if (dirty && !window.confirm('Discard unsaved Discovery settings and refresh?')) return;
+    setSuccess('');
+    setError('');
+    setAcceptedSystem(null);
+    setSelected(new Set());
+    void loadSuggestions(statusFilter, true);
+  };
+
+  const actionFailed = (err: unknown, context = '') => {
+    if (!currentBatch()) return;
+    if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
+    if (context || !(err instanceof ApiResponseError) || err.status === 409 || err.status >= 500) setMustRefresh(true);
+    setError(context + (err instanceof Error ? err.message : String(err)));
+  };
+
   const handleSaveConfig = async () => {
-    if (!config) return;
+    if (!config || batchBusy || !currentBatch()) return;
     setSaving(true);
     setError('');
     setSuccess('');
     setAcceptedSystem(null);
     try {
-      const patterns = ignoreText
-        .split('\n')
-        .map(l => l.trim())
-        .filter(Boolean);
-      const updated = await updateDiscoveryConfig({ ...config, ignore_patterns: patterns });
+      const updated = await updateDiscoveryConfig(changes);
+      if (!currentBatch()) return;
       setConfig(updated);
+      setSavedConfig(updated);
+      setIgnoreText((updated.ignore_patterns ?? []).join('\n'));
       setSuccess('Configuration saved.');
-      setTimeout(() => setSuccess(''), 3000);
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg || 'Failed to save config.');
+      actionFailed(err);
     } finally {
       setSaving(false);
     }
   };
 
-  const handleAccept = async (s: DiscoverySuggestion) => {
+  const nameFor = (s: DiscoverySuggestion) => (editingNames[s.id] ?? s.suggested_name).trim();
+  const canCreate = (s: DiscoverySuggestion) =>
+    !mergeTargets[s.id] && nameFor(s).length > 0 && nameFor(s).length <= 255;
+
+  const handleSuggestion = async (
+    s: DiscoverySuggestion,
+    action: 'accept' | 'merge' | '24h' | '7d' | 'forever',
+  ) => {
+    if (batchBusy || !currentBatch()) return;
+    const targetId = mergeTargets[s.id];
+    if (action === 'accept' && !canCreate(s)) return;
+    if (action === 'merge' && !targetId) { setError('Select a system to merge into.'); return; }
+    if (action === 'forever' && (!window.confirm('Dismiss this suggestion for 3,650 days?') || !currentBatch())) return;
+    setProcessing(true);
+    setSuccess('');
     setError('');
     setAcceptedSystem(null);
     try {
-      const name = editingNames[s.id] || s.suggested_name;
-      const result = await acceptDiscoverySuggestion(s.id, { name, replay_events: false });
-      setAcceptedSystem({ id: result.system_id, name: result.name });
-      setSuccess(`System "${result.name}" created successfully.`);
-      await loadSuggestions();
-      await loadSystems();
+      if (action === 'accept' || action === 'merge') {
+        const name = nameFor(s);
+        const result = action === 'merge'
+          ? await mergeDiscoverySuggestion(s.id, targetId, savedSplit)
+          : await acceptDiscoverySuggestion(s.id, { name, replay_events: false, expected_split_by_program: savedSplit });
+        if (!currentBatch()) return;
+        setAcceptedSystem({ id: result.system_id, name: result.name });
+        setSuccess(action === 'merge' ? `Merged into "${result.name}".` : `System "${result.name}" created successfully.`);
+      } else {
+        await dismissDiscoverySuggestion(s.id, action);
+      }
+      if (currentBatch()) await loadSuggestions(statusFilter, false, action === 'accept');
     } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg || 'Failed to accept suggestion.');
-    }
-  };
-
-  const handleMerge = async (s: DiscoverySuggestion) => {
-    const targetId = mergeTargets[s.id];
-    if (!targetId) { setError('Select a system to merge into.'); return; }
-    setError('');
-    try {
-      const result = await mergeDiscoverySuggestion(s.id, targetId);
-      setSuccess(`Merged into "${result.name}".`);
-      setTimeout(() => setSuccess(''), 3000);
-      await loadSuggestions();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg || 'Failed to merge suggestion.');
-    }
-  };
-
-  const handleDismiss = async (s: DiscoverySuggestion, duration: '24h' | '7d' | 'forever') => {
-    setError('');
-    try {
-      await dismissDiscoverySuggestion(s.id, duration);
-      await loadSuggestions();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setError(msg || 'Failed to dismiss suggestion.');
+      actionFailed(err);
+    } finally {
+      setProcessing(false);
     }
   };
 
@@ -192,65 +240,58 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
 
   const selectedPending = pendingSuggestions.filter(s => selected.has(s.id));
 
-  const handleBatchAccept = async () => {
-    if (selectedPending.length === 0) return;
-    setBatchBusy(true);
-    setBatchProgress({ done: 0, total: selectedPending.length });
+  const batchCanCreate = selectedPending.every(canCreate);
+  const handleBatch = async (action: 'accept' | '24h' | '7d' | 'forever') => {
+    const total = selectedPending.length;
+    const accepting = action === 'accept';
+    if (!total || batchBusy || (accepting && !batchCanCreate) || !currentBatch()) return;
+    if (total > 1 || action === 'forever') {
+      const duration = action === '24h' ? 'for 24 hours' : action === '7d' ? 'for 7 days' : 'for 3,650 days';
+      const description = accepting
+        ? `Create ${total} new systems? Each selected suggestion creates a separate system. Buffered events will not be replayed.`
+        : `Dismiss ${total} suggestion${total === 1 ? '' : 's'} ${duration}?`;
+      const preview = selectedPending.slice(0, 5).map(s => nameFor(s) || s.suggested_name);
+      if (total > preview.length) preview.push(`… and ${total - preview.length} more`);
+      if (!window.confirm([description, ...preview].join('\n'))) return;
+    }
+    setProcessing(true);
+    setBatchProgress({ done: 0, total, accepting });
     setError('');
-    let created = 0;
-    let failed = 0;
-    for (const s of selectedPending) {
-      try {
-        const name = editingNames[s.id] || s.suggested_name;
-        await acceptDiscoverySuggestion(s.id, { name, replay_events: false });
-        created++;
-      } catch {
-        failed++;
+    setSuccess('');
+    setAcceptedSystem(null);
+    let done = 0;
+    try {
+      for (const s of selectedPending) {
+        if (!currentBatch()) return;
+        if (action === 'accept') {
+          await acceptDiscoverySuggestion(s.id, {
+            name: nameFor(s), replay_events: false, expected_split_by_program: savedSplit,
+          });
+        } else {
+          await dismissDiscoverySuggestion(s.id, action);
+        }
+        if (!currentBatch()) return;
+        done++;
+        setBatchProgress({ done, total, accepting });
       }
-      setBatchProgress({ done: created + failed, total: selectedPending.length });
+      setSelected(new Set());
+      setSuccess(accepting
+        ? `${done} system${done !== 1 ? 's' : ''} created successfully.`
+        : `${done} suggestion${done !== 1 ? 's' : ''} dismissed.`);
+      await loadSuggestions(statusFilter, false, accepting);
+    } catch (err: unknown) {
+      // A lost response can hide an already committed change. Check the
+      // server before touching the remaining rows or retrying this one.
+      actionFailed(err, `Batch stopped. ${done} confirmed, 1 unconfirmed, ${total - done - 1} not attempted. Refresh to review. `);
+    } finally {
+      setBatchProgress(null);
+      setProcessing(false);
     }
-    setBatchBusy(false);
-    setBatchProgress(null);
-    setSelected(new Set());
-    if (failed === 0) {
-      setSuccess(`${created} system${created !== 1 ? 's' : ''} created successfully.`);
-    } else {
-      setSuccess(`${created} created, ${failed} failed.`);
-    }
-    await loadSuggestions();
-    await loadSystems();
-  };
-
-  const handleBatchDismiss = async (duration: '24h' | '7d' | 'forever') => {
-    if (selectedPending.length === 0) return;
-    setBatchBusy(true);
-    setBatchProgress({ done: 0, total: selectedPending.length });
-    setError('');
-    let dismissed = 0;
-    let failed = 0;
-    for (const s of selectedPending) {
-      try {
-        await dismissDiscoverySuggestion(s.id, duration);
-        dismissed++;
-      } catch {
-        failed++;
-      }
-      setBatchProgress({ done: dismissed + failed, total: selectedPending.length });
-    }
-    setBatchBusy(false);
-    setBatchProgress(null);
-    setSelected(new Set());
-    if (failed === 0) {
-      setSuccess(`${dismissed} suggestion${dismissed !== 1 ? 's' : ''} dismissed.`);
-    } else {
-      setSuccess(`${dismissed} dismissed, ${failed} failed.`);
-    }
-    await loadSuggestions();
   };
 
   if (loading) return <div className="loading"><div className="spinner" /> Loading discovery settings...</div>;
 
-  const splitByProgram = config?.split_by_program ?? false;
+  const splitByProgram = savedSplit;
 
   return (
     <div className="discovery-panel">
@@ -282,8 +323,12 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
       {/* ── Configuration ── */}
       <div className="discovery-config-section">
         <h3>Auto-Discovery Configuration</h3>
+        {!canManage && <p className="field-hint">Read only. Managing settings and suggestions requires system management permission.</p>}
+        <p className="field-hint">{mustRefresh || !savedConfig
+          ? 'Refresh to check the current configuration before making changes.'
+          : `Saved auto-accept is ${savedConfig.enabled && savedConfig.auto_accept ? 'on' : 'off'}. Program splitting is ${savedSplit ? 'on' : 'off'}.${dirty ? ' Changes are not saved yet.' : ''}`}</p>
         {config && (
-          <div className="discovery-config-grid">
+          <fieldset className="discovery-config-grid" disabled={batchBusy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
             <div className="discovery-config-col">
               <label className="discovery-toggle">
                 <input
@@ -329,9 +374,10 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
                 />
                 Auto-accept suggestions
                 {config.auto_accept && (
-                  <span className="discovery-auto-accept-warn">(creates systems automatically)</span>
+                  <span className="discovery-auto-accept-warn">Only unambiguous host and IP pairs. Up to 10 systems per cycle.</span>
                 )}
               </label>
+              <p className="field-hint">With both grouping options enabled, the host and IP must match together. Split by program only when names are stable. Numeric PIDs are ignored.</p>
             </div>
             <div className="discovery-config-col">
               <div className="form-group">
@@ -380,11 +426,11 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
                   placeholder={'^scanner-.*\n10\\.0\\.0\\.1'}
                 />
               </div>
-              <button className="btn" onClick={handleSaveConfig} disabled={saving}>
+              <button className="btn" onClick={handleSaveConfig} disabled={saving || !dirty}>
                 {saving ? 'Saving...' : 'Save Configuration'}
               </button>
             </div>
-          </div>
+          </fieldset>
         )}
       </div>
 
@@ -397,16 +443,17 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
               <button
                 key={st}
                 className={`btn btn-sm${statusFilter === st ? '' : ' btn-outline'}`}
-                onClick={() => { setStatusFilter(st); setSelected(new Set()); }}
+                disabled={readBusy}
+                onClick={() => { setStatusFilter(st); setSuggestions([]); setSelected(new Set()); void loadSuggestions(st); }}
               >
                 {st.charAt(0).toUpperCase() + st.slice(1)}
               </button>
             ))}
           </div>
-          <button className="btn btn-sm btn-outline" onClick={loadSuggestions}>Refresh</button>
+          <button className="btn btn-sm btn-outline" disabled={processing || saving} onClick={refreshDiscovery}>Refresh</button>
         </div>
 
-        {selectedPending.length > 0 && (
+        {canManage && selectedPending.length > 0 && (
           <div className="discovery-batch-bar">
             <label className="discovery-select-all">
               <input
@@ -420,23 +467,27 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
                 : `${selectedPending.length} of ${pendingSuggestions.length} selected`}
             </label>
             <div className="discovery-batch-actions">
+              {!batchCanCreate && <span className="field-hint">To create systems, enter a name for each selection and clear any merge targets.</span>}
               <button
                 className="btn btn-sm"
-                onClick={handleBatchAccept}
-                disabled={batchBusy}
+                onClick={() => handleBatch('accept')}
+                disabled={batchBusy || !batchCanCreate}
               >
-                {batchBusy && batchProgress ? `Accepting ${batchProgress.done}/${batchProgress.total}...` : `Accept ${selectedPending.length}`}
+                {batchProgress
+                  ? `${batchProgress.accepting ? 'Accepting' : 'Dismissing'} ${batchProgress.done}/${batchProgress.total}...`
+                  : `Accept ${selectedPending.length}`}
               </button>
               <select
                 className="discovery-dismiss-select"
-                onChange={e => { if (e.target.value) handleBatchDismiss(e.target.value as '24h' | '7d' | 'forever'); e.target.value = ''; }}
+                aria-label="Dismiss selected suggestions"
+                onChange={e => { if (e.target.value) handleBatch(e.target.value as '24h' | '7d' | 'forever'); e.target.value = ''; }}
                 defaultValue=""
                 disabled={batchBusy}
               >
                 <option value="" disabled>Dismiss {selectedPending.length}...</option>
                 <option value="24h">24 hours</option>
                 <option value="7d">7 days</option>
-                <option value="forever">Forever</option>
+                <option value="forever">3,650 days</option>
               </select>
               <button
                 className="btn btn-sm btn-outline"
@@ -459,17 +510,18 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
 
         {suggestions.length === 0 ? (
           <div className="discovery-empty">
-            {statusFilter === 'pending'
+            {mustRefresh ? 'Refresh to load suggestions.' : statusFilter === 'pending'
               ? 'No pending suggestions. Unmatched events will appear here after the grouping engine runs.'
               : `No ${statusFilter} suggestions.`}
           </div>
         ) : (
           <div className="discovery-cards">
-            {pendingSuggestions.length > 0 && selectedPending.length === 0 && (
+            {canManage && pendingSuggestions.length > 0 && selectedPending.length === 0 && (
               <label className="discovery-select-all-hint">
                 <input
                   type="checkbox"
                   checked={false}
+                  disabled={batchBusy}
                   onChange={toggleSelectAll}
                 />
                 Select all to perform batch actions
@@ -486,7 +538,7 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
               >
                 <div className="discovery-card-header">
                   <div className="discovery-card-name">
-                    {s.status === 'pending' && (
+                    {canManage && s.status === 'pending' && (
                       <input
                         type="checkbox"
                         className="discovery-card-checkbox"
@@ -495,9 +547,10 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
                         disabled={batchBusy}
                       />
                     )}
-                    {statusFilter === 'pending' ? (
+                    {canManage && s.status === 'pending' ? (
                       <input
                         type="text"
+                        aria-label="Suggested system name" maxLength={255} disabled={batchBusy}
                         className="discovery-name-input"
                         value={editingNames[s.id] ?? s.suggested_name}
                         onChange={e => setEditingNames(prev => ({ ...prev, [s.id]: e.target.value }))}
@@ -542,7 +595,7 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
                         <span className="discovery-meta-label">
                           {splitByProgram ? 'Program' : 'Observed'}
                         </span>
-                        {(s.program_patterns ?? []).join(', ')}
+                        {(s.program_patterns ?? []).filter(p => !/^\d+$/.test(p)).join(', ') || 'No stable program'}
                       </span>
                     )}
                   </div>
@@ -557,33 +610,38 @@ export function DiscoveryPanel({ onAuthError, onNavigateToSystem }: DiscoveryPan
                   </div>
                 </div>
 
-                {s.status === 'pending' && (
+                {canManage && s.status === 'pending' && (
                   <div className="discovery-card-actions">
-                    <button className="btn btn-sm" onClick={() => handleAccept(s)}>Accept</button>
+                    <span className="field-hint">Exact match on {[
+                      s.host_pattern && 'host', s.ip_pattern && 'IP', splitByProgram && 'program',
+                    ].filter(Boolean).join(' + ') || 'no stable source'}</span>
+                    <button className="btn btn-sm" disabled={batchBusy || !canCreate(s)} onClick={() => handleSuggestion(s, 'accept')}>Accept</button>
                     <div className="discovery-merge-group">
                       <select
-                        className="discovery-merge-select"
+                        aria-label="Merge into system" className="discovery-merge-select" disabled={batchBusy}
                         value={mergeTargets[s.id] ?? ''}
                         onChange={e => setMergeTargets(prev => ({ ...prev, [s.id]: e.target.value }))}
                       >
                         <option value="">Merge into...</option>
-                        {systems.map(sys => (
+                        {systems.filter(sys => sys.event_source !== 'elasticsearch').map(sys => (
                           <option key={sys.id} value={sys.id}>{sys.name}</option>
                         ))}
                       </select>
                       {mergeTargets[s.id] && (
-                        <button className="btn btn-sm btn-outline" onClick={() => handleMerge(s)}>Merge</button>
+                        <button className="btn btn-sm btn-outline" disabled={batchBusy} onClick={() => handleSuggestion(s, 'merge')}>Merge</button>
                       )}
                     </div>
                     <select
                       className="discovery-dismiss-select"
-                      onChange={e => { if (e.target.value) handleDismiss(s, e.target.value as '24h' | '7d' | 'forever'); e.target.value = ''; }}
+                      aria-label="Dismiss suggestion"
+                      disabled={batchBusy}
+                      onChange={e => { if (e.target.value) handleSuggestion(s, e.target.value as '24h' | '7d' | 'forever'); e.target.value = ''; }}
                       defaultValue=""
                     >
                       <option value="" disabled>Dismiss...</option>
                       <option value="24h">24 hours</option>
                       <option value="7d">7 days</option>
-                      <option value="forever">Forever</option>
+                      <option value="forever">3,650 days</option>
                     </select>
                   </div>
                 )}

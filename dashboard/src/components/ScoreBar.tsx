@@ -1,4 +1,6 @@
-import { type SystemScoreInfo } from '../api';
+import { useId } from 'react';
+import type { DashboardSystem, SystemScoreInfo } from '../api';
+import { formatEuDateTime } from '../utils/dateTime';
 
 const CRITERIA_LABELS: Record<string, string> = {
   it_security: 'IT Security',
@@ -27,29 +29,39 @@ function scoreColor(value: number): string {
 
 function scoreLevel(value: number): string {
   if (value >= 0.75) return 'Critical';
-  if (value >= 0.5) return 'Warning';
-  if (value >= 0.25) return 'Moderate';
-  return 'Normal';
+  if (value >= 0.5) return 'High';
+  if (value >= 0.25) return 'Medium';
+  return 'Low';
 }
 
 interface ScoreBarsProps {
   scores: Record<string, SystemScoreInfo>;
+  provisional?: boolean;
   /** If provided, bars become clickable. Called with criterion slug. */
   onCriterionClick?: (slug: string) => void;
   /** Currently selected criterion slug (for highlighting). */
   selectedCriterion?: string | null;
 }
 
-export function ScoreBars({ scores, onCriterionClick, selectedCriterion }: ScoreBarsProps) {
+export function ScoreBars({ scores, provisional, onCriterionClick, selectedCriterion }: ScoreBarsProps) {
+  const scoreId = useId();
   return (
-    <div className="score-bars" role="list" aria-label="Security scores">
+    <div className="score-bars" role="list" aria-label="Latest window scores">
       {CRITERIA_ORDER.map((slug) => {
         const info = scores[slug];
         const raw = info?.effective;
-        // Explicit Number() coercion: PostgreSQL numeric types may arrive as strings
-        const value = Number.isFinite(Number(raw)) ? Math.max(0, Math.min(1, Number(raw))) : 0;
-        const pct = Math.round(value * 100);
         const label = CRITERIA_LABELS[slug] ?? slug;
+        if (!validScore(raw)) {
+          return (
+            <div key={slug} className="score-row score-unavailable" role="listitem">
+              <span className="score-label">{label}</span><span>Unavailable</span>
+            </div>
+          );
+        }
+        const value = Number(raw);
+        const pct = Math.round(value * 100);
+        const color = provisional && value < 0.25 ? 'var(--text-muted)' : scoreColor(value);
+        const level = provisional ? 'Provisional event maximum' : scoreLevel(value);
         const isClickable = !!onCriterionClick;
         const isSelected = selectedCriterion === slug;
 
@@ -68,31 +80,84 @@ export function ScoreBars({ scores, onCriterionClick, selectedCriterion }: Score
             tabIndex={isClickable ? 0 : undefined}
             style={{ cursor: isClickable ? 'pointer' : undefined }}
           >
-            <span className="score-label" id={`score-label-${slug}`}>{label}</span>
+            <span className="score-label" id={`${scoreId}-${slug}`}>{label}</span>
             <div
               className="score-bar-bg"
               role="progressbar"
               aria-valuenow={pct}
               aria-valuemin={0}
               aria-valuemax={100}
-              aria-labelledby={`score-label-${slug}`}
-              aria-valuetext={`${label}: ${pct}% — ${scoreLevel(value)}`}
-              title={isClickable ? `Click to see events scored for ${label}` : `${label}: ${pct}% — ${scoreLevel(value)}`}
+              aria-labelledby={`${scoreId}-${slug}`}
+              aria-valuetext={`${label}: ${pct}% — ${level}`}
+              title={isClickable ? `Click to see events scored for ${label}` : `${label}: ${pct}% — ${level}`}
             >
               <div
                 className="score-bar-fill"
                 style={{
                   width: `${pct}%`,
-                  backgroundColor: scoreColor(value),
+                  backgroundColor: color,
+                  minWidth: value === 0 ? 0 : undefined,
                 }}
               />
             </div>
-            <span className="score-value" style={{ color: scoreColor(value) }} aria-hidden="true">
-              {pct}
+            <span className="score-value" style={{ color }} aria-hidden="true">
+              {pct}%
             </span>
           </div>
         );
       })}
+    </div>
+  );
+}
+
+function validScore(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 && value <= 1;
+}
+
+interface SystemScoresProps extends Omit<ScoreBarsProps, 'scores' | 'provisional'> {
+  system: DashboardSystem;
+  historyDays?: number;
+}
+
+export function SystemScores({ system, historyDays, ...barProps }: SystemScoresProps) {
+  const status = system.score_status ?? (Object.keys(system.scores).length ? 'ready' : 'no_data');
+  const end = system.latest_window?.to;
+  const measured = status === 'ready' || status === 'provisional';
+  const peaks = CRITERIA_ORDER.map(slug => ({ slug, score: system.peak_scores?.[slug] }))
+    .filter(item => validScore(item.score?.effective));
+  const highest = peaks.reduce((best, item) => item.score.effective > best.score.effective ? item : best, peaks[0]);
+  return (
+    <div className="system-scores">
+      <div className={`assessment-status status-${status}`}>
+        <strong>{system.event_only ? 'Event scores' : { ready: 'Latest scores', provisional: 'Provisional scores', pending: 'Analysis pending', no_data: 'No data' }[status]}</strong>
+        {end && <time dateTime={end} title="Latest scheduled window end">{formatEuDateTime(end, { includeSeconds: false })}</time>}
+      </div>
+      {status === 'provisional' && <p className="assessment-note">{system.event_only
+        ? 'Highest active event score per criterion. No scheduled assessment for this window.'
+        : 'Event maxima only. Window analysis is pending.'}</p>}
+      {status === 'pending' && <p className="assessment-note">The latest window has no complete scores yet.</p>}
+      {status === 'no_data' && <p className="assessment-note">No eligible data is available for a current score.</p>}
+      {measured && <ScoreBars scores={system.scores} provisional={status === 'provisional'} {...barProps} />}
+      {highest && (historyDays != null ? (
+        <details className="score-peaks">
+          <summary>Peak scores over {historyDays} day{historyDays === 1 ? '' : 's'}</summary>
+          <p className="assessment-note">Each date shows when that criterion’s peak window ended.</p>
+          {peaks.map(({ slug, score }) => (
+            <div className="score-peak-row" key={slug}>
+              <span>{CRITERIA_LABELS[slug]}</span>
+              <strong>{Math.round(score.effective * 100)}%</strong>
+              <time dateTime={score.to} title={formatEuDateTime(score.from) + ' – ' + formatEuDateTime(score.to)}>
+                {formatEuDateTime(score.to, { includeSeconds: false })}
+              </time>
+            </div>
+          ))}
+        </details>
+      ) : (
+        <div className="score-peaks">
+          <span>Period peak · {CRITERIA_LABELS[highest.slug]} <strong>{Math.round(highest.score.effective * 100)}%</strong></span>
+          <time dateTime={highest.score.to}>{formatEuDateTime(highest.score.to, { includeSeconds: false })}</time>
+        </div>
+      ))}
     </div>
   );
 }

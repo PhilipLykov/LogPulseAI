@@ -251,7 +251,11 @@ function enrich_docker(tag, timestamp, record)
     if json_severity then
         final_severity = json_severity
     end
-    if json_msg then
+    -- Preserve structured application events for the backend JSON parser.
+    -- Lua string patterns cannot safely unpack escaped text or request metadata.
+    local timed_json = msg:match('^%s*{') and msg:match('"time"%s*:%s*"%d%d%d%d%-')
+                        and msg:match('"level"%s*:')
+    if json_msg and not timed_json then
         final_message = json_msg
     end
 

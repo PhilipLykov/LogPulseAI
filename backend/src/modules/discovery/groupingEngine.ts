@@ -2,6 +2,9 @@ import type { Knex } from 'knex';
 import crypto from 'crypto';
 import { localTimestamp } from '../../config/index.js';
 import { logger } from '../../config/logger.js';
+import { identify, coverage, commitSuggestion, canAutoAccept } from './selection.js';
+import { localSourceRules } from '../ingest/sourceMatch.js';
+import { writeAuditLog } from '../../middleware/audit.js';
 
 export interface DiscoveryConfig {
   enabled: boolean;
@@ -83,19 +86,6 @@ function matchesIgnorePatterns(value: string | null, patterns: string[]): boolea
   return false;
 }
 
-/** Find the common prefix for a list of program names (for clustering). */
-function findCommonPrefix(programs: string[]): string | null {
-  if (programs.length < 2) return null;
-  const slashPrefixes = programs
-    .filter(p => p.includes('/'))
-    .map(p => p.split('/')[0]);
-  if (slashPrefixes.length >= 2) {
-    const unique = [...new Set(slashPrefixes)];
-    if (unique.length === 1) return unique[0];
-  }
-  return null;
-}
-
 interface BufferGroup {
   host: string | null;
   source_ip: string | null;
@@ -121,85 +111,24 @@ export async function runGroupingEngine(db: Knex): Promise<{ created: number; up
     logger.debug(`[${localTimestamp()}] Discovery: purged ${purged} expired buffer entries`);
   }
 
-  // 2. Aggregate buffer into groups
-  let groups: BufferGroup[];
-
-  if (cfg.split_by_program) {
-    const rows = await db('discovery_buffer')
-      .select(
-        'host', 'source_ip', 'program',
-        db.raw('COUNT(*)::int as event_count'),
-        db.raw('MIN(received_at) as first_seen'),
-        db.raw('MAX(received_at) as last_seen'),
-      )
-      .groupBy('host', 'source_ip', 'program')
-      .having(db.raw('COUNT(*) >= ?', [cfg.min_events_threshold]));
-
-    groups = rows.map((r: any) => ({
-      host: r.host ?? null,
-      source_ip: r.source_ip ?? null,
-      program: r.program ?? null,
-      event_count: r.event_count,
-      first_seen: r.first_seen,
-      last_seen: r.last_seen,
-      sample_messages: [],
-      programs: r.program ? [r.program] : [],
-    }));
-  } else {
-    const hostRows = cfg.group_by_host ? await db('discovery_buffer')
-      .select(
-        'host',
-        db.raw('COUNT(*)::int as event_count'),
-        db.raw('MIN(received_at) as first_seen'),
-        db.raw('MAX(received_at) as last_seen'),
-        db.raw(`ARRAY_AGG(DISTINCT program) FILTER (WHERE program IS NOT NULL) as programs`),
-      )
-      .whereNotNull('host')
-      .groupBy('host')
-      .having(db.raw('COUNT(*) >= ?', [cfg.min_events_threshold])) : [];
-
-    const hostNames = new Set((hostRows as any[]).map((r: any) => r.host));
-
-    const ipRows = cfg.group_by_ip ? await db('discovery_buffer')
-      .select(
-        'source_ip',
-        db.raw('COUNT(*)::int as event_count'),
-        db.raw('MIN(received_at) as first_seen'),
-        db.raw('MAX(received_at) as last_seen'),
-        db.raw(`ARRAY_AGG(DISTINCT program) FILTER (WHERE program IS NOT NULL) as programs`),
-      )
-      .whereNotNull('source_ip')
-      .where(function() {
-        if (hostNames.size > 0) {
-          this.whereNull('host').orWhereNotIn('host', [...hostNames]);
-        }
-      })
-      .groupBy('source_ip')
-      .having(db.raw('COUNT(*) >= ?', [cfg.min_events_threshold])) : [];
-
-    groups = [
-      ...(hostRows as any[]).map((r: any) => ({
-        host: r.host ?? null,
-        source_ip: null as string | null,
-        program: null as string | null,
-        event_count: r.event_count,
-        first_seen: r.first_seen,
-        last_seen: r.last_seen,
-        sample_messages: [],
-        programs: Array.isArray(r.programs) ? r.programs.filter(Boolean) : [],
-      })),
-      ...(ipRows as any[]).map((r: any) => ({
-        host: null as string | null,
-        source_ip: r.source_ip ?? null,
-        program: null as string | null,
-        event_count: r.event_count,
-        first_seen: r.first_seen,
-        last_seen: r.last_seen,
-        sample_messages: [],
-        programs: Array.isArray(r.programs) ? r.programs.filter(Boolean) : [],
-      })),
-    ];
-  }
+  if (!cfg.group_by_host && !cfg.group_by_ip) return { created: 0, updated: 0, purged, suppressed: 0 };
+  // Keep the joint identity when both dimensions are enabled. Numeric PROCIDs
+  // change at every restart, so they never partition the buffer or bind a rule.
+  const stable = "CASE WHEN btrim(program) !~ '^([0-9]+|-)$' THEN NULLIF(btrim(program),'') END";
+  const { rows } = await db.raw(`
+    WITH base AS (
+      SELECT ${cfg.group_by_host ? "NULLIF(btrim(host),'')" : 'NULL::text'} AS host,
+             ${cfg.group_by_ip ? "NULLIF(btrim(source_ip),'')" : 'NULL::text'} AS source_ip,
+             ${stable} AS observed, received_at FROM discovery_buffer
+    )
+    SELECT host, source_ip, ${cfg.split_by_program ? 'observed' : 'NULL::text'} AS program,
+           COUNT(*)::int AS event_count, MIN(received_at) AS first_seen, MAX(received_at) AS last_seen,
+           (array_agg(DISTINCT observed) FILTER (WHERE observed IS NOT NULL))[1:30] AS programs
+    FROM base WHERE host IS NOT NULL OR source_ip IS NOT NULL
+    GROUP BY host, source_ip${cfg.split_by_program ? ', observed' : ''}
+    HAVING COUNT(*) >= ?
+  `, [cfg.min_events_threshold]);
+  let groups: BufferGroup[] = rows.map((r: BufferGroup) => ({ ...r, programs: r.programs ?? [], sample_messages: [] }));
 
   // 3. Filter by ignore patterns and rate
   groups = groups.filter(g => {
@@ -214,58 +143,8 @@ export async function runGroupingEngine(db: Knex): Promise<{ created: number; up
     return true;
   });
 
-  // 4. Fetch sample messages for each group
-  for (const g of groups) {
-    const sampleRows = await db('discovery_buffer')
-      .select('message_sample')
-      .modify((qb) => {
-        if (g.host) qb.where('host', g.host);
-        else if (g.source_ip) qb.where('source_ip', g.source_ip);
-        if (g.program) qb.where('program', g.program);
-      })
-      .whereNotNull('message_sample')
-      .orderBy('received_at', 'desc')
-      .limit(5);
-    g.sample_messages = sampleRows.map((r: any) => r.message_sample).filter(Boolean);
-  }
-
-  // 5. Load existing log sources and classify as catch-all vs. specific
-  const existingSources = await db('log_sources')
-    .join('monitored_systems', 'log_sources.system_id', 'monitored_systems.id')
-    .select('log_sources.selector', 'monitored_systems.id as system_id', 'monitored_systems.name as system_name');
-
-  const WILDCARD_PATTERNS = new Set(['.*', '^.*$', '.+', '^.+$']);
-
-  function isCatchAllSelector(sel: any): boolean {
-    const groups = Array.isArray(sel) ? sel : [sel];
-    return groups.every((group: any) => {
-      if (!group || typeof group !== 'object') return true;
-      const entries = Object.entries(group).filter(([, v]) => v !== undefined && v !== '');
-      if (entries.length === 0) return true;
-      return entries.every(([, pattern]) => WILDCARD_PATTERNS.has(String(pattern)));
-    });
-  }
-
-  function matchesExistingSource(
-    host: string | null,
-    ip: string | null,
-  ): { systemId: string; isSpecific: boolean } | null {
-    for (const src of existingSources) {
-      try {
-        const sel = typeof src.selector === 'string' ? JSON.parse(src.selector) : src.selector;
-        const selectors = Array.isArray(sel) ? sel : [sel];
-        for (const s of selectors) {
-          if (!s || typeof s !== 'object') continue;
-          const hostMatch = s.host && host && new RegExp(s.host, 'i').test(host);
-          const ipMatch = s.source_ip && ip && new RegExp(s.source_ip, 'i').test(ip);
-          if (hostMatch || ipMatch) {
-            return { systemId: src.system_id, isSpecific: !isCatchAllSelector(sel) };
-          }
-        }
-      } catch { /* skip bad selectors */ }
-    }
-    return null;
-  }
+  const sources = await localSourceRules(db).select('selector', 'priority');
+  let accepted = 0;
 
   // 6. Upsert into discovery_suggestions (skip groups already covered)
   let created = 0;
@@ -274,79 +153,46 @@ export async function runGroupingEngine(db: Knex): Promise<{ created: number; up
   const now = new Date().toISOString();
 
   for (const g of groups) {
-    let displayProgram = g.program;
-    if (!displayProgram && g.programs.length > 1) {
-      const prefix = findCommonPrefix(g.programs);
-      if (prefix) displayProgram = prefix;
-    }
-
-    const groupKey = computeGroupKey(g.host, g.source_ip, displayProgram);
-
-    // If a specific (non-catch-all) source already covers this host/IP,
-    // skip the suggestion entirely and clean up stale data.
-    const sourceMatch = matchesExistingSource(g.host, g.source_ip);
-    if (sourceMatch?.isSpecific) {
-      const stale = await db('discovery_suggestions')
-        .where({ group_key: groupKey })
-        .whereIn('status', ['pending', 'dismissed'])
-        .first('id');
-      if (stale) {
-        await db('discovery_suggestions').where({ id: stale.id }).del();
-      }
-      // Purge covered buffer entries so they don't regenerate next run
-      if (g.host || g.source_ip) {
-        await db('discovery_buffer')
-          .modify((qb) => {
-            if (g.host) qb.where('host', g.host);
-            if (g.source_ip) qb.where('source_ip', g.source_ip);
-          })
-          .del();
-      }
+    const candidate = { host_pattern: g.host, ip_pattern: g.source_ip, program_patterns: g.programs };
+    const identity = identify(candidate, cfg.split_by_program);
+    if (!identity) continue;
+    const key = computeGroupKey(g.host, g.source_ip, g.program);
+    const match = coverage(identity, sources);
+    if (match.covered) {
+      // Let TTL purge the buffer. Deleting by host/IP would lose unrelated programs.
+      await db('discovery_suggestions').where({ group_key: key, status: 'pending' }).del();
       suppressed++;
       continue;
     }
-
-    const suggestedName = generateSuggestedName(g.host, g.source_ip, displayProgram);
-    const mergeTargetId = sourceMatch?.systemId ?? null;
-
-    const existing = await db('discovery_suggestions').where({ group_key: groupKey }).first();
+    const samples = await db('discovery_buffer').where(identity.fields)
+      .whereNotNull('message_sample').orderBy('received_at', 'desc').limit(5).pluck('message_sample');
+    const name = Array.from(generateSuggestedName(g.host, g.source_ip, g.program)).slice(0,255).join('');
+    const fields = {
+      program_patterns: JSON.stringify(identity.programs), sample_messages: JSON.stringify(samples),
+      event_count: g.event_count, last_seen_at: g.last_seen, updated_at: now,
+    };
+    const existing = await db('discovery_suggestions').where({ group_key: key }).first();
+    if (existing?.status === 'dismissed' && (!existing.dismissed_until || new Date(existing.dismissed_until) > new Date())) continue;
+    let saved;
     if (existing) {
-      if (existing.status === 'dismissed' && existing.dismissed_until) {
-        const dismissedUntil = new Date(existing.dismissed_until);
-        if (dismissedUntil > new Date()) continue;
-      }
-      if (existing.status === 'accepted' || existing.status === 'merged') continue;
-
-      await db('discovery_suggestions')
-        .where({ id: existing.id })
-        .update({
-          event_count: g.event_count,
-          last_seen_at: g.last_seen,
-          sample_messages: JSON.stringify(g.sample_messages),
-          program_patterns: JSON.stringify(g.programs),
-          merge_target_id: mergeTargetId,
-          status: 'pending',
-          dismissed_until: null,
-          updated_at: now,
-        });
-      updated++;
+      if (!['pending','dismissed'].includes(existing.status)) continue;
+      [saved] = await db('discovery_suggestions').where({ id: existing.id, status: existing.status })
+        .update({ ...fields, status: 'pending', dismissed_until: null }).returning('*');
+      if (saved) updated++;
     } else {
-      await db('discovery_suggestions').insert({
-        group_key: groupKey,
-        suggested_name: suggestedName,
-        host_pattern: g.host,
-        ip_pattern: g.source_ip,
-        program_patterns: JSON.stringify(g.programs),
-        sample_messages: JSON.stringify(g.sample_messages),
-        event_count: g.event_count,
-        first_seen_at: g.first_seen,
-        last_seen_at: g.last_seen,
-        status: 'pending',
-        merge_target_id: mergeTargetId,
-        created_at: now,
-        updated_at: now,
-      });
-      created++;
+      [saved] = await db('discovery_suggestions').insert({
+        ...fields, group_key: key, suggested_name: name, host_pattern: g.host,
+        ip_pattern: g.source_ip, first_seen_at: g.first_seen, status: 'pending', created_at: now,
+      }).onConflict('group_key').ignore().returning('*');
+      if (saved) created++;
+    }
+    if (saved && cfg.auto_accept === true && accepted < 10 && !match.overlap && canAutoAccept(identity)) {
+      const added = await commitSuggestion(db, saved, identity, name, undefined, true);
+      if (!added) continue;
+      accepted++;
+      sources.push({ selector: identity.selector, priority: 50 });
+      await writeAuditLog(db, { actor: 'discovery', action: 'discovery_auto_accept', resource_type: 'monitored_system',
+        resource_id: added.systemId, details: { suggestion_id: saved.id } });
     }
   }
 

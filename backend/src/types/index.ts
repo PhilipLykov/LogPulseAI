@@ -131,6 +131,7 @@ export interface LogSource {
   id: string;
   system_id: string;
   label: string;
+  description?: string | null;
   selector: LogSourceSelector | LogSourceSelector[];
   priority: number;
   parse_profile?: string | null;
@@ -141,6 +142,7 @@ export interface LogSource {
 export interface CreateLogSourceBody {
   system_id: string;
   label: string;
+  description?: string | null;
   selector: LogSourceSelector | LogSourceSelector[];
   priority?: number;
   parse_profile?: string | null;
@@ -148,6 +150,7 @@ export interface CreateLogSourceBody {
 
 export interface UpdateLogSourceBody {
   label?: string;
+  description?: string | null;
   selector?: LogSourceSelector | LogSourceSelector[];
   priority?: number;
   parse_profile?: string | null;

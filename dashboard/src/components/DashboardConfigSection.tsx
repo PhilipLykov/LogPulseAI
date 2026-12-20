@@ -107,8 +107,7 @@ export function DashboardConfigSection({ onAuthError }: DashboardConfigSectionPr
     <section className="config-section">
       <h3>Dashboard Display</h3>
       <p className="config-section-desc">
-        Configure how the dashboard displays system health scores. The score display window
-        determines how many days of analysis data the score bars represent.
+        Score bars show the latest scheduled window. Historical peaks and manual analyses are separate.
       </p>
 
       {error && (
@@ -129,8 +128,7 @@ export function DashboardConfigSection({ onAuthError }: DashboardConfigSectionPr
         <label className="config-label" htmlFor="score-window-days">
           Score display window (days)
           <span className="config-hint">
-            How many days of scoring history the dashboard score bars reflect.
-            Larger values give a more stable overview; smaller values respond faster to changes.
+            Choose the history period for peak scores, event counts and the latest scheduled window.
             Range: 1–90 days. Default: {defaults?.score_display_window_days ?? 7}.
           </span>
         </label>
@@ -170,9 +168,9 @@ export function DashboardConfigSection({ onAuthError }: DashboardConfigSectionPr
 
       <div className="config-form-group">
         <label className="config-label" htmlFor="reeval-max-events">
-          Re-evaluate max events
+          Max examples for re-evaluation
           <span className="config-hint">
-            Maximum number of events to include in a single re-evaluation run.
+            Limit the examples in the AI prompt. The analysis uses aggregates for the full selected period.
             Range: 50–10000. Default: {defaults?.reeval_max_events ?? 500}.
           </span>
         </label>

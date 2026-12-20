@@ -3,7 +3,8 @@ import type { Knex } from 'knex';
 import { logger } from '../../config/logger.js';
 import { localTimestamp } from '../../config/index.js';
 import { getConnectorAdapter } from './registry.js';
-import { normalizeEntry, computeNormalizedHash, applyTimezoneByName, applyTimezoneOffset } from '../ingest/normalize.js';
+import { DeliveryPrecision, loadPrecisionBoundary } from '../ingest/deliveryPrecision.js';
+import { normalizeEntry, applyTimezoneByName, applyTimezoneOffset } from '../ingest/normalize.js';
 import { redactEvent } from '../ingest/redact.js';
 import { matchSource } from '../ingest/sourceMatch.js';
 import { applyProfileExtraction, getParseProfile } from '../ingest/parseProfiles.js';
@@ -74,6 +75,7 @@ export async function runConnectorPoll(db: Knex): Promise<void> {
 
       const receivedAt = new Date().toISOString();
       const rows: any[] = [];
+      const precision = new DeliveryPrecision(await loadPrecisionBoundary(db));
 
       for (const rawEvent of events) {
         const normalized = normalizeEntry({
@@ -106,7 +108,7 @@ export async function runConnectorPoll(db: Knex): Promise<void> {
         }
 
         const redacted = redactEvent(normalized);
-        const hash = computeNormalizedHash(redacted);
+        const hash = precision.key(redacted);
 
         rows.push({
           id: uuidv4(),
@@ -133,8 +135,10 @@ export async function runConnectorPoll(db: Knex): Promise<void> {
       if (rows.length > 0) {
         await db.transaction(async (trx) => {
           for (let i = 0; i < rows.length; i += 100) {
+            const pending = await precision.excludeLegacy(trx,rows.slice(i, i + 100));
+            if (!pending.length) continue;
             await trx('events')
-              .insert(rows.slice(i, i + 100))
+              .insert(pending)
               .onConflict(['normalized_hash', 'timestamp'])
               .ignore();
           }

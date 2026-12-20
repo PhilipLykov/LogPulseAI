@@ -27,7 +27,7 @@ services:
       context: ../backend
       dockerfile: ../docker/Dockerfile.backend
       args:
-        APP_VERSION: ${APP_VERSION:-0.9.8-beta}
+        APP_VERSION: ${APP_VERSION:-0.10.0-beta}
     ports:
       - "${PORT:-3000}:3000"
     env_file:
@@ -55,7 +55,7 @@ services:
       dockerfile: ../docker/Dockerfile.dashboard
       args:
         - VITE_API_URL=${VITE_API_URL:-http://localhost:3000}
-        - APP_VERSION=${APP_VERSION:-0.9.8-beta}
+        - APP_VERSION=${APP_VERSION:-0.10.0-beta}
     ports:
       - "${DASHBOARD_PORT:-8070}:80"
     depends_on:
@@ -77,7 +77,7 @@ services:
   # UDP packets and all sources appear as the Docker bridge gateway
   # (e.g. 172.17.0.1), breaking source-IP-based routing to systems.
   log-collector:
-    image: fluent/fluent-bit:latest
+    image: fluent/fluent-bit@sha256:eea52a2acac36efb36a1c19b14adce3b739ac2fe75aaa1a2cb6947a314db4caa
     profiles:
       - collector
     network_mode: host

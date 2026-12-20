@@ -5,6 +5,18 @@ All notable changes to LogPulse AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.10.0-beta] - 2026-12-20
+
+- Fix a first-start permission failure in the backend image. Generated credentials go to a private file under the writable data directory.
+
+- Describe service dependencies, normal activity, critical exceptions and shared resources at system and log-source level. Event and summary requests bind notes to the corresponding records. Changing a note invalidates that source’s cached assessments.
+- Distinguish short, attributable switch link transitions from port-security incidents. Recognize confirmed PostgreSQL out-of-space write failures. Guarded scoring preserves a minimum operational risk of 0.95 for qualifying evidence.
+- Improve scheduled and historical processing, scoring retries, ACK and Mark as OK handling, template ownership, delivery diagnostics and summary evidence.
+- Improve source editing, concurrent update detection and recovery after interrupted requests. Update notification formatting, model profiles, token accounting and optional vector retrieval over unique templates and summaries.
+- Update the Fluent Bit collector configuration and image pin. The collector remains optional.
+
+See [upgrade notes](docs/impact-and-upgrade.md) for migrations and cache changes.
+
 ## [0.9.8-beta] - 2026-09-18
 
 ### Added
@@ -88,7 +100,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **New Connector Families (P2.3)**: Three new pull connector types — `pull_victorialogs` (VictoriaLogs LogsQL API), `pull_rabbitmq` (RabbitMQ Management HTTP API), `pull_kafka_rest` (Confluent-compatible Kafka REST Proxy v2). Each connector includes SSRF-safe URL validation, `env:` secret references, event normalization, and cursor management
 - **Async Recalculation Queue (P1.1)**: `recalcEffectiveScores` is now dispatched via a coalescing queue (`recalcQueue.ts`) instead of running synchronously in API handlers. Prevents database contention under load while ensuring all changes are reflected. API responses include `recalc_status: 'queued'`
 - **Hot-Path Database Indexes (P1.3)**: Migration `032_hot_path_indexes` adds optimized indexes on `meta_results(created_at)`, `events(LOWER(severity))`, `events(timestamp WHERE acknowledged_at IS NOT NULL)`, and `effective_scores(system_id, criterion_id, effective_value, window_id)` for dashboard and pipeline hot paths
-- **Secure Bootstrap Credentials (P0.2)**: Admin password and auto-generated API keys are no longer printed to `stdout`. A new `bootstrapSecrets.ts` module writes them to `/app/bootstrap-secrets.txt` with restricted file permissions (mode `0o600`), eliminating the TOCTOU window
+- **Secure Bootstrap Credentials (P0.2)**: Admin password and auto-generated API keys are no longer printed to `stdout`. A new `bootstrapSecrets.ts` module writes them to `/app/data/bootstrap-secrets.txt` with restricted file permissions (mode `0o600`), eliminating the TOCTOU window
 - **Application-Level Multiline Merging for Docker Logs**: New Fluent Bit `MULTILINE_PARSER` (`docker_app_multiline`) detects new log entries by their prefix pattern (bracketed tags, uppercase levels, timestamps, JSON objects) and treats everything else as continuation lines. A `multiline` filter in the pipeline merges continuations into the preceding record's message field before Lua enrichment runs. This prevents applications that format output across multiple lines (arrays, stack traces, objects) from producing fragmented events in the backend
 - **Universal Fragment Detection in Backend Multiline Module**: Expanded the `isFragment()` heuristic in `multiline.ts` Method 3 (generic fragment detection) with new patterns for quoted data-structure elements (`'paxcounter' ]`, `"enabled": true,`), quoted key-value pairs (`"key": value`), short lines ending with trailing commas, and list/diff/separator prefixes (`# - + ~ | *`). This catches continuation fragments even when Fluent Bit's Lua cleanup has stripped leading whitespace
 - **Discovery Suggestion Suppression**: The auto-discovery grouping engine now identifies and skips groups that are already covered by specific (non-catch-all) existing log sources. Stale pending/dismissed suggestions and buffer entries for covered sources are automatically cleaned up, preventing regeneration

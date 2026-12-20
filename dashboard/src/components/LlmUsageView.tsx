@@ -110,10 +110,10 @@ export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
           <h2>AI Usage Log</h2>
           {model && (
             <span className="usage-model-badge">
-              Current model: <strong>{model}</strong>
+              Default model <strong>{model}</strong>
               {pricing && (
                 <span className="usage-pricing-hint">
-                  {' '}(new runs: ${pricing.input}/M in, ${pricing.output}/M out)
+                  {' '}(base rates ${pricing.input}/M input, ${pricing.output}/M output)
                 </span>
               )}
             </span>
@@ -234,10 +234,9 @@ export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
       {records.length > 0 && (
         <div className="usage-footer">
           <span className="usage-disclaimer">
-            Each row uses that run&apos;s model and published OpenAI rates (USD per 1M tokens).
-            Cached input and reasoning tokens are included when the provider reports them.
-            The total above is for every run in the selected period, not only the rows in this table.
-            Actual invoices may still differ (batch discounts, data-residency uplift, unknown model ids).
+            Estimates use the model recorded for each run, which can differ from the default.
+            Stored estimates are retained. Missing estimates use available OpenAI reference rates in USD per million tokens.
+            The total covers the full selected period. Rates for custom providers and long contexts may differ.
           </span>
           <span className="usage-record-count">
             Showing latest {records.length.toLocaleString()} of {totalRuns.toLocaleString()} run{totalRuns !== 1 ? 's' : ''}

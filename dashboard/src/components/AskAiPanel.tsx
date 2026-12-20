@@ -1,30 +1,41 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect, useLayoutEffect, useCallback, useMemo } from 'react';
 import {
   type DashboardSystem,
   type RagHistoryEntry,
+  type AskAiParams,
+  ApiResponseError,
+  captureSession,
+  getStoredUser,
   askAi,
   fetchRagHistory,
   clearRagHistory,
 } from '../api';
 import { EuDateInput } from './EuDateInput';
-import { euToIso } from '../utils/dateTime';
+import { euToIso, isoToEu, formatEuDateTime as formatEuDate } from '../utils/dateTime';
+import { hasPermission } from '../utils/permissions';
 
-// ── EU date format helper (with seconds, for display) ────────
+const SESSION_CHANGED = 'Session changed. Reload this page before continuing.';
+const HISTORY_LIMIT = 100;
 
-function formatEuDate(iso: string): string {
-  try {
-    const d = new Date(iso);
-    if (isNaN(d.getTime())) return iso;
-    const day = String(d.getDate()).padStart(2, '0');
-    const month = String(d.getMonth() + 1).padStart(2, '0');
-    const year = d.getFullYear();
-    const hours = String(d.getHours()).padStart(2, '0');
-    const minutes = String(d.getMinutes()).padStart(2, '0');
-    const seconds = String(d.getSeconds()).padStart(2, '0');
-    return `${day}-${month}-${year} ${hours}:${minutes}:${seconds}`;
-  } catch {
-    return iso;
+type DisplayEntry = RagHistoryEntry & { answeredLocally?: boolean };
+
+// A history read and the current answer can arrive in either order. Reserve
+// exact ID matches before reconciling legacy POSTs that did not return an ID.
+function mergeHistory(recent: DisplayEntry[], saved: RagHistoryEntry[]): DisplayEntry[] {
+  if (!recent.length) return saved;
+  const ids = new Set(recent.map(row => row.id));
+  const remaining = saved.filter(row => !ids.has(row.id));
+  for (const answer of recent) {
+    if (!answer.id.startsWith('local-')) continue;
+    const index = remaining.findIndex(row =>
+      row.system_id === answer.system_id && row.context_used === answer.context_used &&
+      row.answer === answer.answer && row.question === answer.question.replace(/[\r\n\t]/g, '') &&
+      Date.parse(row.created_at) >= Date.parse(answer.created_at) &&
+      (row.from_filter ? Date.parse(row.from_filter) : null) === (answer.from_filter ? Date.parse(answer.from_filter) : null) &&
+      (row.to_filter ? Date.parse(row.to_filter) : null) === (answer.to_filter ? Date.parse(answer.to_filter) : null));
+    if (index >= 0) remaining.splice(index, 1);
   }
+  return [...recent, ...remaining].slice(0, HISTORY_LIMIT);
 }
 
 // ── Props ────────────────────────────────────────────────────
@@ -55,28 +66,53 @@ export function AskAiPanel({
   const [toDate, setToDate] = useState('');
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
-  const [history, setHistory] = useState<RagHistoryEntry[]>([]);
+  const [recent, setRecent] = useState<DisplayEntry[]>([]);
+  const [saved, setSaved] = useState<RagHistoryEntry[]>([]);
+  const history = useMemo(() => mergeHistory(recent, saved), [recent, saved]);
   const [historyLoading, setHistoryLoading] = useState(false);
+  const [historyError, setHistoryError] = useState('');
   const [clearing, setClearing] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement>(null);
   const historyLoaded = useRef(false);
+  const writing = useRef(false);
+  const mounted = useRef(false);
+  const sequence = useRef(0);
+  const [sessionCurrent] = useState(() => captureSession());
+  const [canClear] = useState(() => hasPermission(getStoredUser(), 'privacy:manage'));
+  const busy = loading || clearing;
+  const missingSystem = !fixedSystemId && !!systemId && !systems?.some(s => s.id === systemId);
 
-  // Load persisted history when the panel first expands
+  useLayoutEffect(() => {
+    mounted.current = true;
+    return () => { mounted.current = false; };
+  }, []);
+
+  const current = useCallback(() => {
+    if (!mounted.current) return false;
+    if (sessionCurrent()) return true;
+    setError(SESSION_CHANGED);
+    return false;
+  }, [sessionCurrent]);
+
   const loadHistory = useCallback(async () => {
+    if (!current()) return;
+    setHistoryError('');
     setHistoryLoading(true);
     try {
-      const opts: { system_id?: string; limit?: number } = { limit: 100 };
-      if (fixedSystemId) opts.system_id = fixedSystemId;
-      const rows = await fetchRagHistory(opts);
-      setHistory(rows);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthError(); return; }
-      // silently ignore — user will see empty history
+      const rows = await fetchRagHistory({ system_id: fixedSystemId, limit: HISTORY_LIMIT });
+      if (!current()) return;
+      if (!Array.isArray(rows) || (fixedSystemId && rows.some(row => row.system_id !== fixedSystemId))) {
+        throw new Error('Unexpected history scope.');
+      }
+      setSaved(rows);
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
+      setHistoryError('Could not load saved history.');
     } finally {
-      setHistoryLoading(false);
+      if (mounted.current) setHistoryLoading(false);
     }
-  }, [fixedSystemId, onAuthError]);
+  }, [fixedSystemId, onAuthError, current]);
 
   useEffect(() => {
     if (expanded && !historyLoaded.current) {
@@ -87,95 +123,97 @@ export function AskAiPanel({
 
   // Focus input when panel opens
   useEffect(() => {
-    if (expanded) {
-      setTimeout(() => inputRef.current?.focus(), 100);
-    }
+    if (!expanded) return;
+    const timer = window.setTimeout(() => inputRef.current?.focus(), 100);
+    return () => window.clearTimeout(timer);
   }, [expanded]);
 
   const handleAsk = async () => {
     const q = question.trim();
-    if (!q) return;
+    if (!q || writing.current || busy || !current()) return;
+    if (missingSystem) { setError('The selected system is no longer available. Choose a system.'); return; }
+    const effectiveSystemId = fixedSystemId ?? systemId;
+    const params: AskAiParams = { question: q };
+    if (effectiveSystemId) params.system_id = effectiveSystemId;
+    if (periodMode === 'custom') {
+      for (const key of ['from', 'to'] as const) {
+        const value = (key === 'from' ? fromDate : toDate).trim();
+        if (!value) continue;
+        const iso = euToIso(value);
+        if (!iso || isoToEu(iso) !== value) {
+          setError(`Enter a valid ${key === 'from' ? 'From' : 'To'} date in DD-MM-YYYY HH:MM format.`);
+          return;
+        }
+        params[key] = iso;
+      }
+      if (!params.from && !params.to) {
+        setError('Enter at least one date or select All time.');
+        return;
+      }
+      if (params.from && params.to && Date.parse(params.from) >= Date.parse(params.to)) {
+        setError('From must be earlier than To.');
+        return;
+      }
+    }
 
+    writing.current = true;
     setLoading(true);
     setError('');
-
     try {
-      const params: { question: string; system_id?: string; from?: string; to?: string } = {
-        question: q,
-      };
-
-      // System scope
-      const effectiveSystemId = fixedSystemId ?? systemId;
-      if (effectiveSystemId) params.system_id = effectiveSystemId;
-
-      // Time range
-      if (periodMode === 'custom') {
-        const isoFrom = euToIso(fromDate);
-        const isoTo = euToIso(toDate);
-        if (isoFrom) params.from = isoFrom;
-        if (isoTo) params.to = isoTo;
-      }
-
+      const submitted = new Date().toISOString();
       const res = await askAi(params);
-
-      // Build a synthetic RagHistoryEntry for immediate display
-      // (the backend already saved it; we prepend to avoid a full reload)
-      let sysName: string | null = null;
-      if (fixedSystemId && fixedSystemName) {
-        sysName = fixedSystemName;
-      } else if (effectiveSystemId && systems) {
-        const s = systems.find((sys) => sys.id === effectiveSystemId);
-        sysName = s ? s.name : null;
-      }
-
-      const entry: RagHistoryEntry = {
-        id: crypto.randomUUID?.() ?? String(Date.now()),
+      if (!current()) return;
+      const entry: DisplayEntry = {
+        id: res.history_id || 'local-' + ++sequence.current,
         question: q,
         answer: res.answer,
         system_id: effectiveSystemId || null,
-        system_name: sysName,
+        system_name: fixedSystemName ?? systems?.find(s => s.id === effectiveSystemId)?.name ?? null,
         from_filter: params.from ?? null,
         to_filter: params.to ?? null,
         context_used: res.context_used,
-        created_at: new Date().toISOString(),
+        answeredLocally: res.context_used === 0,
+        created_at: res.created_at && Number.isFinite(Date.parse(res.created_at)) ? res.created_at : submitted,
       };
-
-      setHistory((prev) => [entry, ...prev]);
+      setRecent(prev => [entry, ...prev.filter(row => row.id !== entry.id)].slice(0, HISTORY_LIMIT));
       setQuestion('');
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) {
-        onAuthError();
-        return;
-      }
-      setError(msg);
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      writing.current = false;
+      if (mounted.current) setLoading(false);
     }
   };
 
   const handleClearHistory = async () => {
+    if (!canClear || writing.current || busy || historyLoading || !current()) return;
     const scope = fixedSystemId ? `for "${fixedSystemName}"` : '(all systems)';
-    if (!window.confirm(`Clear all Ask AI history ${scope}?`)) return;
-
+    if (!window.confirm(`Clear shared Ask AI history ${scope} for all users?`) || !current()) return;
+    writing.current = true;
     setClearing(true);
+    setError('');
     try {
       await clearRagHistory(fixedSystemId);
-      setHistory([]);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError(msg);
+      if (!current()) return;
+      setSaved([]);
+      setRecent([]);
+      setHistoryError('');
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
+      setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setClearing(false);
+      writing.current = false;
+      if (mounted.current) setClearing(false);
     }
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    // Ctrl+Enter or Cmd+Enter to submit
-    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
+    if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !e.nativeEvent.isComposing) {
       e.preventDefault();
-      handleAsk();
+      if (!e.repeat) void handleAsk();
     }
   };
 
@@ -206,7 +244,8 @@ export function AskAiPanel({
       {expanded && (
         <div className="ask-ai-body">
           <div className="ask-ai-hint">
-            Ask a natural-language question about your logs and the AI will answer based on meta-analysis context.
+            Ask about published summaries and tracked findings. Questions with matching evidence may incur AI costs.
+            History is shared with other Ask AI users.
             {fixedSystemName
               ? <> Scoped to <strong>{fixedSystemName}</strong>.</>
               : ' You can optionally narrow by system and time range.'
@@ -218,8 +257,9 @@ export function AskAiPanel({
             {!fixedSystemId && systems && systems.length > 0 && (
               <div className="ask-ai-filter-group">
                 <label>System</label>
-                <select value={systemId} onChange={(e) => setSystemId(e.target.value)}>
+                <select aria-label="System" disabled={busy} value={systemId} onChange={(e) => setSystemId(e.target.value)}>
                   <option value="">All systems</option>
+                  {missingSystem && <option value={systemId} disabled>System unavailable</option>}
                   {systems.map((s) => (
                     <option key={s.id} value={s.id}>{s.name}</option>
                   ))}
@@ -229,6 +269,7 @@ export function AskAiPanel({
             <div className="ask-ai-filter-group">
               <label>Period</label>
               <select
+                aria-label="Period" disabled={busy}
                 value={periodMode}
                 onChange={(e) => setPeriodMode(e.target.value as 'all' | 'custom')}
               >
@@ -238,17 +279,21 @@ export function AskAiPanel({
             </div>
             {periodMode === 'custom' && (
               <>
-                <div className="ask-ai-filter-group">
-                  <label>From</label>
-                  <EuDateInput value={fromDate} onChange={setFromDate} />
-                </div>
-                <div className="ask-ai-filter-group">
-                  <label>To</label>
-                  <EuDateInput value={toDate} onChange={setToDate} />
-                </div>
+                <label className="ask-ai-filter-group">
+                  From
+                  <EuDateInput disabled={busy} value={fromDate} onChange={setFromDate} />
+                </label>
+                <label className="ask-ai-filter-group">
+                  To
+                  <EuDateInput disabled={busy} value={toDate} onChange={setToDate} />
+                </label>
               </>
             )}
           </div>
+
+          {periodMode === 'custom' && (
+            <div className="ask-ai-hint">Use local time. Leave one date blank for an open range.</div>
+          )}
 
           {/* ── Question input ── */}
           <div className="ask-ai-input-row">
@@ -261,12 +306,12 @@ export function AskAiPanel({
               placeholder="e.g. What were the main issues in the last 24 hours?"
               rows={2}
               maxLength={500}
-              disabled={loading}
+              disabled={busy}
             />
             <button
               className="btn btn-accent ask-ai-submit"
               onClick={handleAsk}
-              disabled={loading || !question.trim()}
+              disabled={busy || !question.trim()}
             >
               {loading ? 'Thinking...' : 'Ask'}
             </button>
@@ -279,15 +324,24 @@ export function AskAiPanel({
           {history.length > 0 && (
             <div className="ask-ai-history-header">
               <span className="ask-ai-history-title">
-                Chat History ({history.length})
+                Chat History ({history.length}){!fixedSystemId && ' · All systems'}
               </span>
-              <button
+              {canClear && <button
                 className="btn btn-xs btn-outline"
                 onClick={handleClearHistory}
-                disabled={clearing}
+                disabled={busy || historyLoading}
                 title="Clear all chat history"
               >
                 {clearing ? '...' : 'Clear History'}
+              </button>}
+            </div>
+          )}
+
+          {historyError && (
+            <div className="error-msg" role="alert">
+              {historyError}{' '}
+              <button className="btn btn-xs btn-outline" onClick={loadHistory} disabled={busy || historyLoading}>
+                Retry history
               </button>
             </div>
           )}
@@ -304,11 +358,12 @@ export function AskAiPanel({
                   <div className="ask-ai-entry-header">
                     <span className="ask-ai-entry-q">Q: {h.question}</span>
                     <span className="ask-ai-entry-meta">
-                      {h.system_name ?? 'All systems'}
+                      {h.system_name ?? (h.system_id ? 'Unknown system' : 'All systems')}
                       {' · '}
                       {periodLabel(h)}
                       {' · '}
-                      {h.context_used} context window{h.context_used !== 1 ? 's' : ''}
+                      {h.context_used === 0 ? 'No matching evidence' : `${h.context_used} context item${h.context_used !== 1 ? 's' : ''}`}
+                      {h.answeredLocally && ' · Answered locally'}
                       {' · '}
                       {formatEuDate(h.created_at)}
                     </span>

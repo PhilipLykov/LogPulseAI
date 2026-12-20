@@ -7,28 +7,122 @@ import {
   getStoredUser,
   setStoredUser,
   getStoredApiKey,
+  captureSession,
   clearSession,
   logout as apiLogout,
   fetchCurrentUser,
 } from './api';
 import { SystemCard } from './components/SystemCard';
-import { DrillDown } from './components/DrillDown';
+import { DrillDown, type ScoreNotice } from './components/DrillDown';
 import { LoginForm } from './components/LoginForm';
 import { SettingsView } from './components/SettingsView';
 import { LlmUsageView } from './components/LlmUsageView';
 import { EventExplorerView } from './components/EventExplorerView';
 import { AskAiPanel } from './components/AskAiPanel';
 import { hasPermission } from './utils/permissions';
+import { canManageNormalRules } from './utils/normalBehavior';
 import './index.css';
 
 type View = 'dashboard' | 'settings' | 'ai-usage' | 'events';
 
+function dashboardSession(currentUser: CurrentUser | null, validating = false) {
+  return { currentUser, validating, sessionCurrent: captureSession(currentUser?.id) };
+}
+
 export default function App() {
-  const [authenticated, setAuthenticated] = useState(!!getStoredApiKey());
-  const [currentUser, setCurrentUser] = useState<CurrentUser | null>(getStoredUser());
+  const [session, setSession] = useState(() => {
+    if (!getStoredApiKey()) return null;
+    const user = getStoredUser();
+    return dashboardSession(user, !user);
+  });
+  const [signingOut, setSigningOut] = useState(false);
+
+  useEffect(() => {
+    if (!session || signingOut) return;
+    // Another tab may have replaced the operator. Discard this view without
+    // sending a logout or clearing credentials belonging to the new login.
+    const checkSession = () => {
+      if (!session.sessionCurrent()) setSession(previous => previous === session ? null : previous);
+    };
+    window.addEventListener('storage', checkSession);
+    return () => window.removeEventListener('storage', checkSession);
+  }, [session, signingOut]);
+
+  useEffect(() => {
+    if (!session?.validating) return;
+    let active = true;
+    void fetchCurrentUser().then(res => {
+      if (!active || !session.sessionCurrent()) return;
+      if (res.user) setStoredUser(res.user);
+      setSession(dashboardSession(res.user ?? null));
+    }).catch(() => {
+      if (!active || !session.sessionCurrent()) return;
+      clearSession();
+      setSession(null);
+    });
+    return () => { active = false; };
+  }, [session]);
+
+  const handleLogout = useCallback(async () => {
+    if (!session) return;
+    if (!session.sessionCurrent()) {
+      setSession(previous => previous === session ? null : previous);
+      return;
+    }
+    setSigningOut(true);
+    try {
+      await apiLogout();
+    } finally {
+      setSession(previous => previous === session ? null : previous);
+      setSigningOut(false);
+    }
+  }, [session]);
+
+  if (signingOut || session?.validating) {
+    return <div className="loading" role="status">{signingOut ? 'Signing out…' : 'Checking session…'}</div>;
+  }
+  if (!session) return <LoginForm onLogin={user => setSession(dashboardSession(user))} />;
+  return <Dashboard session={session} handleLogout={handleLogout} />;
+}
+
+// All dashboard state belongs to one mounted login, including discovery,
+// selection, stale scores, pending writes and refresh errors.
+function Dashboard({ session, handleLogout }: {
+  session: ReturnType<typeof dashboardSession>;
+  handleLogout: () => void;
+}) {
+  const { currentUser, sessionCurrent } = session;
   const [view, setView] = useState<View>('dashboard');
   const [systems, setSystems] = useState<DashboardSystem[]>([]);
   const [selectedSystem, setSelectedSystem] = useState<DashboardSystem | null>(null);
+  // A committed ACK or recalculation invalidates both the card and the open
+  // details. Only a successful, current dashboard response can restore them.
+  const [staleScores, setStaleScores] = useState<ReadonlySet<string>>(new Set());
+  // A group and a period can overlap. Keep each system's pending write here
+  // so Back, tab changes and dashboard reads can't re-enable a conflicting one.
+  const scoreWrites = useRef(new Set<string>());
+  const [busySystems, setBusySystems] = useState<ReadonlySet<string>>(new Set());
+  // Keep one receipt per system in this login. A GET only refreshes scores,
+  // it cannot confirm whether an interrupted POST committed or reveal a failed recalculation.
+  const [scoreNotices, setScoreNotices] = useState<ReadonlyMap<string, ScoreNotice>>(new Map());
+  const updateScoreNotice = useCallback((id: string, notice?: ScoreNotice) => {
+    if (!sessionCurrent()) return;
+    setScoreNotices(previous => {
+      const next = new Map(previous);
+      if (notice) next.set(id, notice);
+      else next.delete(id);
+      return next;
+    });
+  }, [sessionCurrent]);
+  const beginScoreWrite = useCallback((id: string) => {
+    const active = scoreWrites.current;
+    if (active.has(id)) return;
+    active.add(id);
+    setBusySystems(new Set(active));
+    return () => {
+      if (scoreWrites.current === active && active.delete(id)) setBusySystems(new Set(active));
+    };
+  }, []);
   const [loading, setLoading] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState('');
@@ -37,39 +131,11 @@ export default function App() {
   const [settingsInitialTab, setSettingsInitialTab] = useState<string | undefined>(undefined);
   const fetchId = useRef(0);
 
-  // Validate session and load user info on app load
-  useEffect(() => {
-    if (authenticated && !currentUser) {
-      fetchCurrentUser()
-        .then((res) => {
-          if (res.user) {
-            setCurrentUser(res.user);
-            setStoredUser(res.user);
-          }
-        })
-        .catch(() => {
-          // Session expired
-          clearSession();
-          setAuthenticated(false);
-          setCurrentUser(null);
-        });
-    }
-  }, [authenticated, currentUser]);
-
-  const handleLogout = useCallback(async () => {
-    await apiLogout();
-    setAuthenticated(false);
-    setCurrentUser(null);
-    setSystems([]);
-    setSelectedSystem(null);
-    setLastRefreshed(null);
-    setView('dashboard');
-  }, []);
-
   const systemsRef = useRef<DashboardSystem[]>([]);
   systemsRef.current = systems;
 
   const loadSystems = useCallback(async (isManual = false) => {
+    if (!sessionCurrent()) return;
     const id = ++fetchId.current;
     if (systemsRef.current.length === 0) setLoading(true);
     if (isManual) {
@@ -82,8 +148,9 @@ export default function App() {
         fetchDashboardSystems(),
         fetchDiscoverySuggestionCount().catch(() => ({ count: 0 })),
       ]);
-      if (id !== fetchId.current) return;
+      if (id !== fetchId.current || !sessionCurrent()) return;
       setSystems(data);
+      setStaleScores(new Set());
       setDiscoveryCount(discCount.count);
       setLastRefreshed(new Date());
       setSelectedSystem((prev) => {
@@ -92,36 +159,29 @@ export default function App() {
         return updated ?? null;
       });
     } catch (err: unknown) {
-      if (id !== fetchId.current) return;
+      if (id !== fetchId.current || !sessionCurrent()) return;
       const message = err instanceof Error ? err.message : String(err);
       if (message.includes('Authentication')) {
         handleLogout();
       }
       setError(message || 'Unknown error');
     } finally {
-      if (id === fetchId.current) {
+      if (id === fetchId.current && sessionCurrent()) {
         setLoading(false);
         setRefreshing(false);
       }
     }
-  }, [handleLogout]);
+  }, [handleLogout, sessionCurrent]);
 
   useEffect(() => {
-    if (authenticated) {
-      loadSystems();
-      const interval = setInterval(() => loadSystems(), 30_000);
-      return () => clearInterval(interval);
-    }
-  }, [authenticated, loadSystems]);
-
-  const handleLogin = (user: CurrentUser) => {
-    setCurrentUser(user);
-    setAuthenticated(true);
-  };
-
-  if (!authenticated) {
-    return <LoginForm onLogin={handleLogin} />;
-  }
+    const requests = fetchId;
+    void loadSystems();
+    const interval = setInterval(() => { void loadSystems(); }, 30_000);
+    return () => {
+      requests.current++;
+      clearInterval(interval);
+    };
+  }, [loadSystems]);
 
   const switchToSettings = () => {
     setView('settings');
@@ -145,11 +205,12 @@ export default function App() {
   };
 
   // Permission checks for UI visibility
-  const canViewSettings = hasPermission(currentUser, 'systems:view') ||
-    hasPermission(currentUser, 'ai_config:view') ||
-    hasPermission(currentUser, 'users:manage') ||
-    hasPermission(currentUser, 'audit:view') ||
-    hasPermission(currentUser, 'api_keys:manage');
+  // Include custom roles with only one of the tabs supported by SettingsView.
+  const canViewSettings = [
+    'systems:view', 'ai_config:view', 'notifications:view', 'database:view',
+    'elasticsearch:view', 'privacy:view', 'users:manage', 'roles:manage',
+    'api_keys:manage', 'audit:view',
+  ].some(permission => hasPermission(currentUser, permission)) || canManageNormalRules(currentUser);
   const canViewAiUsage = hasPermission(currentUser, 'ai_usage:view');
 
   // Role label for display
@@ -161,7 +222,7 @@ export default function App() {
         <div className="header-left">
           <h1>
             <span>Log</span>Pulse AI
-            <span className="version-tag">v0.9.8-beta</span>
+            <span className="version-tag">v0.10.0-beta</span>
           </h1>
           <nav className="header-nav" role="tablist" aria-label="Main navigation">
             <button
@@ -239,14 +300,23 @@ export default function App() {
       ) : view === 'ai-usage' ? (
         <LlmUsageView onAuthError={handleLogout} />
       ) : view === 'settings' ? (
-        <SettingsView onAuthError={handleLogout} currentUser={currentUser} initialTab={settingsInitialTab} onTabConsumed={() => setSettingsInitialTab(undefined)} />
+        <SettingsView onAuthError={handleLogout} currentUser={currentUser} dashboardSystems={systems}
+          initialTab={settingsInitialTab} onTabConsumed={() => setSettingsInitialTab(undefined)} />
       ) : selectedSystem ? (
         <DrillDown
           system={selectedSystem}
           onBack={() => setSelectedSystem(null)}
           onAuthError={handleLogout}
           currentUser={currentUser}
-          onRefreshSystem={() => loadSystems()}
+          scoresStale={staleScores.has(selectedSystem.id)}
+          scoreBusy={busySystems.has(selectedSystem.id)}
+          beginScoreWrite={beginScoreWrite}
+          scoreNotice={scoreNotices.get(selectedSystem.id)}
+          onScoreNotice={updateScoreNotice}
+          onRefreshSystem={scoresChanged => {
+            if (scoresChanged) setStaleScores(prev => new Set(prev).add(selectedSystem.id));
+            void loadSystems();
+          }}
         />
       ) : (
         <>
@@ -286,6 +356,9 @@ export default function App() {
               <SystemCard
                 key={s.id}
                 system={s}
+                scoresStale={staleScores.has(s.id)}
+                scoreBusy={busySystems.has(s.id)}
+                reviewUpdate={scoreNotices.get(s.id)?.review}
                 onClick={() => setSelectedSystem(s)}
               />
             ))}

@@ -1,4 +1,7 @@
 import { createHash } from 'node:crypto';
+import { isIPv6 } from 'node:net';
+import { logOutcomeLevel } from './logOutcome.js';
+import { isStorageFailure } from './storageFailure.js';
 import type { IngestEntry, NormalizedEvent } from '../../types/index.js';
 
 /** Pino/Bunyan numeric log levels → canonical severity names. */
@@ -6,38 +9,196 @@ const PINO_LEVEL_MAP: Record<number, string> = {
   10: 'debug', 20: 'debug', 30: 'info', 40: 'warning', 50: 'error', 60: 'critical',
 };
 
-/**
- * Try to parse a JSON message body and extract severity + human-readable message.
- * Handles Pino, Bunyan, Winston, and generic structured loggers.
- * Returns null if the message is not JSON or extraction fails.
- */
-function tryParseJsonMessage(message: string): { severity?: string; message?: string } | null {
+function parseUnsignedInteger(value: unknown): number | undefined {
+  const n = typeof value === 'string' && /^\d+$/.test(value.trim()) ? Number(value) : value;
+  return typeof n === 'number' && Number.isSafeInteger(n) && n >= 0 ? n : undefined;
+}
+
+function syslogValue(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 && value !== '-' ? value : undefined;
+}
+
+/** Fluent Bit spells PROCID, MSGID and STRUCTURED-DATA pid, msgid and extradata.
+ * Preserve the original numeric-PID format for 3164 and simple 5424 records.
+ * Extended headers may carry secrets. Keep only one digest of the complete
+ * tuple, including the old components so a different process stays distinct. */
+function syslogIdentity(entry: IngestEntry) {
+  const pid = parseUnsignedInteger(entry.pid);
+  const seq = parseUnsignedInteger(entry.seq);
+  const procid = pid ?? syslogValue(entry.pid);
+  const msgid = syslogValue(entry.msgid);
+  const sd = syslogValue(entry.extradata);
+  if (typeof procid === 'string' || (msgid && !/^[A-Za-z0-9@_.:-]{1,32}$/.test(msgid)) || sd) {
+    // JSON array boundaries are unambiguous even with escaped or repeated SD elements.
+    const header = JSON.stringify(['rfc5424-v1', procid, seq, msgid, sd]);
+    return { rfc5424_sha256: createHash('sha256').update(header).digest('hex') };
+  }
+  if (pid !== undefined || seq !== undefined || msgid) return { pid, seq, msgid };
+}
+
+/** Numeric severity is ambiguous. Only a logger's level field uses the Pino 10–60 scale. */
+export function normalizeSeverity(value: unknown, loggerLevel = false): string | undefined {
+  const n = parseUnsignedInteger(value);
+  if (n !== undefined) return n <= 7 ? syslogSeverityToString(n) : loggerLevel ? PINO_LEVEL_MAP[n] : undefined;
+  if (typeof value !== 'string') return undefined;
+  const key = value.trim().toLowerCase();
+  if (Object.hasOwn(SEVERITY_CANONICAL, key)) return SEVERITY_CANONICAL[key];
+  if (Object.hasOwn(SEVERITY_PRIORITY, key)) return key;
+  return undefined;
+}
+
+/** Merge transport and application levels conservatively. Unknown codes have no rank. */
+export function strongestSeverity(...levels: (string | undefined)[]): string | undefined {
+  let result: string | undefined;
+  for (const level of levels) {
+    if (level && Object.hasOwn(SEVERITY_PRIORITY, level) &&
+        (!result || SEVERITY_PRIORITY[level] < SEVERITY_PRIORITY[result])) result = level;
+  }
+  return result;
+}
+
+// These numeric fields frequently carry the only difference between routine
+// and failing requests. Preserve them before discarding the JSON envelope.
+function operationalFields(entry: Record<string, unknown>): string[] {
+  const fields: string[] = [];
+  const response = entry.res && typeof entry.res === 'object' ? entry.res as Record<string, unknown> : {};
+  const status = parseUnsignedInteger(entry.http_status ?? entry.statusCode ?? entry.status_code ??
+    response.statusCode ?? entry.status);
+  if (status !== undefined && status >= 100 && status <= 599) fields.push('http_status=' + status);
+  for (const key of ['responseTime', 'duration_ms', 'latency_ms', 'used_percent', 'exit_code']) {
+    const raw = entry[key];
+    const value = typeof raw === 'string' && /^-?\d+(\.\d+)?$/.test(raw) ? Number(raw) : raw;
+    if (typeof value === 'number' && Number.isFinite(value)) fields.push(key + '=' + value);
+  }
+  return fields;
+}
+
+function tryParseJsonMessage(message: string, parsed?: Record<string, unknown>): { severity?: string; message?: string; fields?: string[] } | null {
   const trimmed = message.trim();
   if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
 
   try {
-    const obj = JSON.parse(trimmed);
+    const obj = parsed ?? JSON.parse(trimmed);
     if (typeof obj !== 'object' || obj === null || Array.isArray(obj)) return null;
 
     const result: { severity?: string; message?: string } = {};
 
-    const levelVal = obj.level ?? obj.severity ?? obj.loglevel ?? obj.lvl;
-    if (typeof levelVal === 'number') {
-      result.severity = PINO_LEVEL_MAP[levelVal] ?? (levelVal <= 7 ? syslogSeverityToString(levelVal) : undefined);
-    } else if (typeof levelVal === 'string' && levelVal.trim().length > 0) {
-      const lower = levelVal.toLowerCase().trim();
-      result.severity = SEVERITY_CANONICAL[lower] ?? lower;
-    }
+    result.severity = strongestSeverity(
+      normalizeSeverity(obj.level, true), normalizeSeverity(obj.severity),
+      normalizeSeverity(obj.loglevel, true), normalizeSeverity(obj.lvl, true),
+    );
+
+    // A service transition is itself the evidence. Extracting only "message"
+    // loses the service, event kind and corroborating summary used in scoring.
+    if (obj.event === 'service_health_transition' && typeof obj.service === 'string'
+        && typeof obj.summary === 'string' && typeof obj.message === 'string'
+        && Object.keys(obj).length === 4) return null;
 
     const msgVal = obj.msg ?? obj.message ?? obj.text;
     if (typeof msgVal === 'string' && msgVal.trim().length > 0) {
       result.message = msgVal.trim();
     }
 
-    return (result.severity || result.message) ? result : null;
+    return result.message ? { ...result, fields: operationalFields(obj) } : result.severity ? result : null;
   } catch {
     return null;
   }
+}
+
+// Set only by adaptSyslog after validating a non-NIL sender clock. Unlike
+// a JSON field this flag cannot come from a client or leak into event.raw.
+export const VALIDATED_SYSLOG_TIME = Symbol('rfc5424.sender-time');
+
+/**
+ * A collector can deliver complete JSON log lines as one multiline message.
+ * Split only unambiguous records. Never split stack traces, nested JSON,
+ * external connector records or partially valid batches. The inner timestamp
+ * must be plausible against receipt or the envelope (including delayed replay).
+ */
+export function expandStructuredLogs(entries: unknown[], receivedAt: string, maxExtra: number): unknown[] {
+  const result: unknown[] = [];
+  const now = Date.parse(receivedAt);
+  for (const value of entries) {
+    const entry = value as IngestEntry;
+    const text = entry?.message;
+    if (typeof text !== 'string' || text.length > 65536 || entry.external_id || entry.connector_id ||
+        !text.trimStart().startsWith('{') || !text.includes('"time"')) {
+      result.push(value);
+      continue;
+    }
+    const lines = text.trim().split(/\r?\n/, 33);
+    const stamp = typeof entry.timestamp === 'string' ? Date.parse(entry.timestamp) : NaN;
+    if (lines.length > 32 || lines.length - 1 > maxExtra) {
+      result.push(value);
+      continue;
+    }
+    // Avoid replicating large metadata (including any unconsumed aliases).
+    const {message: _message, ...context} = entry;
+    let metadataSize = Infinity;
+    try { metadataSize = JSON.stringify(context).length; } catch { /* fall through unchanged */ }
+    if (metadataSize > 2048) {
+      result.push(value);
+      continue;
+    }
+    const parts: Array<{time: string; level: string; line: string; obj: Record<string, unknown>}> = [];
+    for (const line of lines) {
+      try {
+        const obj = JSON.parse(line);
+        const level = normalizeSeverity(obj?.level, true);
+        if (!level || typeof obj.message !== 'string' || !obj.message.trim() ||
+            typeof obj.time !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/.test(obj.time)) break;
+        const time = Date.parse(obj.time);
+        if (!Number.isFinite(time) || new Date(time).toISOString() !== obj.time) break;
+        const current = Math.abs(time - now) <= 300_000;
+        const replay = Math.abs(time - stamp) <= 300_000;
+        if (!current && !replay) break;
+        parts.push({ time: obj.time, level, line, obj });
+      } catch { break; }
+    }
+    if (parts.length !== lines.length) {
+      result.push(value);
+      continue;
+    }
+    maxExtra -= parts.length - 1;
+    const common = normalizeSeverity(entry.severity);
+    const composite = parts.length > 1 && parts.some(p => p.level === common);
+    // A single JSON line can repeat the sender's instant at lower precision.
+    // Preserve the original fraction only when both clocks name the same
+    // millisecond. A batch or a distinct application time owns its own clock.
+    const keepSenderTime = parts.length === 1 && VALIDATED_SYSLOG_TIME in entry &&
+      stamp === Date.parse(parts[0].time);
+    for (const part of parts) {
+      // A wrapper's derived level can belong to a sibling. Independent PRI,
+      // OTel and stronger envelope-only signals still go through normalization.
+      result.push({ ...context, timestamp: keepSenderTime ? entry.timestamp : part.time, message: part.line,
+        severity: composite ? undefined : entry.severity, [STRUCTURED_LINE]: part.obj });
+    }
+  }
+  return result;
+}
+
+const STRUCTURED_LINE = Symbol('logpulse.line');
+
+// Only a validated Fluent Bit header can set this value. A caller's raw
+// metadata cannot supply it, and custom raw redaction cannot erase it.
+const RFC5424_HEADER = Symbol('rfc5424-header');
+
+// Preserve only the validated remainder below one millisecond. An enumerable
+// symbol survives the redaction spread, cannot be provided by incoming JSON
+// and is not serialized into the event payload or the model context.
+const SUB_MS = Symbol('sub-ms-ns');
+export function deliveryRemainder(event: NormalizedEvent): number {
+  // idx_events_connector_external identifies a source record at ms resolution.
+  if (event.connector_id != null && event.external_id != null) return 0;
+  return (event as NormalizedEvent & { [SUB_MS]?: number })[SUB_MS] ?? 0;
+}
+export function discardRemainder(event: NormalizedEvent): void {
+  delete (event as NormalizedEvent & { [SUB_MS]?: number })[SUB_MS];
+}
+
+function fractionNs(raw: string): number {
+  const part = /^\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d\.\d{3}(\d{1,6})(?:Z|[+-]\d\d:?\d\d)?$/i.exec(raw.trim());
+  return part ? Number(part[1].padEnd(6,'0')) : 0;
 }
 
 /**
@@ -53,12 +214,26 @@ export function normalizeEntry(entry: IngestEntry): NormalizedEvent | null {
   }
 
   // Try to unpack JSON structured logs (Pino, Bunyan, Winston)
-  const jsonParsed = tryParseJsonMessage(message);
-  const effectiveMessage = jsonParsed?.message ?? message;
+  const structured = (entry as IngestEntry & { [STRUCTURED_LINE]?: Record<string, unknown> })[STRUCTURED_LINE];
+  const jsonParsed = tryParseJsonMessage(message, structured);
+  const fields = [...operationalFields(entry), ...(jsonParsed?.fields ?? [])];
+  // Preserve routing details for split requests. Distinct paths in the same
+  // millisecond must not collide. Omit query strings from storage and prompts.
+  const body = jsonParsed?.message ?? message;
+  const evidence = fields.length ? [body.trim(), ...new Set(fields)].join(' ') : body;
+  if (structured) {
+    const obj = structured;
+    if (typeof obj.method === 'string' && /^[A-Z]{2,10}$/.test(obj.method)) fields.push('method=' + obj.method);
+    if (typeof obj.path === 'string' && obj.path.startsWith('/')) fields.push('path=' + obj.path.split(/[?#]/, 1)[0]);
+    if (typeof obj.reason === 'string' && obj.reason.trim()) fields.push('reason=' + obj.reason.trim());
+  }
+  // Never derive severity from URL segments or other routing metadata.
+  const effectiveMessage = structured ? [body.trim(), ...new Set(fields)].join(' ') : evidence;
 
   // Resolve timestamp: try multiple common field names
   let timestamp = entry.timestamp ?? (entry as any).time ?? (entry as any)['@timestamp'];
   let timestampHadTzInfo = false;
+  let remainder = 0;
   if (!timestamp) {
     timestamp = new Date().toISOString();
   } else if (typeof timestamp === 'number') {
@@ -66,6 +241,7 @@ export function normalizeEntry(entry: IngestEntry): NormalizedEvent | null {
     if (timestamp > 1e18) {
       timestamp = new Date(timestamp / 1_000_000).toISOString();
     } else if (timestamp > 1e15) {
+      if (Number.isSafeInteger(timestamp)) remainder = (timestamp % 1000) * 1000;
       timestamp = new Date(timestamp / 1_000).toISOString();
     } else if (timestamp > 1e12) {
       timestamp = new Date(timestamp).toISOString();
@@ -78,96 +254,28 @@ export function normalizeEntry(entry: IngestEntry): NormalizedEvent | null {
     if (isNaN(d.getTime())) {
       timestamp = new Date().toISOString();
     } else {
+      remainder = fractionNs(timestamp);
       timestamp = d.toISOString();
     }
   } else {
     timestamp = new Date().toISOString();
   }
 
-  // Severity: normalize from syslog numeric or string.
-  //
-  // Resolution order:
-  //   1. Standard string fields: severity, level, syslog_severity, severity_text
-  //   2. Standard numeric fields: severity, level (syslog 0-7)
-  //   3. OTel severity_number (1-24)
-  //   4. Syslog PRI (facility*8 + severity)
-
-  /** Treat null, undefined, and empty/whitespace strings as "not set". */
-  const nonEmptyString = (v: unknown): string | undefined => {
-    if (v === null || v === undefined) return undefined;
-    if (typeof v === 'string') { const t = v.trim(); return t.length > 0 ? t : undefined; }
-    return undefined;
+  // Keep the distinct scales separate. A transport PRI carries facility even when
+  // the application supplies a level. Invalid numbers must never fabricate a level.
+  const pri = parseUnsignedInteger(entry.pri);
+  const validPri = pri !== undefined && pri <= 191 ? pri : undefined;
+  const otel = parseUnsignedInteger(entry.severity_number);
+  const signals = {
+    severity: normalizeSeverity(entry.severity),
+    level: normalizeSeverity(entry.level, true),
+    syslog: normalizeSeverity(entry.syslog_severity),
+    otelText: normalizeSeverity(entry.severity_text),
+    otel: otel !== undefined && otel >= 1 && otel <= 24 ? otelSeverityNumberToString(otel) : undefined,
+    pri: validPri === undefined ? undefined : syslogSeverityToString(validPri % 8),
+    json: jsonParsed?.severity,
   };
-
-  // Step 1: Try non-empty string values
-  let severity: string | number | undefined =
-    nonEmptyString(entry.severity) ??
-    nonEmptyString((entry as any).level) ??
-    nonEmptyString((entry as any).syslog_severity) ??
-    nonEmptyString((entry as any).severity_text);
-
-  // Step 2: If no string, check for numeric severity/level (syslog 0-7)
-  if (severity === undefined) {
-    const numCandidate = entry.severity ?? (entry as any).level;
-    if (typeof numCandidate === 'number') {
-      severity = numCandidate;
-    }
-  }
-
-  // Step 3: OTel severity_number (1-24 scale, NOT syslog 0-7).
-  // OTel levels: 1-4=TRACE, 5-8=DEBUG, 9-12=INFO, 13-16=WARN, 17-20=ERROR, 21-24=FATAL
-  // Handles both numeric and string representations (e.g. 17 or "17").
-  if (severity === undefined) {
-    const raw = (entry as any).severity_number;
-    if (raw !== undefined && raw !== null) {
-      const otelSevNum = typeof raw === 'number' ? raw : Number(raw);
-      if (Number.isFinite(otelSevNum) && otelSevNum >= 1) {
-        severity = otelSeverityNumberToString(otelSevNum);
-      }
-    }
-  }
-
-  // Step 4: Syslog PRI field — PRI = facility * 8 + severity (RFC 5424 / RFC 3164)
-  if (severity === undefined) {
-    const pri = (entry as any).pri;
-    if (pri !== undefined && pri !== null) {
-      const priNum = typeof pri === 'number' ? pri : Number(pri);
-      if (Number.isFinite(priNum) && priNum >= 0) {
-        severity = syslogSeverityToString(priNum % 8);
-        // Also extract facility if not already set
-        if (!entry.facility) {
-          const facNum = Math.floor(priNum / 8);
-          (entry as any).facility = syslogFacilityToString(facNum);
-        }
-      }
-    }
-  }
-
-  // Step 5: JSON message body severity (Pino/Bunyan/Winston structured logs)
-  if (severity === undefined && jsonParsed?.severity) {
-    severity = jsonParsed.severity;
-  }
-
-  // Final normalization: convert numbers to names, lowercase strings,
-  // and map aliases (err→error, warn→warning, etc.) to canonical forms.
-  // Also handle numeric strings like "7" (common with rsyslog omhttp / Fluent Bit).
-  if (typeof severity === 'number') {
-    severity = syslogSeverityToString(severity);
-  } else if (typeof severity === 'string') {
-    const trimmed = severity.toLowerCase().trim();
-    if (trimmed.length === 0) {
-      severity = undefined;
-    } else if (/^\d+$/.test(trimmed)) {
-      // Pure numeric string (e.g. "7") — treat as syslog severity number
-      const num = Number(trimmed);
-      severity = (num >= 0 && num <= 7) ? syslogSeverityToString(num) : trimmed;
-    } else {
-      // Map aliases to canonical names (RFC 5424 preferred forms)
-      severity = SEVERITY_CANONICAL[trimmed] ?? trimmed;
-    }
-  } else {
-    severity = undefined;
-  }
+  const severity = strongestSeverity(...Object.values(signals));
 
   // Build known fields; everything else goes into raw
   const known = new Set([
@@ -201,6 +309,12 @@ export function normalizeEntry(entry: IngestEntry): NormalizedEvent | null {
   const incomingRaw = entry.raw && typeof entry.raw === 'object' && !Array.isArray(entry.raw)
     ? (entry.raw as Record<string, unknown>)
     : undefined;
+  // Keep bounded syslog identifiers. Two different processes may report the
+  // same failure in the same second. Do not use a transport connection port.
+  const syslog = entry.collector === 'fluent-bit' && validPri !== undefined ? syslogIdentity(entry) : undefined;
+  // The extended digest only feeds normalized_hash. Don't write a second
+  // copy into every event's JSON, exports or prompt context.
+  if (syslog && !syslog.rfc5424_sha256) extras.syslog_identity = syslog;
   const hasExtras = Object.keys(extras).length > 0;
   const mergedRaw = incomingRaw || hasExtras
     ? { ...(incomingRaw ?? {}), ...(hasExtras ? extras : {}) }
@@ -208,7 +322,24 @@ export function normalizeEntry(entry: IngestEntry): NormalizedEvent | null {
 
   // Content-based severity enrichment: upgrade if message body
   // indicates a higher severity than the syslog header provided.
-  const enrichedSeverity = enrichSeverityFromContent(effectiveMessage.trim(), severity);
+  const program = stringField(entry, 'program', 'ident', 'app_name', 'appname', 'mnemonic');
+  // In a recognized access line user-controlled fields are data. Let only
+  // the status column and explicit levels influence the outcome.
+  const outcome = !jsonParsed && !fields.length ? logOutcomeLevel(message.trim(),program) : undefined;
+  let enrichedSeverity = outcome ? strongestSeverity(severity, outcome) : enrichSeverityFromContent(evidence.trim(), severity);
+  // Some forwarders lose PRI and preserve two RFC 5424 NILVALUE fields in the
+  // message. Infer only explicit outcomes. Never treat a missing level as OK.
+  if (!enrichedSeverity) {
+    if (isStorageFailure(message)) enrichedSeverity = 'error';
+    else if (/^(?:- - )?(?:systemd(?:\[\d+\])?: )?[\w@.\\:-]+\.(?:service|scope): Deactivated successfully\.$/.test(message.trim())) {
+      enrichedSeverity = 'info';
+    }
+  }
+  // Keep conflicting signals for diagnosis without duplicating metadata on ordinary rows.
+  const conflict = Object.values(signals).some((value) => value && value !== enrichedSeverity);
+  const raw = conflict
+    ? { ...mergedRaw, logpulse_severity: { ...signals, selected: enrichedSeverity } }
+    : mergedRaw;
 
   // Clean source_ip: Fluent Bit's source_address_key produces transport
   // addresses like "udp://192.168.30.14:52502" or "tcp://10.0.0.1:44321".
@@ -233,33 +364,53 @@ export function normalizeEntry(entry: IngestEntry): NormalizedEvent | null {
     host,
     source_ip,
     service: stringField(entry, 'service', 'service_name', 'application'),
-    facility: stringField(entry, 'facility', 'syslog_facility'),
-    program: stringField(entry, 'program', 'ident', 'app_name', 'appname', 'mnemonic'),
+    facility: stringField(entry, 'facility', 'syslog_facility') ??
+      (validPri === undefined ? undefined : syslogFacilityToString(Math.floor(validPri / 8))),
+    program,
     trace_id: stringField(entry, 'trace_id', 'traceId'),
     span_id: stringField(entry, 'span_id', 'spanId'),
-    raw: mergedRaw,
+    raw,
     external_id: safeString(entry.external_id),
     connector_id: safeString(entry.connector_id),
     _timestampHadTzInfo: timestampHadTzInfo,
+    ...(remainder ? { [SUB_MS]: remainder } : {}),
+    ...(syslog?.rfc5424_sha256 ? { [RFC5424_HEADER]: syslog.rfc5424_sha256 } : {}),
   };
 }
 
+export function hasDeliveryHeader(event: NormalizedEvent): boolean {
+  return !!event.raw?.syslog_identity || RFC5424_HEADER in event;
+}
+
 /**
- * Compute a normalized hash for dedup.
- * Uses null byte as separator to prevent delimiter-injection collisions.
- * Called AFTER redaction so the hash reflects the stored content.
+ * Delivery deduplication is separate from AI template grouping. Combine
+ * redacted fields with route IDs, sender precision and transport identity.
  */
-export function computeNormalizedHash(event: NormalizedEvent): string {
-  const parts = [
-    event.timestamp,
-    event.message,
-    event.host ?? '',
-    event.source_ip ?? '',
-    event.service ?? '',
-    event.program ?? '',
-    event.facility ?? '',
+export function computeNormalizedHash(
+  event: NormalizedEvent,
+  source?: { system_id: string; log_source_id: string },
+  legacyWithoutIdentifiers = false,
+  millisecondKey = false,
+): string {
+  const identity = [
+    'delivery-v2', source?.system_id, source?.log_source_id, event.connector_id, event.external_id,
+    event.timestamp, event.message, event.severity, event.host, event.source_ip,
+    event.service, event.program, event.facility, event.trace_id, event.span_id,
   ];
-  return createHash('sha256').update(parts.join('\0')).digest('hex');
+  const transport = event.raw?.syslog_identity;
+  const header = (event as NormalizedEvent & { [RFC5424_HEADER]?: string })[RFC5424_HEADER];
+  if (!legacyWithoutIdentifiers && header) {
+    // The millisecond compatibility key must retain the full header too.
+    identity.push('syslog-rfc5424', header);
+  } else if (!legacyWithoutIdentifiers && transport && typeof transport === 'object') {
+    const {pid, seq, msgid} = transport as Record<string, unknown>;
+    if (pid !== undefined || seq !== undefined || msgid !== undefined) {
+      identity.push('syslog', JSON.stringify([pid,seq,msgid]));
+    }
+  }
+  const remainder = deliveryRemainder(event);
+  if (remainder && !millisecondKey) identity.push('subms-ns',String(remainder));
+  return createHash('sha256').update(JSON.stringify(identity)).digest('hex');
 }
 
 /**
@@ -358,7 +509,7 @@ export function getUtcOffsetMinutes(date: Date, tzName: string): number | null {
       hour: '2-digit',
       minute: '2-digit',
       second: '2-digit',
-      hour12: false,
+      hourCycle: 'h23',
     }).formatToParts(date);
 
     const get = (type: string) => parseInt(parts.find(p => p.type === type)?.value ?? '0', 10);
@@ -368,6 +519,41 @@ export function getUtcOffsetMinutes(date: Date, tzName: string): number | null {
   } catch {
     return null;
   }
+}
+
+/**
+ * RFC 3164 carries a local clock, without a UTC offset. Fluent Bit can
+ * serialize this as UTC even with TZ set. Require the original retained
+ * clock to match the UTC wrapper exactly. Only accept a configured offset
+ * if it explains the drift relative to this batch, including DST.
+ */
+export function makeSyslogTimeCorrection(receivedAt: string) {
+  const received = Date.parse(receivedAt);
+  const offsets = new Map<string,number|null>();
+  const months = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+  const offset = (at:number, zone:string) => {
+    const key = zone + '/' + Math.floor(at / 60000);
+    if (!offsets.has(key)) offsets.set(key, getUtcOffsetMinutes(new Date(at), zone));
+    return offsets.get(key) ?? null;
+  };
+  return (entry: IngestEntry, iso: string, zone?: string, minutes?: number): string => {
+    if (entry.collector !== 'fluent-bit' || typeof entry.time !== 'string' ||
+        typeof entry.timestamp !== 'string' || (!zone && !minutes) ||
+        !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.0+)?Z$/.test(entry.timestamp)) return iso;
+    const clock = /^([A-Z][a-z]{2}) {1,2}(\d{1,2}) (\d\d:\d\d:\d\d)$/.exec(entry.time);
+    const stamp = Date.parse(iso);
+    if (!clock || !Number.isFinite(stamp) || !Number.isFinite(received) ||
+        stamp !== Date.parse(entry.timestamp) || Math.abs(stamp-received) < 300_000 ||
+        Math.abs(stamp-received) > 15 * 3600_000) return iso;
+    const date = new Date(stamp);
+    if (months[date.getUTCMonth()] !== clock[1] || date.getUTCDate() !== Number(clock[2]) ||
+        iso.slice(11,19) !== clock[3]) return iso;
+    const delta = zone ? offset(received,zone) : minutes;
+    if (!delta || !Number.isInteger(delta) || Math.abs(delta) > 14*60) return iso;
+    const corrected = stamp - delta * 60000;
+    if (Math.abs(corrected-received)>300_000 || (zone && offset(corrected,zone)!==delta)) return iso;
+    return new Date(corrected).toISOString();
+  };
 }
 
 /**
@@ -448,19 +634,18 @@ export function cleanTransportAddress(raw: string | undefined): string | undefin
     addr = addr.substring(protoIdx + 3);
   }
 
-  // Handle IPv6 in brackets: [::1]:12345 → ::1
+  // Only a bracketed IPv6 address can carry a separate port. The last
+  // decimal-looking hextet of an unbracketed address belongs to the address.
   if (addr.startsWith('[')) {
-    const bracketEnd = addr.indexOf(']');
-    if (bracketEnd > 0) {
-      addr = addr.substring(1, bracketEnd);
-    }
-    return addr.length > 0 ? addr : undefined;
+    const m = /^\[([^\]]+)\](?::(\d{1,5}))?$/.exec(addr);
+    return m && isIPv6(m[1]) && (!m[2] || Number(m[2]) <= 65535) ? m[1] : undefined;
   }
+  if (addr.includes(':') && isIPv6(addr)) return addr;
 
   // Handle IPv4 with port: 192.168.1.1:52502 → 192.168.1.1
   // Only strip if what follows the last colon is a pure numeric port.
   const lastColon = addr.lastIndexOf(':');
-  if (lastColon > 0) {
+  if (lastColon > 0 && addr.indexOf(':') === lastColon) {
     const afterColon = addr.substring(lastColon + 1);
     if (/^\d{1,5}$/.test(afterColon)) {
       addr = addr.substring(0, lastColon);
@@ -491,6 +676,8 @@ function isPlausibleHost(value: string): boolean {
 
   const v = value.trim();
 
+  if (v.includes(':') && isIPv6(v)) return true;
+
   // Reject if it looks like a timestamp (HH:MM:SS with optional fractional seconds)
   if (/^\d{1,2}:\d{2}:\d{2}/.test(v)) return false;
 
@@ -498,14 +685,14 @@ function isPlausibleHost(value: string): boolean {
   if (/^\d{4}-\d{2}-\d{2}[T ]/.test(v)) return false;
 
   // Reject bare numeric values (port numbers, sequence IDs)
-  if (/^\d+$/.test(v)) return false;
+  if (/^\p{N}+$/u.test(v)) return false;
 
   // Reject strings starting with colon-separated numbers that exceed 3 groups
   // (likely a timestamp or numeric sequence, not an IPv6 address or hostname)
   if (/^\d+:\d+:\d+:\d+/.test(v) && !v.includes('.')) return false;
 
   // Reject strings that are just punctuation or control chars
-  if (/^[^a-zA-Z0-9]+$/.test(v)) return false;
+  if (!/[\p{L}\p{N}]/u.test(v)) return false;
 
   return true;
 }
@@ -522,7 +709,7 @@ function syslogSeverityToString(n: number): string {
     0: 'emergency', 1: 'alert', 2: 'critical', 3: 'error',
     4: 'warning', 5: 'notice', 6: 'info', 7: 'debug',
   };
-  return map[n] ?? 'info';
+  return map[n];
 }
 
 /** Convert syslog facility numeric code to a human-readable name (RFC 5424). */
@@ -605,8 +792,9 @@ const CONTENT_SEVERITY_RULES: { severity: string; patterns: RegExp[] }[] = [
       /\blevel\s*[=:]\s*"?(?:critical|crit|fatal)\b/i,
       /\b(?:CRITICAL|CRIT|FATAL)\s*[:\]|]/,
       /\bpanic:/i,
-      /\bkernel\s+panic\b/i,
-      /\bout of memory\b/i,
+      /^(?:kernel:\s*)?(?:kernel\s+panic|out of memory|oom)\b/im,
+      /^%PORT_SECURITY-2-PSECURE_VIOLATION:/m,
+      /\b(?:fatal error|allocation failed|killed process)\b.{0,64}\bout of memory\b/i,
     ],
   },
   // ── Error ───────────────────────────────────────────
@@ -618,12 +806,17 @@ const CONTENT_SEVERITY_RULES: { severity: string; patterns: RegExp[] }[] = [
       // JSON-style: "severity":"error"
       /"(?:severity|level)"\s*:\s*"(?:error|err)"/i,
       // Log-line prefix:  ERROR: ..., [ERROR] ..., <error> ...
-      /\bERROR\s*[:\]|>]/,
+      /\bERROR\s*[\]|>]/,
       // Common message-start pattern: "error: ..."
       // (only at word boundary + colon to avoid false positives)
       /\berror:/i,
+      /^(?:- - )?Failed to start[ \t]+(?=\S)/im,
+      /\b(?:https?\/\d+(?:\.\d+)?[ \t]+|http_status=|request failed\b[^\r\n]{0,512}?[ \t,{]"?status"?[ \t]*[:=][ \t]*"?)5\d{2}\b(?![./]\d)/i,
       // Systemd / service failures
-      /\bfailed with result\b/i,
+      /\bfailed with result\b(?![ \t]+['"]?(?:success|ok|none)\b)/i,
+      // systemd emits this record at NOTICE even for an explicit process failure.
+      // Require a unit name, the actual non-zero exit and its failure marker.
+      /^(?:- - )?(?:systemd(?:\[\d+\])?: )?[\w@.\\:-]+\.service: Main process exited, code=exited, status=(?:[1-9]\d?|1\d{2}|2[0-4]\d|25[0-5])\/FAILURE\.?$/i,
       /\breturn(?:ed)? (?:non-zero|error|failure)\b/i,
       /\bsegmentation fault\b/i,
       /\bsegfault\b/i,
@@ -636,6 +829,7 @@ const CONTENT_SEVERITY_RULES: { severity: string; patterns: RegExp[] }[] = [
   {
     severity: 'warning',
     patterns: [
+      /\b(?:https?\/\d+(?:\.\d+)?[ \t]+|http_status=|request failed\b[^\r\n]{0,512}?[ \t,{]"?status"?[ \t]*[:=][ \t]*"?)499\b(?![./]\d)/i,
       /\blevel\s*[=:]\s*"?(?:warning|warn)\b/i,
       /"(?:severity|level)"\s*:\s*"(?:warning|warn)"/i,
       /\bWARN(?:ING)?\s*[:\]|>]/,
@@ -678,7 +872,48 @@ const CONTENT_SEVERITY_RULES: { severity: string; patterns: RegExp[] }[] = [
       /"level"\s*:\s*[12]0\b/,
     ],
   },
-];
+].map(rule => ({
+  ...rule,
+  // Search again after a negated or quoted occurrence of the same signal.
+  patterns: rule.patterns.map(pattern => new RegExp(pattern.source, pattern.flags + 'g')),
+}));
+
+// Treat balanced quotes as data. Structured JSON levels are already extracted
+// from the envelope. Logfmt msg="..." and error="..." are actual message bodies.
+const QUOTED_DATA = /(?<![\w\\])(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*'|`[^`\r\n]*`|“[^“”\r\n]*”|«[^«»\r\n]*»)/g;
+
+function isCurrentSignal(message: string, hit: RegExpExecArray): boolean {
+  // Keep context local to the match. A later failure in "no segfault; ERROR: …"
+  // still counts. Never apply these heuristics to a declared transport level.
+  const before = message.slice(Math.max(0, hit.index - 100), hit.index);
+  const end = hit.index + hit[0].length;
+  const after = message.slice(end, end + 100);
+  if (/[?&#/=-]$/.test(before) && /^(?:http_status|level)\b/i.test(hit[0])) return false;
+  if (/\b(?:no|not|without|never|zero|no longer|previous|resolved|cleared|recovered from)(?:[ \t]+(?:a|an|any))?(?:[ \t]+(?:evidence of|signs? of|kernel))?[ \t]+$/i.test(before)) return false;
+  if (/\b(?:example|documentation|history|previous (?:message|failure)|sample|simulated|recovered|resolved|cleared)[ \t]*[:=][ \t]*(?:[\w@.\\:-]+\.service:[ \t]+)?$/i.test(before)) return false;
+  // An explicit logfmt level is a declaration. A subsequent word like
+  // "resolved" describes the message and does not invalidate that field.
+  if (/^level\b/i.test(hit[0])) return true;
+  // Strip only known object names and labels, then compare the immediate
+  // state. Never skip a whole clause containing an unrelated failure.
+  let state = after;
+  if (/failed (?:to start|with result)/i.test(hit[0])) {
+    state = state.replace(/^[ \t]*(?:[\w@.\\:-]+\.service|'[\w-]+')[.,]?[ \t]*\(?/i, '');
+  }
+  state = state.replace(/^[ \t:=-]*/, '')
+    .replace(/^(?:condition|incident|alert|alarm|events?|killer|messages?|(?:kill )?count)[ \t:=]+/i, '')
+    .replace(/^(?:now|was|is|has been)[ \t]+/i, '');
+  if (/^(?:cleared|recovered|resolved)(?=$|[.,;)\r\n]|[ \t]+(?:but|and|at|by)\b)/i.test(state)) return false;
+  if (/^(?:not (?:detected|observed|found|present|triggered)|no longer (?:active|present))\b/i.test(state)) return false;
+
+  // A zero after an HTTP status can be the response size. Only markers
+  // describing a state or a count can be refuted by a following zero.
+  if (/^(?:kernel:\s*)?(?:kernel\s+)?(?:panic|out of memory|oom|segfault|segmentation fault|error|alert|warning|critical|fatal|emergency)\b/i.test(hit[0])
+      && /^(?:none(?: detected)?|null|false|0|no (?:active alerts?|errors?(?: detected)?))(?:[ \t]+\(success\))?[ \t]*(?:$|\.(?!\d)|[,;}\]\r\n])/i.test(state)) return false;
+  if (/^(?:kernel:\s*)?(?:kernel\s+panic|out of memory|oom)\b/i.test(hit[0])
+      && /^(?:test\b|disabled\b)/i.test(state)) return false;
+  return true;
+}
 
 /**
  * Detect severity from message content and return the more severe
@@ -692,32 +927,26 @@ function enrichSeverityFromContent(
   message: string,
   headerSeverity: string | undefined,
 ): string | undefined {
-  const headerPriority = headerSeverity
-    ? (SEVERITY_PRIORITY[headerSeverity] ?? 6)  // default to "info" if unknown
-    : 7; // if no header severity, treat as lowest (debug)
-
-  let bestContentPriority = Infinity;
-  let bestContentSeverity: string | undefined;
-
+  // Rules are sorted from most to least severe. Never downgrade a known level.
   for (const rule of CONTENT_SEVERITY_RULES) {
-    const rulePriority = SEVERITY_PRIORITY[rule.severity] ?? 6;
-    // Skip if this rule can't beat what we already have
-    if (rulePriority >= bestContentPriority) continue;
-
+    if (headerSeverity && SEVERITY_PRIORITY[rule.severity] >= SEVERITY_PRIORITY[headerSeverity]) break;
     for (const pattern of rule.patterns) {
-      if (pattern.test(message)) {
-        bestContentPriority = rulePriority;
-        bestContentSeverity = rule.severity;
-        break; // no need to test more patterns for this severity
+      pattern.lastIndex = 0;
+      let hit = pattern.exec(message);
+      if (!hit) continue;
+      // Advance the quote scan monotonically. Do not rescan the whole string
+      // from the beginning for every hit on a line with many quoted failures.
+      QUOTED_DATA.lastIndex = 0;
+      let quote = QUOTED_DATA.exec(message);
+      while (hit) {
+        while (quote && QUOTED_DATA.lastIndex <= hit.index) quote = QUOTED_DATA.exec(message);
+        const quoted = quote && quote.index <= hit.index &&
+          !/(?<!previous |last |old )\b(?:msg|message|error|err|text)=$/i.test(message.slice(Math.max(0, quote.index - 24), quote.index));
+        if (!quoted && isCurrentSignal(message, hit)) return rule.severity;
+        hit = pattern.exec(message);
       }
     }
   }
-
-  // Upgrade from header, or SET when header was absent (undefined)
-  if (bestContentSeverity && (bestContentPriority < headerPriority || headerSeverity === undefined)) {
-    return bestContentSeverity;
-  }
-
   return headerSeverity;
 }
 
@@ -783,4 +1012,37 @@ function getNestedValue(obj: Record<string, unknown>, path: string): unknown {
     current = (current as Record<string, unknown>)[part];
   }
   return current;
+}
+
+// ── Docker NAT helpers ──────────────────────────────────────────
+
+/**
+ * Check if an IP belongs to Docker/container-internal ranges.
+ *
+ * Conservative: only 172.16.0.0/12 (Docker's default) and loopback.
+ * Does NOT include 10.0.0.0/8 or 192.168.0.0/16 because those are
+ * commonly used in real enterprise networks and should not be treated
+ * as "Docker internal."
+ */
+function isDockerInternalIp(ip: string): boolean {
+  return /^172\.(1[6-9]|2\d|3[01])\./.test(ip) ||
+         ip === '127.0.0.1' ||
+         ip === '::1';
+}
+
+/** Check if a string looks like a dotted IPv4 address. */
+function isIpv4Address(value: string): boolean {
+  return /^\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(value);
+}
+
+/** Apply identical origin resolution before grouping and at final routing. */
+export function resolveIngestOrigin(event: NormalizedEvent, remoteIp?: string, wireHeader = false): void {
+  if (!event.source_ip && remoteIp) {
+    event.source_ip = cleanTransportAddress(remoteIp) ?? remoteIp;
+  } else if (!wireHeader && event.source_ip && event.host && event.source_ip !== event.host &&
+      isDockerInternalIp(event.source_ip) && isIpv4Address(event.host) && !isDockerInternalIp(event.host)) {
+    // A versioned peer address takes precedence over sender-supplied headers.
+    event.source_ip = event.host;
+  }
+  if (!event.host && event.source_ip) event.host = event.source_ip;
 }

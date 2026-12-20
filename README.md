@@ -35,11 +35,18 @@ Configurable PII masking with 11 built-in categories, custom regex patterns, fie
 
 ---
 
+## New in 0.10.0-beta
+
+Describe the service once and record exceptions on each log source. Event scores
+and summaries use this context to distinguish an isolated interruption from a
+shared dependency failure. Read the [impact examples and upgrade guide](docs/impact-and-upgrade.md)
+before upgrading, especially if you use custom prompts, existing masks or pgvector.
+
 ## Why LogPulse AI?
 
 ### AI-Powered Analysis
 
-- **6-Criteria Event Scoring** — Every ingested event is evaluated by an LLM across IT Security, Performance Degradation, Failure Prediction, Anomaly Detection, Compliance/Audit, and Operational Risk. Each criterion uses a dedicated, tunable system prompt so domain experts can calibrate the AI's judgment without touching code.
+- **6-Criteria Event Scoring** — Eligible events receive assessments from local evidence, reusable template decisions or the model across IT Security, Performance Degradation, Failure Prediction, Anomaly Detection, Compliance/Audit, and Operational Risk. Each criterion uses a dedicated, tunable system prompt so domain experts can calibrate the AI's judgment without touching code.
 - **Meta-Analysis with Findings** — A sliding-window pipeline aggregates per-event scores into holistic assessments, producing structured findings with full lifecycle management: automatic deduplication (TF-IDF + Jaccard similarity + LLM-level duplicate prevention), severity decay, and auto-resolution when issues no longer recur. Findings now carry optional AI confidence (0-1) and MITRE ATT&CK technique IDs when relevant.
 - **Content-Based Severity Enrichment** — Syslog header severity is often inaccurate (e.g., Docker logs everything as "info"). The platform scans message bodies for error/warning indicators and upgrades severity automatically, so events like `error: permission denied` are correctly classified.
 - **RAG "Ask AI"** — Natural language interface to query your entire event history. Ask questions like *"Were there any failed SSH logins last night?"* or *"Summarize the Docker container issues from the past week"* with persistent chat history.
@@ -71,7 +78,7 @@ Configurable PII masking with 11 built-in categories, custom regex patterns, fie
 ### Scalability
 
 - **Time-Based Table Partitioning** — The events table is automatically partitioned by month. New partitions are created on demand; old data is cleaned up by dropping entire partitions rather than row-by-row deletion, enabling instant cleanup of millions of records.
-- **Efficient Indexing** — Composite indexes on system_id + timestamp, severity, source_ip, full-text search, and optimized hot-path indexes for meta_results, effective_scores, and acknowledged events. Scheduled REINDEX CONCURRENTLY and VACUUM ANALYZE keep query performance stable as data grows.
+- **Database maintenance** — Scheduled retention cleanup and VACUUM ANALYZE continue to run. Rebuild an individual index separately when measurements justify it. See [maintenance and operator checks](docs/impact-and-upgrade.md).
 - **Configurable Data Retention** — Global and per-system retention policies automatically purge old events. Combined with partitioning, this allows different systems to have different retention windows (e.g., 30 days for debug logs, 365 days for security events).
 - **Horizontal Event Ingestion** — The stateless ingest API accepts events in three JSON formats (batch, array, single) from any number of log shippers simultaneously. Compatible with Fluent Bit, Vector, Logstash, rsyslog, and custom HTTP clients.
 - **Built-in Log Collector** — Optional Fluent Bit container receives Syslog (UDP/TCP) and OpenTelemetry (OTLP/HTTP + gRPC) and forwards to the ingest API. Deploy with `--profile collector`. ECS fields from OTel/Beats agents are automatically flattened. Application-level multiline merging reassembles Docker container logs that span multiple lines (arrays, stack traces, formatted objects) before they reach the backend.
@@ -199,11 +206,11 @@ This starts a Fluent Bit container listening on **port 5140** (Syslog UDP/TCP) a
 #### First Login
 
 ```bash
-docker compose exec backend sh -lc "cat /app/bootstrap-secrets.txt"
+docker compose exec backend sh -lc "cat /app/data/bootstrap-secrets.txt"
 # Open http://localhost:8070 in your browser
 ```
 
-Log in with the displayed username and password. You will be prompted to change the password on first login. Then go to **Settings > AI Model** to configure your LLM API key.
+Read the file in a private terminal before recreating the container. Store any needed values securely, then delete the file. Log in with the displayed username and password. You will be prompted to change the password on first login. Then go to **Settings > AI Model** to configure your LLM API key.
 
 > See **[INSTALL.md](./INSTALL.md)** for detailed setup, LAN/remote access, log shipper integration, syslog forwarder configuration, and troubleshooting.
 
@@ -242,7 +249,7 @@ All endpoints require authentication via `Authorization: Bearer <session_token>`
 
 ## LLM Cost Optimization
 
-One of the most common concerns when deploying AI-powered log analysis is LLM API cost. LogPulse AI implements **16 independent optimization techniques** that work together to reduce token usage by up to 80-95% compared to naive per-event analysis — without sacrificing detection quality. All optimizations are **configurable through the web UI** and come with sensible defaults that work out of the box.
+One of the most common concerns when deploying AI-powered log analysis is LLM API cost. LogPulse AI combines template reuse, local decisions, sampling and batching. Measure costs and missed incidents on the same input before changing the defaults.
 
 ### How It Works
 
@@ -282,7 +289,7 @@ One of the most common concerns when deploying AI-powered log analysis is LLM AP
 
 | # | Technique | Description | Default | UI Configurable |
 |---|-----------|-------------|---------|-----------------|
-| 1 | **Template Deduplication** | Groups events by message pattern (template extraction). Instead of scoring 500 identical "link up" events, scores 1 template with count=500. This alone typically reduces LLM calls by 90%+ for repetitive log sources. | Always on | — |
+| 1 | **Template Deduplication** | Groups events by message pattern (template extraction). Instead of scoring 500 identical "link up" events, scores 1 template with count=500. Savings depend on the share of repeated templates. | Always on | — |
 | 2 | **Score Caching** | Caches LLM scores per template. If the same message pattern was scored within the TTL window, the cached result is reused. Eliminates redundant calls across pipeline runs. | On (6h TTL) | Yes |
 | 3 | **Normal Behavior Filtering** | Events matching user-defined "Mark as Normal" templates are automatically scored at 0 without any LLM call. Operators teach the system what is routine, permanently removing noise from analysis. | On (when templates exist) | Yes |
 | 4 | **Severity Pre-Filter** | Events at specified severity levels (e.g., debug) are automatically scored at 0 without LLM calls. Useful for noisy systems that produce thousands of low-value debug events. | Off | Yes |
@@ -293,15 +300,15 @@ One of the most common concerns when deploying AI-powered log analysis is LLM AP
 | 9 | **Zero-Score Event Filter (O2)** | Events that scored 0 are excluded from the meta-analysis prompt, reducing input tokens. Only events with non-zero scores are sent for higher-level analysis. | On | Yes |
 | 10 | **High-Score Prioritization** | Events are sorted by score (descending) before the meta-analysis event cap is applied. This ensures the most important events are always included, even when the cap is reached. | On | Yes |
 | 11 | **Meta-Analysis Event Cap** | Hard limit on events sent to meta-analysis per window. Prevents token explosion on very active systems while ensuring analysis quality via high-score prioritization. | On (200 events) | Yes |
-| 12 | **Per-Task Model Selection** | Use different models for different tasks: a cheaper model (e.g., `gpt-4o-mini`) for per-event scoring and a more capable model (e.g., `gpt-4o`) for meta-analysis summaries. Optimizes cost-to-quality ratio per task. | Off (uses global model) | Yes |
-| 13 | **Configurable Pipeline Interval** | Adjust how frequently the analysis pipeline runs. Adaptive scheduling: resets to minimum on activity, backs off to maximum when idle. | On (15–120 min adaptive) | Yes |
-| 14 | **Scoring Chunk Size** | Controls the batch fetch size for the scoring loop. The pipeline processes ALL unscored events in chunks (with a 10-minute time guard), so no events are permanently skipped. Smaller chunks reduce memory usage; larger chunks reduce DB round-trips. | On (5000/chunk) | Yes |
+| 12 | **Per-Task Model Selection** | Compact uses GPT-6 Luna for automated analysis and GPT-6.2 Sol for Ask AI. Existing assignments can be reviewed before applying the profile. | Compact on unconfigured OpenAI installs | Yes |
+| 13 | **Configurable Pipeline Interval** | Scan for closed windows every minute independently of inference. Retry sooner when jobs remain. | Adaptive when idle | Yes |
+| 14 | **Scoring Chunk Size** | Limit events per system per scheduled pass. Reserve capacity for older pending events in the seven-day scoring horizon. | 5,000 per system | Yes |
 | 15 | **Privacy Filtering** | Strips or masks PII fields (IPs, emails, paths, credentials) before LLM submission. Beyond privacy compliance, this reduces token count by removing non-diagnostic data from prompts. | Off | Yes |
 | 16 | **Configurable Context Window** | Controls how many previous analysis summaries are included as LLM context. Fewer summaries = fewer input tokens. Adjustable based on how much historical context your analysis needs. | On (5 windows) | Yes |
 
 ### Cost Tracking
 
-LogPulse AI tracks every LLM API call with:
+LogPulse AI records successful scoring, summary and Ask AI usage.
 - **Per-request metrics**: model used, input/output tokens, estimated cost (USD) from published rates for that model id (not only the currently selected Settings model)
 - **Per-system breakdown**: see which monitored systems consume the most tokens
 - **Daily usage charts**: visualize spending trends over time
@@ -309,17 +316,20 @@ LogPulse AI tracks every LLM API call with:
 
 All usage data is accessible through the **Settings > LLM Usage** dashboard in the web UI.
 
-### Typical Cost Profile
+### Model profiles
 
-With default settings and a moderate log volume (~10,000 events/day across 5 systems), users typically see:
+Use **Settings → AI Model → Compact** to preview the new assignments and verify the current provider catalog before switching. Existing API keys and endpoints are retained. Unconfigured custom gateways keep the previous fallback. Use **Luna only** to reduce the cost of manual questions or **Terra summaries** for a separate comparison of joint analysis.
 
-| Model | Estimated Monthly Cost |
-|-------|----------------------|
-| `gpt-4o-mini` (recommended) | $2 – $10 |
-| `gpt-4o` | $15 – $60 |
-| Self-hosted (Ollama/vLLM) | $0 (hardware only) |
+Bundled cost estimates in USD per million short-context text tokens. Check the [provider tariff](https://developers.openai.com/api/docs/pricing) for your account.
 
-> These estimates assume template deduplication reduces unique messages to ~5-10% of raw volume, and score caching eliminates ~70% of repeat scoring calls. Actual costs vary based on log volume, message diversity, and optimization settings.
+| Model | Fresh input | Cached read | Output |
+|---|---:|---:|---:|
+| `gpt-6-luna` | $0.10 | $0.01 | $0.50 |
+| `gpt-6.1-terra` | $1.00 | $0.05 | $5.00 |
+| `gpt-6.2-sol` | $2.00 | $0.10 | $10.00 |
+| `gpt-6.3-astra` | $8.00 | $0.40 | $40.00 |
+
+[Compare on the same evidence](docs/impact-and-upgrade.md). Actual monthly usage depends on input volume, reasoning, cache hits, queue drainage and provider tariffs.
 
 ---
 

@@ -1,8 +1,9 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useRef } from 'react';
 import { NumericInput } from './NumericInput';
+import { ModelProfilePicker, ModelSuggestions, ReasoningHint } from './ModelProfiles';
 import { formatEuDateTime } from '../utils/dateTime';
 import {
-  type AiConfigResponse, fetchAiConfig, updateAiConfig, resumeAiProvider,
+  type AiConfigResponse, type ModelProfile, fetchAiConfig, updateAiConfig, resumeAiProvider, applyModelProfile,
   type AiPromptsResponse, fetchAiPrompts, updateAiPrompts,
   type AckConfigResponse, fetchAckConfig, updateAckConfig,
   type TokenOptimizationConfig, type TokenOptResponse,
@@ -11,19 +12,96 @@ import {
   fetchMetaAnalysisConfig, updateMetaAnalysisConfig,
   type CriterionGuidelinesResponse,
   fetchCriterionGuidelines, updateCriterionGuidelines,
-  type PipelineConfig, type PipelineConfigResponse,
-  fetchPipelineConfig, updatePipelineConfig,
+  type PipelineConfig, type PipelineConfigResponse, type VectorIndexDiagnostics,
+  ApiResponseError, captureSession, fetchPipelineConfig, updatePipelineConfig,
   type TaskModelConfig, type TaskModelConfigResponse,
   fetchTaskModelConfig, updateTaskModelConfig,
 } from '../api';
 
 interface AiConfigSectionProps {
+  canManage: boolean;
   onAuthError: () => void;
 }
 
+const PROMPT_LABELS = { scoring: 'Scoring', meta: 'Meta-analysis', rag: 'Ask Question' };
+type PromptType = keyof typeof PROMPT_LABELS;
+type Drafts = Record<string, { value: string }>;
+
+const PIPE_FIELDS = {
+  pipeline_min_interval_minutes: 'Active interval', pipeline_max_interval_minutes: 'Idle interval',
+  window_minutes: 'Analysis window', scoring_chunk_size: 'Scoring chunk size',
+  effective_score_meta_weight: 'Meta-analysis weight', effective_score_mode: 'Effective score mode',
+  multiline_reassembly: 'Multiline reassembly', normalize_sql_statements: 'SQL normalization',
+  max_future_drift_seconds: 'Maximum clock drift', max_event_message_length: 'Maximum message length',
+} satisfies Partial<Record<keyof PipelineConfig, string>>;
+type PipeField = keyof typeof PIPE_FIELDS;
+const pipeFields = Object.keys(PIPE_FIELDS) as PipeField[];
+
+function pipelineValues(config: PipelineConfig): PipelineConfig {
+  return { ...config, effective_score_mode: config.effective_score_mode === 'guarded' ? 'guarded' : 'blend' };
+}
+
+function pipelineDiff(saved: PipelineConfig, draft: PipelineConfig): Partial<PipelineConfig> {
+  return Object.fromEntries(pipeFields.filter(k => draft[k] !== undefined && draft[k] !== saved[k])
+    .map(k => [k, draft[k]]));
+}
+
+function healthPause(health: AiConfigResponse['provider_health']) {
+  return health?.state === 'paused' ? { reason: health.reason, until: health.pause_until } : null;
+}
+
+function pipelinePause(pipe: PipelineConfigResponse, ai: AiConfigResponse) {
+  const pause = pipe.queue?.diagnostics?.provider_pause;
+  // An explicit null means there is no active pause. A legacy health record can outlive its cooldown.
+  return pause === undefined ? healthPause(ai.provider_health) : pause;
+}
+
+// Diagnostics are a point-in-time read. Only display known states and causes,
+// never a worker exception or an invalid timestamp echoed by the date formatter.
+function VectorIndexStatus({ index, observedAt }: { index: VectorIndexDiagnostics; observedAt?: string }) {
+  const { state, failures, reason } = index;
+  if (state === 'disabled') return null;
+  const failing = state === 'stalled' || state === 'retrying';
+  const healthy = state === 'idle' || state === 'indexing';
+  const label = failing || healthy || state === 'starting' ? state : 'status unknown';
+  const cause = reason === 'encoding' ? 'text encoding' : reason === 'timeout' ? 'timeout'
+    : reason === 'database' ? 'database' : '';
+  const time = (value: string | null | undefined) =>
+    typeof value === 'string' && Number.isFinite(Date.parse(value)) ? new Date(value) : null;
+  const since = time(index.since);
+  const observed = time(observedAt);
+  const minutes = since && observed ? Math.floor((observed.getTime() - since.getTime()) / 60_000) : 0;
+  const recovered = healthy && time(index.recovered_at);
+  const lastSuccess = (failing || healthy) && time(index.last_success_at);
+  return (
+    <p className="form-hint vector-index-status" role="status">
+      <strong className={state === 'stalled' ? 'queue-failed' : undefined}>Vector search index · {label}</strong>
+      {(failing || state === 'starting') && since && <> since {formatEuDateTime(since)}
+        {minutes > 0 && <> ({minutes} min at snapshot)</>}</>}
+      {failing && Number.isSafeInteger(failures) && failures > 0 &&
+        <> · {failures.toLocaleString()} {failures === 1 ? 'failure' : 'failures'}</>}
+      {failing && cause && <> · {cause}</>}
+      {recovered && <> · Recovered at {formatEuDateTime(recovered)}</>}
+      {lastSuccess && (!recovered || lastSuccess.getTime() > recovered.getTime()) &&
+        <> · Last success at {formatEuDateTime(lastSuccess)}</>}.
+      {state === 'stalled' && <> Vector search is unavailable. Ask AI falls back to standard search.
+        The analysis queue and Telegram run independently.</>}
+    </p>
+  );
+}
+
+const CRITERION_LABELS: Record<string, string> = {
+  it_security: 'IT Security',
+  performance_degradation: 'Performance Degradation',
+  failure_prediction: 'Failure Prediction',
+  anomaly: 'Anomaly / Unusual Patterns',
+  compliance_audit: 'Compliance / Audit',
+  operational_risk: 'Operational Risk',
+};
+
 const DEFAULT_REASONING_OPTIONS = [
   { value: 'auto', label: 'Provider default', hint: 'Omit the parameter; the model uses its own default.' },
-  { value: 'none', label: 'None', hint: 'No extra reasoning. Fastest. GPT-5.1 and newer.' },
+  { value: 'none', label: 'None', hint: 'No extra reasoning on supported models.' },
   { value: 'minimal', label: 'Minimal', hint: 'Very little reasoning. Original GPT-5 family.' },
   { value: 'low', label: 'Low', hint: 'Light reasoning. Lower cost and latency.' },
   { value: 'medium', label: 'Medium', hint: 'Balanced quality and cost. Typical default on reasoning models.' },
@@ -55,7 +133,8 @@ function modelLooksLikeReasoning(model: string): boolean {
  * base URL, API key, and custom system prompts at runtime
  * (stored in the DB, no restart needed).
  */
-export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
+export function AiConfigSection({ onAuthError, canManage }: AiConfigSectionProps) {
+  const [applyingProfile, setApplyingProfile] = useState(false);
   const [config, setConfig] = useState<AiConfigResponse | null>(null);
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -71,9 +150,18 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
 
   // Prompt state
   const [promptsData, setPromptsData] = useState<AiPromptsResponse | null>(null);
-  const [scoringPrompt, setScoringPrompt] = useState('');
-  const [metaPrompt, setMetaPrompt] = useState('');
-  const [ragPrompt, setRagPrompt] = useState('');
+  const [promptEdits, setPromptEdits] = useState<Drafts>({});
+  const savedPrompt = (name: PromptType) =>
+    promptsData?.[`${name}_system_prompt`] ?? promptsData?.[`default_${name}_system_prompt`] ?? '';
+  const promptText = (name: PromptType) => promptEdits[name]?.value ?? savedPrompt(name);
+  const editPrompt = (name: PromptType, value: string) => {
+    setPromptEdits(prev => {
+      const next = { ...prev };
+      if (!savingPrompts && value === savedPrompt(name)) delete next[name];
+      else next[name] = { value };
+      return next;
+    });
+  };
   const [showScoringPrompt, setShowScoringPrompt] = useState(false);
   const [showMetaPrompt, setShowMetaPrompt] = useState(false);
   const [showRagPrompt, setShowRagPrompt] = useState(false);
@@ -115,6 +203,21 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
   const [savingPipe, setSavingPipe] = useState(false);
   const [pipeSuccess, setPipeSuccess] = useState('');
   const [pipeError, setPipeError] = useState('');
+  const [refreshingQueue, setRefreshingQueue] = useState(false);
+  const [pipeConflicts, setPipeConflicts] = useState<PipeField[]>([]);
+  const [queueStale, setQueueStale] = useState(false);
+  const [pause, setPause] = useState<ReturnType<typeof healthPause>>(null);
+  const pipelineRequest = useRef(0);
+  const [sessionCurrent] = useState(() => captureSession());
+  const queue = queueStale || !sessionCurrent() ? undefined : pipelineCfgResp?.queue;
+  const diagnostics = queue?.diagnostics;
+  const pg = diagnostics?.postgres;
+  const progress = diagnostics?.progress;
+  const retries = diagnostics?.scoring_retries;
+  const forcedMode = pipelineCfgResp?.forced_mode;
+  const invalidWeight = !!pipeCfg && (!Number.isFinite(pipeCfg.effective_score_meta_weight) ||
+    pipeCfg.effective_score_meta_weight <= 0.5 || pipeCfg.effective_score_meta_weight > 1);
+  const invalidSchedule = !!pipeCfg && pipeCfg.pipeline_max_interval_minutes < pipeCfg.pipeline_min_interval_minutes;
 
   // Per-task model config state
   const [taskModelResp, setTaskModelResp] = useState<TaskModelConfigResponse | null>(null);
@@ -126,7 +229,8 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
 
   // Criterion guidelines state
   const [guidelinesData, setGuidelinesData] = useState<CriterionGuidelinesResponse | null>(null);
-  const [guideEdits, setGuideEdits] = useState<Record<string, string>>({});
+  // Only local drafts override the saved values returned for all six criteria.
+  const [guideEdits, setGuideEdits] = useState<Drafts>({});
   const [showGuidelines, setShowGuidelines] = useState(false);
   const [expandedCriterion, setExpandedCriterion] = useState<string | null>(null);
   const [savingGuide, setSavingGuide] = useState(false);
@@ -135,6 +239,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
   const [showPromptPreview, setShowPromptPreview] = useState(false);
 
   const load = useCallback(async () => {
+    const request = ++pipelineRequest.current;
     try {
       setLoading(true);
       setError('');
@@ -148,6 +253,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
         fetchPipelineConfig(),
         fetchTaskModelConfig(),
       ]);
+      if (pipelineRequest.current !== request || !sessionCurrent()) return;
       setConfig(data);
       setModel(data.model);
       setBaseUrl(data.base_url);
@@ -155,9 +261,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
       setApiKey('');
       setShowKeyField(false);
       setPromptsData(prompts);
-      setScoringPrompt(prompts.scoring_system_prompt ?? prompts.default_scoring_system_prompt);
-      setMetaPrompt(prompts.meta_system_prompt ?? prompts.default_meta_system_prompt);
-      setRagPrompt(prompts.rag_system_prompt ?? prompts.default_rag_system_prompt);
+      setPromptEdits({});
       setAckConfig(ack);
       setAckMode(ack.mode);
       setAckPrompt(ack.prompt);
@@ -165,8 +269,14 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
       setTokCfg(tok.config);
       setMetaAnalysis(meta);
       setMetaCfg(meta.config);
-      setPipelineCfgResp(pipe);
-      setPipeCfg(pipe.config);
+      const saved = pipelineValues(pipe.config);
+      setPipelineCfgResp({ ...pipe, config: saved });
+      setPipeCfg(saved);
+      setPipeConflicts([]);
+      setPause(pipelinePause(pipe, data));
+      setQueueStale(false);
+      setPipeError('');
+      setPipeSuccess('');
       setTaskModelResp(taskModel);
       setTaskModelCfg({
         scoring_model: taskModel.config.scoring_model ?? '',
@@ -177,25 +287,97 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
         rag_reasoning_effort: taskModel.config.rag_reasoning_effort ?? '',
       });
       setGuidelinesData(guides);
-      // Initialize edits from current values
-      const edits: Record<string, string> = {};
-      for (const [slug, info] of Object.entries(guides.guidelines)) {
-        edits[slug] = info.current;
-      }
-      setGuideEdits(edits);
+      setGuideEdits({});
     } catch (err: unknown) {
+      if (pipelineRequest.current !== request || !sessionCurrent()) return;
+      setQueueStale(true);
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError(msg);
+      setError('Could not load AI settings. Check the connection and your permissions.');
     } finally {
-      setLoading(false);
+      if (pipelineRequest.current === request) setLoading(false);
     }
-  }, [onAuthError]);
+  }, [onAuthError, sessionCurrent]);
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    const requests = pipelineRequest;
+    void load();
+    return () => { requests.current++; };
+  }, [load]);
+
+  const applyingOrSaving = applyingProfile || saving || savingTaskModel || resuming || refreshingQueue || savingPipe;
+  const canEditModels = canManage && !applyingOrSaving;
+  const canSavePipeline = canEditModels && !queueStale && !pipeConflicts.length;
+
+  const applyProfile = async (profile: ModelProfile) => {
+    if (!canEditModels || !config || !taskModelResp) return;
+    const savedTasks = taskModelResp.config;
+    const modelEdits = model !== config.model || reasoningEffort !== (config.reasoning_effort ?? 'auto') ||
+      (Object.keys(EMPTY_TASK_MODEL) as (keyof TaskModelConfig)[]).some(
+        key => (taskModelCfg[key] ?? '') !== (savedTasks[key] ?? ''),
+      );
+    const prompt = [
+      `Apply “${profile.label}”?`,
+      'This replaces the saved default and per-task models and resets reasoning to Auto.',
+      modelEdits && 'Your unsaved model and reasoning edits will be discarded.',
+      'The saved provider and API key will stay unchanged.',
+      (baseUrl !== config.base_url || apiKey) && 'Your unsaved connection settings will stay in the form and will not be sent.',
+    ].filter(Boolean).join('\n\n');
+    if (!window.confirm(prompt)) return;
+
+    setApplyingProfile(true);
+    setError('');
+    setSuccess('');
+    setTaskModelError('');
+    setTaskModelSuccess('');
+    let applied = false;
+    try {
+      const result = await applyModelProfile(profile.id);
+      if (!result?.ok) throw new Error('Invalid profile response');
+      applied = true;
+      // Reflect the confirmed change even if the subsequent read fails.
+      const fallbackTasks = {
+        ...EMPTY_TASK_MODEL,
+        scoring_model: profile.scoring_model === profile.model ? '' : profile.scoring_model,
+        meta_model: profile.meta_model === profile.model ? '' : profile.meta_model,
+        rag_model: profile.rag_model === profile.model ? '' : profile.rag_model,
+      };
+      setConfig({ ...config, model: profile.model, reasoning_effort: 'auto' });
+      setTaskModelResp({ ...taskModelResp, config: fallbackTasks });
+      setModel(profile.model);
+      setReasoningEffort('auto');
+      setTaskModelCfg(fallbackTasks);
+
+      // Refresh only the affected sections. Preserve provider/key drafts and unrelated settings.
+      const [global, tasks] = await Promise.all([fetchAiConfig(), fetchTaskModelConfig()]);
+      setConfig(global);
+      if (global.provider_health) setPause(healthPause(global.provider_health));
+      setModel(global.model);
+      setReasoningEffort(global.reasoning_effort ?? 'auto');
+      setTaskModelResp(tasks);
+      setTaskModelCfg({ ...EMPTY_TASK_MODEL, ...tasks.config });
+      setSuccess(`Applied “${profile.label}”. Your provider and API key are unchanged.`);
+    } catch (err) {
+      if (err instanceof Error && err.message.includes('Authentication')) { onAuthError(); return; }
+      // Never echo upstream errors. Provider response bodies can contain credentials.
+      const reason = err instanceof Error ? err.message : '';
+      if (applied) {
+        setError('The profile was applied, but the saved settings could not be refreshed. Reload before editing models.');
+      } else if (reason.startsWith('Provider did not list ')) {
+        setError('Your provider does not list all models in this profile. Choose another profile or enter models manually.');
+      } else if (reason.startsWith('AI settings changed during verification')) {
+        setError('Another update changed the AI settings. Reload your settings before applying this profile.');
+      } else {
+        setError('Could not confirm the profile change. Check the provider’s model catalog and your saved connection settings.');
+      }
+    } finally {
+      setApplyingProfile(false);
+    }
+  };
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditModels) return;
     setError('');
     setSuccess('');
     setSaving(true);
@@ -222,7 +404,8 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
 
       if (Object.keys(payload).length > 0) {
         const updated = await updateAiConfig(payload);
-        setConfig(updated);
+        setConfig(previous => ({ ...previous, ...updated }));
+        if (updated.provider_health) setPause(healthPause(updated.provider_health));
         setApiKey('');
         setShowKeyField(false);
       }
@@ -234,21 +417,20 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
           rag_reasoning_effort: taskModelCfg.rag_reasoning_effort ?? '',
         });
         setTaskModelResp(updatedTask);
-        setTaskModelCfg({
-          scoring_model: updatedTask.config.scoring_model ?? '',
-          meta_model: updatedTask.config.meta_model ?? '',
-          rag_model: updatedTask.config.rag_model ?? '',
+        // Saving the reasoning section must not clear unsubmitted task model names.
+        setTaskModelCfg(previous => ({
+          ...previous,
           scoring_reasoning_effort: updatedTask.config.scoring_reasoning_effort ?? '',
           meta_reasoning_effort: updatedTask.config.meta_reasoning_effort ?? '',
           rag_reasoning_effort: updatedTask.config.rag_reasoning_effort ?? '',
-        });
+        }));
       }
 
       setSuccess('AI configuration saved successfully. Changes take effect on the next pipeline run.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError(msg);
+      setError('Could not confirm the saved AI settings. Check the configuration and try again.');
     } finally {
       setSaving(false);
     }
@@ -261,39 +443,196 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
     setSaving(true);
     try {
       const updated = await updateAiConfig({ api_key: '' });
-      setConfig(updated);
+      setConfig(previous => ({ ...previous, ...updated }));
+      if (updated.provider_health) setPause(healthPause(updated.provider_health));
       setApiKey('');
       setShowKeyField(false);
       setSuccess('Database API key cleared. Using environment variable if available.');
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError(msg);
+      setError('Could not confirm the saved AI settings. Check the configuration and try again.');
     } finally {
       setSaving(false);
     }
   };
 
-  const handleResumeProvider = async () => {
-    setError('');
-    setSuccess('');
-    setResuming(true);
+  // A single operation owns the pipeline snapshot, its version, and provider state.
+  // Keep unsaved fields across reads and never retry a rejected write implicitly.
+  const syncPipeline = async (action: 'refresh' | 'resume' | 'save' | 'reset') => {
+    if (applyingOrSaving || (action !== 'refresh' && !canManage)) return;
+    if (!sessionCurrent()) {
+      setQueueStale(true);
+      setPipeError('Session changed. Reload settings before continuing.');
+      return;
+    }
+    const writing = action === 'save' || action === 'reset';
+    if (writing && (!canSavePipeline || !pipeCfg || !pipelineCfgResp)) return;
+    if (action === 'reset' && !window.confirm('Reset pipeline settings to defaults and discard unsaved pipeline edits?')) return;
+    const request = ++pipelineRequest.current;
+    const active = () => request === pipelineRequest.current && sessionCurrent();
+    const markBusy = writing ? setSavingPipe : action === 'resume' ? setResuming : setRefreshingQueue;
+    markBusy(true);
+    setPipeError('');
+    setPipeSuccess('');
+    if (action === 'resume') { setSuccess(''); setError(''); }
+    let saved = false;
+    let rejected = false;
+    let reading = false;
     try {
-      const result = await resumeAiProvider();
-      setConfig((prev) => prev ? { ...prev, provider_health: result.provider_health } : prev);
-      const reopened = (result.events_reopened ?? 0) + (result.es_events_reopened ?? 0);
-      const windows = result.windows_reopened ?? 0;
-      setSuccess(
-        result.repair_skipped
-          ? `AI provider pause cleared. ${result.cleared_templates} cached template scores were dropped so the next pipeline run will score events again.`
-          : `AI provider pause cleared. Dropped ${result.cleared_templates} cached templates, reopened ${reopened} zero-score events and ${windows} analysis windows so the next pipeline run can score them again.`,
-      );
+      const base = pipelineCfgResp?.config;
+      const edits = base && pipeCfg ? pipelineDiff(base, pipeCfg) : {};
+      if (writing && pipelineCfgResp && base) {
+        const patch = action === 'reset' ? pipelineDiff(base, pipelineCfgResp.defaults) : edits;
+        if (!Object.keys(patch).length) {
+          if (action === 'reset') setPipeCfg(base);
+          setPipeSuccess(action === 'reset' ? 'Saved settings already match the defaults.' : 'No pipeline changes to save.');
+          return;
+        }
+        try {
+          const updated = await updatePipelineConfig({ ...patch, config_version: pipelineCfgResp.config_version });
+          if (!active()) return;
+          saved = true;
+          const committed = pipelineValues(updated.config);
+          setPipeCfg(committed);
+          setPipelineCfgResp({ ...pipelineCfgResp, ...updated, config: committed });
+        } catch (err) {
+          if (!active()) return;
+          if (!(err instanceof ApiResponseError && err.status === 409)) throw err;
+          rejected = true;
+        }
+      }
+
+      reading = true;
+      const latest = await fetchPipelineConfig();
+      if (!active()) return;
+      const originalVersion = pipelineCfgResp?.config_version;
+      if (originalVersion && (!latest.config_version || (rejected && latest.config_version === originalVersion))) {
+        throw new Error('Current pipeline version unavailable.');
+      }
+      const latestPause = latest.queue?.diagnostics?.provider_pause;
+      const currentPause = latestPause === undefined ? healthPause((await fetchAiConfig()).provider_health) : latestPause;
+      if (!active()) return;
+      const config = pipelineValues(latest.config);
+      const draft = saved ? config : { ...config, ...edits };
+      const conflicts = pipeFields.filter(k => draft[k] !== config[k] &&
+        (base?.[k] !== config[k] || pipeConflicts.includes(k)));
+      setPipelineCfgResp({ ...latest, config });
+      setPipeCfg(draft);
+      setPipeConflicts(conflicts);
+      setPause(currentPause);
+      setQueueStale(false);
+      reading = false;
+      if (rejected) setPipeError('Settings changed elsewhere. Your request was not saved. Review your edits before saving again.');
+      if (saved) setPipeSuccess(action === 'reset' ? 'Settings reset to defaults.' : 'Pipeline settings saved. Takes effect on the next cycle.');
+
+      if (action === 'resume') {
+        if (!currentPause || currentPause.reason !== pause?.reason || currentPause.until !== pause?.until) {
+          if (currentPause) setError('The provider pause changed. Review the latest status before resuming.');
+          else setSuccess('No active provider pause. No resume request was sent.');
+          return;
+        }
+        const result = await resumeAiProvider();
+        if (!active()) return;
+        const remaining = healthPause(result.provider_health);
+        setPause(remaining);
+        if (remaining) {
+          setError('The provider is still paused. Review the latest status before resuming.');
+          return;
+        }
+        const reopened = (result.events_reopened ?? 0) + (result.es_events_reopened ?? 0);
+        setSuccess('AI provider pause cleared.' + (result.cleared_templates || reopened || result.windows_reopened
+          ? ` Cleared ${result.cleared_templates} cached template scores and reopened ${reopened} events and ${result.windows_reopened ?? 0} windows.`
+          : ''));
+      }
+    } catch (err) {
+      if (!active()) return;
+      setQueueStale(true);
+      if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
+      if (err instanceof ApiResponseError && err.status === 403) {
+        setPipeError('Access denied. Check your permissions and refresh the queue.');
+        return;
+      }
+      if (reading) {
+        const outcome = saved ? 'Settings saved. ' : rejected ? 'Settings changed elsewhere. Your edits were kept. ' : '';
+        setPipeError(outcome + 'Could not refresh the queue and settings. Refresh the queue before saving.');
+      } else if (writing) {
+        setPipeError('Could not confirm the save. Refresh the queue to check the settings.');
+      }
+      if (action === 'resume') setError('Could not confirm the provider status. Refresh the queue before resuming.');
+    } finally {
+      if (request === pipelineRequest.current) markBusy(false);
+    }
+  };
+
+  const submitPrompt = async (name: PromptType, reset: boolean) => {
+    if (savingPrompts || !promptsData) return;
+    const label = PROMPT_LABELS[name];
+    if (reset && !window.confirm(`Reset the ${label} prompt to the built-in default?`)) return;
+    const value = promptText(name);
+    const useDefault = reset || !value.trim() || value.trim() === promptsData[`default_${name}_system_prompt`].trim();
+    setSavingPrompts(true);
+    setPromptError('');
+    setPromptSuccess('');
+    try {
+      const updated = await updateAiPrompts({ [`${name}_system_prompt`]: useDefault ? null : value });
+      setPromptsData(updated);
+      setPromptEdits(latest => {
+        // Preserve any new draft, even if the user typed back the same text.
+        if (latest[name] !== promptEdits[name]) return latest;
+        const next = { ...latest };
+        delete next[name];
+        return next;
+      });
+      setPromptSuccess(`${label} prompt ${useDefault ? 'reset to default' : 'saved'}.`);
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('Authentication')) { onAuthError(); return; }
-      setError(msg);
+      setPromptError(msg);
     } finally {
-      setResuming(false);
+      setSavingPrompts(false);
+    }
+  };
+
+  const submitGuidelines = async (action: 'save' | 'reset', criterion?: string) => {
+    if (savingGuide || !guidelinesData) return;
+    const reset = action === 'reset';
+    const label = criterion && (CRITERION_LABELS[criterion] ?? criterion);
+    if (reset && !window.confirm(label
+      ? `Reset "${label}" guideline to the built-in default?`
+      : 'Reset ALL criterion guidelines to built-in defaults?')) return;
+
+    const payload: Record<string, string | null> = {};
+    for (const [slug, info] of Object.entries(guidelinesData.guidelines)) {
+      if (criterion && slug !== criterion) continue;
+      const value = guideEdits[slug]?.value ?? info.current;
+      payload[slug] = reset || value.trim() === info.default_value.trim() ? null : value;
+    }
+    setSavingGuide(true);
+    setGuideError('');
+    setGuideSuccess('');
+    try {
+      const updated = await updateCriterionGuidelines(payload);
+      setGuidelinesData(updated);
+      setGuideEdits(latest => {
+        const next = { ...latest };
+        for (const [slug, draft] of Object.entries(latest)) {
+          // Compare draft objects, not just text. While Reset is in flight a
+          // user can type a new draft that ends up identical to the old one.
+          const submitted = Object.hasOwn(payload, slug) && draft === guideEdits[slug];
+          if (submitted || draft.value === updated.guidelines[slug]?.current) delete next[slug];
+        }
+        return next;
+      });
+      setGuideSuccess(label
+        ? `${label} guideline ${reset ? 'reset to default' : 'saved'}.`
+        : reset ? 'All guidelines reset to defaults.' : 'All criterion guidelines saved.');
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('Authentication')) { onAuthError(); return; }
+      setGuideError(msg);
+    } finally {
+      setSavingGuide(false);
     }
   };
 
@@ -319,30 +658,25 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
         </p>
       </div>
 
-      {config?.provider_health?.state === 'paused' && (
+      {pause && !queueStale && (
         <div className="ai-provider-health paused" role="status">
           <strong>
-            {config.provider_health.reason === 'quota'
+            {pause.reason === 'quota'
               ? 'AI analysis paused: provider credits or quota exhausted'
-              : config.provider_health.reason === 'auth'
+              : pause.reason === 'auth'
                 ? 'AI analysis paused: API key rejected'
                 : 'AI analysis paused'}
           </strong>
-          <p>
-            {config.provider_health.message ||
-              'The last AI provider call failed. Events are left unscored until the provider accepts requests again.'}
-          </p>
-          {config.provider_health.pause_until && (
-            <p>
-              Automatic retry: {formatEuDateTime(config.provider_health.pause_until, { includeSeconds: false })}.
-              After you refill the balance, wait for that time or click Resume now.
-            </p>
+          <p>Events stay unscored until the provider accepts requests again.</p>
+          {pause.until && (
+            <p>Automatic retry eligible from {formatEuDateTime(pause.until)} (local time).</p>
           )}
+          <p>Resume after fixing the provider issue. New scoring requests may incur AI charges.</p>
           <button
             type="button"
             className="btn btn-sm btn-outline"
-            onClick={() => { void handleResumeProvider(); }}
-            disabled={resuming}
+            onClick={() => { void syncPipeline('resume'); }}
+            disabled={!canEditModels}
           >
             {resuming ? 'Resuming…' : 'Resume now'}
           </button>
@@ -362,6 +696,18 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
         </div>
       )}
 
+      {config && taskModelResp && (
+        <ModelProfilePicker
+          saved={config}
+          tasks={taskModelResp.config}
+          canManage={canManage}
+          busy={applyingOrSaving}
+          applying={applyingProfile}
+          onApply={applyProfile}
+        />
+      )}
+
+      <fieldset className="model-controls" disabled={!canEditModels}>
       <form className="ai-config-form" onSubmit={handleSave}>
         {/* Model */}
         <div className="form-group">
@@ -371,13 +717,15 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
             type="text"
             value={model}
             onChange={(e) => setModel(e.target.value)}
-            placeholder="e.g. gpt-4o-mini"
+            list="ai-model-suggestions"
+            placeholder="e.g. gpt-6-luna"
             required
             autoComplete="off"
           />
           <span className="form-hint">
-            OpenAI model name (e.g. gpt-4o-mini, gpt-5-mini, gpt-5.2, o3-mini)
+            Choose a suggestion or enter any model ID supported by your provider, such as gpt-6-luna or gpt-6.1-terra.
           </span>
+          <ModelSuggestions pricing={config?.model_pricing} />
         </div>
 
         {/* Reasoning level */}
@@ -398,10 +746,11 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
             {selectedReasoningHint} Higher levels use more tokens and take longer.
             {' '}This is sent only to GPT-5, GPT-6, and o-series reasoning models.
             {modelLooksLikeReasoning(model)
-              ? ' The current model accepts this setting.'
-              : ' The current model is a chat model, so the setting is stored but not sent until you switch to a reasoning model.'}
+              ? ' Available levels depend on the model and provider.'
+              : ' This model name is not recognised as a reasoning model, so the setting is stored and omitted from requests.'}
             {' '}Per-task levels below override this for scoring, meta-analysis, or Ask AI.
           </span>
+          <ReasoningHint model={model} effort={reasoningEffort} />
         </div>
 
         <fieldset className="tok-opt-group">
@@ -423,6 +772,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
               ))}
             </select>
             <span className="form-hint">Applies to per-event scoring calls.</span>
+            <ReasoningHint model={taskModelCfg.scoring_model.trim() || model} effort={taskModelCfg.scoring_reasoning_effort || reasoningEffort} />
           </div>
           <div className="form-group">
             <label htmlFor="task-reasoning-meta">Meta-analysis reasoning</label>
@@ -437,6 +787,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
               ))}
             </select>
             <span className="form-hint">Applies to window summaries and findings.</span>
+            <ReasoningHint model={taskModelCfg.meta_model.trim() || model} effort={taskModelCfg.meta_reasoning_effort || reasoningEffort} />
           </div>
           <div className="form-group">
             <label htmlFor="task-reasoning-rag">Ask AI reasoning</label>
@@ -451,6 +802,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
               ))}
             </select>
             <span className="form-hint">Applies to the Ask AI answers.</span>
+            <ReasoningHint model={taskModelCfg.rag_model.trim() || model} effort={taskModelCfg.rag_reasoning_effort || reasoningEffort} />
           </div>
         </fieldset>
 
@@ -528,7 +880,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
             </div>
           )}
           <span className="form-hint">
-            The API key is stored securely in the database. It is never displayed in full after saving.
+            A key saved here replaces the database value. The page displays only a masked hint for saved keys.
           </span>
         </div>
 
@@ -536,19 +888,22 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
           <button type="submit" className="btn" disabled={saving}>
             {saving ? 'Saving…' : 'Save Configuration'}
           </button>
-          <button type="button" className="btn btn-outline" onClick={load} disabled={saving}>
+          <button type="button" className="btn btn-outline" onClick={() => {
+            if (window.confirm('Discard all unsaved edits on this settings page and reload the saved values?')) void load();
+          }} disabled={saving || savingGuide || savingPrompts}>
             Reset
           </button>
         </div>
       </form>
+      </fieldset>
 
       {/* ── System Prompts ─────────────────────────────────── */}
       <div className="ai-prompts-section">
         <h3>LLM System Prompts</h3>
         <p className="ai-config-desc">
           Customize the instructions sent to the LLM for event scoring and meta-analysis.
-          The system description of each monitored system is always included as a separate
-          <strong> SYSTEM SPECIFICATION</strong> block in the user content.
+          New AI requests can include system and matching source descriptions from Settings.
+          Editing these descriptions does not rescore past events or override local rules.
           Leave empty or click "Reset to Default" to use the built-in prompt.
         </p>
 
@@ -575,14 +930,15 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
             <span className={`prompt-chevron${showScoringPrompt ? ' open' : ''}`}>&#9654;</span>
             Scoring System Prompt
             {promptsData?.scoring_is_custom && <span className="prompt-custom-badge">custom</span>}
+            {promptText('scoring') !== savedPrompt('scoring') && <span className="prompt-custom-badge">unsaved</span>}
           </button>
 
           {showScoringPrompt && (
             <div className="prompt-editor">
               <textarea
                 className="prompt-textarea"
-                value={scoringPrompt}
-                onChange={(e) => setScoringPrompt(e.target.value)}
+                value={promptText('scoring')}
+                onChange={(e) => editPrompt('scoring', e.currentTarget.value)}
                 rows={12}
                 spellCheck={false}
               />
@@ -591,26 +947,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                   type="button"
                   className="btn btn-sm"
                   disabled={savingPrompts}
-                  onClick={async () => {
-                    setSavingPrompts(true);
-                    setPromptError('');
-                    setPromptSuccess('');
-                    try {
-                      const isDefault = scoringPrompt.trim() === promptsData?.default_scoring_system_prompt.trim();
-                      const updated = await updateAiPrompts({
-                        scoring_system_prompt: isDefault ? null : scoringPrompt,
-                      });
-                      setPromptsData(updated);
-                      setScoringPrompt(updated.scoring_system_prompt ?? updated.default_scoring_system_prompt);
-                      setPromptSuccess('Scoring prompt saved. Applies to the next pipeline run.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setPromptError(msg);
-                    } finally {
-                      setSavingPrompts(false);
-                    }
-                  }}
+                  onClick={() => void submitPrompt('scoring', false)}
                 >
                   {savingPrompts ? 'Saving…' : 'Save Scoring Prompt'}
                 </button>
@@ -618,24 +955,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                   type="button"
                   className="btn btn-sm btn-outline"
                   disabled={savingPrompts}
-                  onClick={async () => {
-                    if (!window.confirm('Reset the scoring prompt to the built-in default?')) return;
-                    setSavingPrompts(true);
-                    setPromptError('');
-                    setPromptSuccess('');
-                    try {
-                      const updated = await updateAiPrompts({ scoring_system_prompt: null });
-                      setPromptsData(updated);
-                      setScoringPrompt(updated.default_scoring_system_prompt);
-                      setPromptSuccess('Scoring prompt reset to default.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setPromptError(msg);
-                    } finally {
-                      setSavingPrompts(false);
-                    }
-                  }}
+                  onClick={() => void submitPrompt('scoring', true)}
                 >
                   Reset to Default
                 </button>
@@ -658,14 +978,15 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
             <span className={`prompt-chevron${showMetaPrompt ? ' open' : ''}`}>&#9654;</span>
             Meta-Analysis System Prompt
             {promptsData?.meta_is_custom && <span className="prompt-custom-badge">custom</span>}
+            {promptText('meta') !== savedPrompt('meta') && <span className="prompt-custom-badge">unsaved</span>}
           </button>
 
           {showMetaPrompt && (
             <div className="prompt-editor">
               <textarea
                 className="prompt-textarea"
-                value={metaPrompt}
-                onChange={(e) => setMetaPrompt(e.target.value)}
+                value={promptText('meta')}
+                onChange={(e) => editPrompt('meta', e.currentTarget.value)}
                 rows={16}
                 spellCheck={false}
               />
@@ -674,26 +995,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                   type="button"
                   className="btn btn-sm"
                   disabled={savingPrompts}
-                  onClick={async () => {
-                    setSavingPrompts(true);
-                    setPromptError('');
-                    setPromptSuccess('');
-                    try {
-                      const isDefault = metaPrompt.trim() === promptsData?.default_meta_system_prompt.trim();
-                      const updated = await updateAiPrompts({
-                        meta_system_prompt: isDefault ? null : metaPrompt,
-                      });
-                      setPromptsData(updated);
-                      setMetaPrompt(updated.meta_system_prompt ?? updated.default_meta_system_prompt);
-                      setPromptSuccess('Meta-analysis prompt saved. Applies to the next pipeline run.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setPromptError(msg);
-                    } finally {
-                      setSavingPrompts(false);
-                    }
-                  }}
+                  onClick={() => void submitPrompt('meta', false)}
                 >
                   {savingPrompts ? 'Saving…' : 'Save Meta Prompt'}
                 </button>
@@ -701,24 +1003,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                   type="button"
                   className="btn btn-sm btn-outline"
                   disabled={savingPrompts}
-                  onClick={async () => {
-                    if (!window.confirm('Reset the meta-analysis prompt to the built-in default?')) return;
-                    setSavingPrompts(true);
-                    setPromptError('');
-                    setPromptSuccess('');
-                    try {
-                      const updated = await updateAiPrompts({ meta_system_prompt: null });
-                      setPromptsData(updated);
-                      setMetaPrompt(updated.default_meta_system_prompt);
-                      setPromptSuccess('Meta-analysis prompt reset to default.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setPromptError(msg);
-                    } finally {
-                      setSavingPrompts(false);
-                    }
-                  }}
+                  onClick={() => void submitPrompt('meta', true)}
                 >
                   Reset to Default
                 </button>
@@ -741,14 +1026,15 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
             <span className={`prompt-chevron${showRagPrompt ? ' open' : ''}`}>&#9654;</span>
             Ask Question (RAG) System Prompt
             {promptsData?.rag_is_custom && <span className="prompt-custom-badge">custom</span>}
+            {promptText('rag') !== savedPrompt('rag') && <span className="prompt-custom-badge">unsaved</span>}
           </button>
 
           {showRagPrompt && (
             <div className="prompt-editor">
               <textarea
                 className="prompt-textarea"
-                value={ragPrompt}
-                onChange={(e) => setRagPrompt(e.target.value)}
+                value={promptText('rag')}
+                onChange={(e) => editPrompt('rag', e.currentTarget.value)}
                 rows={6}
                 spellCheck={false}
               />
@@ -757,26 +1043,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                   type="button"
                   className="btn btn-sm"
                   disabled={savingPrompts}
-                  onClick={async () => {
-                    setSavingPrompts(true);
-                    setPromptError('');
-                    setPromptSuccess('');
-                    try {
-                      const isDefault = ragPrompt.trim() === promptsData?.default_rag_system_prompt.trim();
-                      const updated = await updateAiPrompts({
-                        rag_system_prompt: isDefault ? null : ragPrompt,
-                      });
-                      setPromptsData(updated);
-                      setRagPrompt(updated.rag_system_prompt ?? updated.default_rag_system_prompt);
-                      setPromptSuccess('RAG prompt saved. Takes effect immediately for new questions.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setPromptError(msg);
-                    } finally {
-                      setSavingPrompts(false);
-                    }
-                  }}
+                  onClick={() => void submitPrompt('rag', false)}
                 >
                   {savingPrompts ? 'Saving…' : 'Save RAG Prompt'}
                 </button>
@@ -784,24 +1051,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                   type="button"
                   className="btn btn-sm btn-outline"
                   disabled={savingPrompts}
-                  onClick={async () => {
-                    if (!window.confirm('Reset the RAG prompt to the built-in default?')) return;
-                    setSavingPrompts(true);
-                    setPromptError('');
-                    setPromptSuccess('');
-                    try {
-                      const updated = await updateAiPrompts({ rag_system_prompt: null });
-                      setPromptsData(updated);
-                      setRagPrompt(updated.default_rag_system_prompt);
-                      setPromptSuccess('RAG prompt reset to default.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setPromptError(msg);
-                    } finally {
-                      setSavingPrompts(false);
-                    }
-                  }}
+                  onClick={() => void submitPrompt('rag', true)}
                 >
                   Reset to Default
                 </button>
@@ -819,10 +1069,16 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
       <div className="ai-prompts-section">
         <h3>Criterion Scoring Guidelines</h3>
         <p className="ai-config-desc">
-          Each event is scored by the LLM against 6 criteria. These guidelines tell the LLM
-          exactly what to look for when scoring each criterion. Edit them independently to tune
-          scoring behaviour for your environment. Changes take effect on the next pipeline run.
+          These instructions guide AI scoring on six criteria. Saved changes apply to new analysis.
+          Existing event scores stay unchanged.
         </p>
+
+        {promptsData?.scoring_is_custom && (
+          <p className="ai-config-desc">
+            <strong>Guidelines are inactive.</strong> A custom Scoring System Prompt is in use.
+            Reset that prompt to its default to activate the saved guidelines.
+          </p>
+        )}
 
         {guideError && (
           <div className="error-msg" role="alert">
@@ -853,20 +1109,11 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
           {showGuidelines && guidelinesData && (
             <div className="prompt-editor tok-opt-editor">
               <span className="form-hint" style={{ marginBottom: 12, display: 'block' }}>
-                The LLM receives a combined prompt that includes all 6 criterion guidelines below.
-                If you also set a custom <strong>Scoring System Prompt</strong> above, it overrides
-                these guidelines entirely (advanced use).
+                The preview combines all six saved guidelines. Unsaved drafts stay in the editor.
               </span>
 
               {Object.entries(guidelinesData.guidelines).map(([slug, info]) => {
-                const CRITERION_LABELS: Record<string, string> = {
-                  it_security: 'IT Security',
-                  performance_degradation: 'Performance Degradation',
-                  failure_prediction: 'Failure Prediction',
-                  anomaly: 'Anomaly / Unusual Patterns',
-                  compliance_audit: 'Compliance / Audit',
-                  operational_risk: 'Operational Risk',
-                };
+                const draft = guideEdits[slug];
                 const isExpanded = expandedCriterion === slug;
                 return (
                   <fieldset key={slug} className="tok-opt-group">
@@ -877,14 +1124,25 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                       <span className={`prompt-chevron${isExpanded ? ' open' : ''}`} style={{ fontSize: '0.7em', marginRight: 6 }}>&#9654;</span>
                       {CRITERION_LABELS[slug] ?? slug}
                       {info.is_custom && <span className="prompt-custom-badge" style={{ marginLeft: 8 }}>custom</span>}
+                      {draft && draft.value !== info.current && (
+                        <span className="prompt-custom-badge" style={{ marginLeft: 8 }}>unsaved</span>
+                      )}
                     </legend>
 
                     {isExpanded && (
                       <div style={{ marginTop: 8 }}>
                         <textarea
                           className="prompt-textarea"
-                          value={guideEdits[slug] ?? info.current}
-                          onChange={(e) => setGuideEdits((prev) => ({ ...prev, [slug]: e.target.value }))}
+                          value={draft?.value ?? info.current}
+                          onChange={(e) => {
+                            const value = e.currentTarget.value;
+                            setGuideEdits(prev => {
+                              const next = { ...prev };
+                              if (!savingGuide && value === info.current) delete next[slug];
+                              else next[slug] = { value };
+                              return next;
+                            });
+                          }}
                           rows={14}
                           spellCheck={false}
                         />
@@ -893,31 +1151,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                             type="button"
                             className="btn btn-sm"
                             disabled={savingGuide}
-                            onClick={async () => {
-                              setSavingGuide(true);
-                              setGuideError('');
-                              setGuideSuccess('');
-                              try {
-                                const val = guideEdits[slug] ?? '';
-                                const isDefault = val.trim() === info.default_value.trim();
-                                const updated = await updateCriterionGuidelines({
-                                  [slug]: isDefault ? null : val,
-                                });
-                                setGuidelinesData(updated);
-                                const newEdits: Record<string, string> = {};
-                                for (const [s, g] of Object.entries(updated.guidelines)) {
-                                  newEdits[s] = g.current;
-                                }
-                                setGuideEdits(newEdits);
-                                setGuideSuccess(`${CRITERION_LABELS[slug] ?? slug} guideline saved.`);
-                              } catch (err: unknown) {
-                                const msg = err instanceof Error ? err.message : String(err);
-                                if (msg.includes('Authentication')) { onAuthError(); return; }
-                                setGuideError(msg);
-                              } finally {
-                                setSavingGuide(false);
-                              }
-                            }}
+                            onClick={() => void submitGuidelines('save', slug)}
                           >
                             {savingGuide ? 'Saving…' : 'Save'}
                           </button>
@@ -925,28 +1159,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                             type="button"
                             className="btn btn-sm btn-outline"
                             disabled={savingGuide}
-                            onClick={async () => {
-                              if (!window.confirm(`Reset "${CRITERION_LABELS[slug] ?? slug}" guideline to the built-in default?`)) return;
-                              setSavingGuide(true);
-                              setGuideError('');
-                              setGuideSuccess('');
-                              try {
-                                const updated = await updateCriterionGuidelines({ [slug]: null });
-                                setGuidelinesData(updated);
-                                const newEdits: Record<string, string> = {};
-                                for (const [s, g] of Object.entries(updated.guidelines)) {
-                                  newEdits[s] = g.current;
-                                }
-                                setGuideEdits(newEdits);
-                                setGuideSuccess(`${CRITERION_LABELS[slug] ?? slug} guideline reset to default.`);
-                              } catch (err: unknown) {
-                                const msg = err instanceof Error ? err.message : String(err);
-                                if (msg.includes('Authentication')) { onAuthError(); return; }
-                                setGuideError(msg);
-                              } finally {
-                                setSavingGuide(false);
-                              }
-                            }}
+                            onClick={() => void submitGuidelines('reset', slug)}
                           >
                             Reset to Default
                           </button>
@@ -963,33 +1176,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                   type="button"
                   className="btn btn-sm"
                   disabled={savingGuide}
-                  onClick={async () => {
-                    setSavingGuide(true);
-                    setGuideError('');
-                    setGuideSuccess('');
-                    try {
-                      const payload: Record<string, string | null> = {};
-                      for (const [slug, info] of Object.entries(guidelinesData.guidelines)) {
-                        const val = guideEdits[slug] ?? '';
-                        const isDefault = val.trim() === info.default_value.trim();
-                        payload[slug] = isDefault ? null : val;
-                      }
-                      const updated = await updateCriterionGuidelines(payload);
-                      setGuidelinesData(updated);
-                      const newEdits: Record<string, string> = {};
-                      for (const [s, g] of Object.entries(updated.guidelines)) {
-                        newEdits[s] = g.current;
-                      }
-                      setGuideEdits(newEdits);
-                      setGuideSuccess('All criterion guidelines saved.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setGuideError(msg);
-                    } finally {
-                      setSavingGuide(false);
-                    }
-                  }}
+                  onClick={() => void submitGuidelines('save')}
                 >
                   {savingGuide ? 'Saving…' : 'Save All Guidelines'}
                 </button>
@@ -997,32 +1184,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                   type="button"
                   className="btn btn-sm btn-outline"
                   disabled={savingGuide}
-                  onClick={async () => {
-                    if (!window.confirm('Reset ALL criterion guidelines to built-in defaults?')) return;
-                    setSavingGuide(true);
-                    setGuideError('');
-                    setGuideSuccess('');
-                    try {
-                      const payload: Record<string, null> = {};
-                      for (const slug of Object.keys(guidelinesData.guidelines)) {
-                        payload[slug] = null;
-                      }
-                      const updated = await updateCriterionGuidelines(payload);
-                      setGuidelinesData(updated);
-                      const newEdits: Record<string, string> = {};
-                      for (const [s, g] of Object.entries(updated.guidelines)) {
-                        newEdits[s] = g.current;
-                      }
-                      setGuideEdits(newEdits);
-                      setGuideSuccess('All guidelines reset to defaults.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setGuideError(msg);
-                    } finally {
-                      setSavingGuide(false);
-                    }
-                  }}
+                  onClick={() => void submitGuidelines('reset')}
                 >
                   Reset All to Defaults
                 </button>
@@ -1240,11 +1402,10 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
               <fieldset className="tok-opt-group">
                 <legend>Meta-Analysis Optimization</legend>
                 <span className="form-hint">
-                  Control how many events are sent to the meta-analysis LLM call and whether
-                  high-scoring events are prioritised.
+                  Limit examples in the AI prompt. Scores and event counts use the full eligible window.
                 </span>
                 <div className="tok-opt-row">
-                  <label>Max events per window</label>
+                  <label>Max examples per window</label>
                   <NumericInput
                     min={10} max={2000} step={10}
                     value={tokCfg.meta_max_events}
@@ -1259,7 +1420,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                       checked={tokCfg.meta_prioritize_high_scores}
                       onChange={(e) => setTokCfg({ ...tokCfg, meta_prioritize_high_scores: e.target.checked })}
                     />
-                    Prioritise high-score events (sort by score desc before cap)
+                    List higher-scoring examples first in the prompt
                   </label>
                 </div>
                 <div className="tok-opt-row">
@@ -1285,7 +1446,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                     Filter zero-score events from meta-analysis prompt (O2)
                   </label>
                   <span className="form-hint">
-                    Exclude events that scored 0 from the meta-analysis LLM context, reducing input tokens. Only active events (score &gt; 0) are sent.
+                    With more than five examples and at least one positive unacknowledged score, include only those positive, unacknowledged examples.
                   </span>
                 </div>
               </fieldset>
@@ -1377,9 +1538,8 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
       <div className="ai-prompts-section">
         <h3>Meta-Analysis Tuning</h3>
         <p className="ai-config-desc">
-          Control how findings are deduplicated, how stale findings are auto-resolved,
-          and how severity decays for persistent non-impactful findings.
-          Inspired by Sentry, PagerDuty, and Datadog alert management.
+          Configure how findings are grouped and which previous findings the AI receives.
+          Missing observations and repeated occurrences alone do not close or downgrade findings.
         </p>
 
         {metaError && (
@@ -1468,70 +1628,13 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                 </div>
               </fieldset>
 
-              {/* ── Auto-Resolution ── */}
               <fieldset className="tok-opt-group">
-                <legend>Auto-Resolution of Stale Findings</legend>
+                <legend>Open findings in context</legend>
                 <span className="form-hint">
-                  Findings not observed for N consecutive analysis windows are automatically resolved.
-                  This models PagerDuty's auto-pause behaviour — if an issue fixes itself, the finding closes.
+                  Limit the number of findings included in each analysis. Findings beyond this limit stay open.
                 </span>
                 <div className="tok-opt-row">
-                  <label>Auto-resolve after (windows)</label>
-                  <NumericInput
-                    min={0} max={100} step={1}
-                    value={metaCfg.auto_resolve_after_misses}
-                    onChange={(v) => setMetaCfg({ ...metaCfg, auto_resolve_after_misses: v })}
-                    style={{ width: 90 }}
-                  />
-                  <span className="form-hint">
-                    Set to 0 to disable auto-resolution. Recommended: 3-10 depending on window interval.
-                  </span>
-                </div>
-              </fieldset>
-
-              {/* ── Severity Decay ── */}
-              <fieldset className="tok-opt-group">
-                <legend>Severity Decay</legend>
-                <span className="form-hint">
-                  Findings that keep recurring without causing actual outages have their severity
-                  gradually reduced (critical → high → medium). This models how a human analyst
-                  adjusts urgency over time for persistent benign patterns.
-                </span>
-                <div className="tok-opt-row">
-                  <label className="tok-opt-toggle">
-                    <input
-                      type="checkbox"
-                      checked={metaCfg.severity_decay_enabled}
-                      onChange={(e) => setMetaCfg({ ...metaCfg, severity_decay_enabled: e.target.checked })}
-                    />
-                    Enable severity decay
-                  </label>
-                </div>
-                {metaCfg.severity_decay_enabled && (
-                  <div className="tok-opt-row">
-                    <label>Decay after (occurrences)</label>
-                    <NumericInput
-                      min={1} max={100} step={1}
-                      value={metaCfg.severity_decay_after_occurrences}
-                      onChange={(v) => setMetaCfg({ ...metaCfg, severity_decay_after_occurrences: v })}
-                      style={{ width: 90 }}
-                    />
-                    <span className="form-hint">
-                      After this many occurrences, critical → high, high → medium. Severity never decays below medium.
-                    </span>
-                  </div>
-                )}
-              </fieldset>
-
-              {/* ── Max Open Findings Cap ── */}
-              <fieldset className="tok-opt-group">
-                <legend>Max Open Findings Cap</legend>
-                <span className="form-hint">
-                  Hard limit on open findings per system. If exceeded, the lowest-priority
-                  findings (info, then low, oldest first) are auto-resolved to make room.
-                </span>
-                <div className="tok-opt-row">
-                  <label>Max open findings per system</label>
+                  <label>Max findings in context</label>
                   <NumericInput
                     min={5} max={200} step={1}
                     value={metaCfg.max_open_findings_per_system}
@@ -1642,6 +1745,72 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
           Changes take effect on the next pipeline cycle.
         </p>
 
+        <div className="analysis-queue">
+          <div className="queue-title">
+            <h4>Window analysis queue</h4>
+            <button
+              type="button"
+              className="btn btn-sm btn-outline"
+              disabled={applyingOrSaving}
+              onClick={() => { void syncPipeline('refresh'); }}
+            >
+              {refreshingQueue ? 'Refreshing…' : 'Refresh queue'}
+            </button>
+          </div>
+          {queue ? (
+            <>
+              <dl className="queue-counts" aria-live="polite">
+                <div><dt>Ready</dt><dd>{queue.ready.toLocaleString()}</dd></div>
+                <div><dt>Deferred</dt><dd>{queue.deferred.toLocaleString()}</dd></div>
+                <div><dt>Leased</dt><dd>{queue.leased.toLocaleString()}</dd></div>
+                <div><dt>Legacy held</dt><dd>{queue.legacy_held.toLocaleString()}</dd></div>
+                <div><dt>Failed</dt><dd className={queue.failed ? 'queue-failed' : undefined}>{queue.failed.toLocaleString()}</dd></div>
+              </dl>
+              <p className="form-hint">
+                {queue.oldest_window_end
+                  ? 'Oldest active window ended ' + formatEuDateTime(queue.oldest_window_end) + ' (local time).'
+                  : 'No active windows in the queue.'}
+                {(queue.legacy_held > 0 || queue.failed > 0) && ' Legacy and failed jobs are on hold.'}
+              </p>
+              {diagnostics?.observed_at && (
+                <p className="form-hint">Snapshot taken {formatEuDateTime(diagnostics.observed_at)}. Times are local.</p>
+              )}
+              {diagnostics?.vector_index && <VectorIndexStatus
+                index={diagnostics.vector_index} observedAt={diagnostics.observed_at} />}
+              {pause && <p className="form-hint"><strong>AI provider paused.</strong>{' '}
+                {pause.until && <>Next retry eligible from {formatEuDateTime(pause.until)}.</>}</p>}
+              {pg && pg.input !== 'not_applicable' ? (
+                <p className="form-hint">
+                  <strong>PostgreSQL event scoring · last hour</strong>{' '}
+                  {pg.oldest_pending_event_at ? <>
+                    Oldest unscored event at {formatEuDateTime(pg.oldest_pending_event_at)}
+                    {pg.oldest_pending_event_age_seconds != null && <> ({pg.oldest_pending_event_age_seconds.toLocaleString()}s old at snapshot)</>}.
+                    {' '}Events can await scoring before their window closes.
+                  </> : pg.input === 'no_events_in_period' ? 'No events in this period.' : 'No unacknowledged events awaiting scores in this period.'}
+                  {pg.latest_event_at && <> Latest event at {formatEuDateTime(pg.latest_event_at)}.</>}
+                </p>
+              ) : !pg && <p className="form-hint">Event scoring diagnostics unavailable.</p>}
+              {progress && (progress.last_template_score_at || progress.last_meta_at) && (
+                <p className="form-hint">
+                  <strong>Across systems</strong>{' '}
+                  {progress.last_template_score_at && <>Last template score at {formatEuDateTime(progress.last_template_score_at)}. </>}
+                  {progress.last_meta_at && <>Last meta-analysis saved at {formatEuDateTime(progress.last_meta_at)}
+                    {progress.last_meta_window_end && <> for the window ending {formatEuDateTime(progress.last_meta_window_end)}</>}.</>}
+                </p>
+              )}
+              {retries && retries.templates > 0 && retries.next_at && (
+                <p className="form-hint" role="status">
+                  <strong>Event scoring delayed.</strong>{' '}
+                  {retries.templates.toLocaleString()} {retries.templates === 1 ? 'template' : 'templates'} across{' '}
+                  {retries.systems.toLocaleString()} {retries.systems === 1 ? 'system' : 'systems'} on this worker.
+                  {' '}Next retry eligible at {formatEuDateTime(retries.next_at)} (local time).
+                  {' '}The provider reported token use for an unusable response. Affected events remain pending.
+                </p>
+              )}
+            </>
+          ) : <p className="form-hint">Queue status unavailable.</p>}
+        </div>
+
         {pipeError && (
           <div className="error-msg" role="alert">
             {pipeError}
@@ -1655,6 +1824,21 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
           </div>
         )}
 
+        {pipeConflicts.length > 0 && pipelineCfgResp && pipeCfg && (
+          <div className="error-msg" role="alert">
+            <strong>These settings changed while you were editing.</strong>
+            <ul>{pipeConflicts.map(k => <li key={k}>
+              {PIPE_FIELDS[k]} · saved {String(pipelineCfgResp.config[k])} · your edit {String(pipeCfg[k])}
+            </li>)}</ul>
+            <button type="button" className="btn btn-sm btn-outline" disabled={applyingOrSaving} onClick={() => {
+              const values = Object.fromEntries(pipeConflicts.map(k => [k, pipelineCfgResp.config[k]]));
+              setPipeCfg({ ...pipeCfg, ...values });
+              setPipeConflicts([]);
+            }}>Use saved values</button>{' '}
+            <button type="button" className="btn btn-sm btn-outline" disabled={applyingOrSaving}
+              onClick={() => setPipeConflicts([])}>Keep my edits</button>
+          </div>
+        )}
         <div className="prompt-block">
           <button
             type="button"
@@ -1667,10 +1851,11 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
 
           {showPipeline && pipeCfg && (
             <div className="prompt-editor tok-opt-editor">
-              <fieldset className="tok-opt-group">
+              <fieldset className="tok-opt-group" disabled={!canEditModels}>
                 <legend>Scheduling</legend>
                 <span className="form-hint">
-                  How often the AI analysis pipeline runs and how large each analysis window is.
+                  These intervals apply when the queue is clear. Ready windows and new events can trigger
+                  earlier passes. A provider pause or retry delay can extend the wait.
                 </span>
                 <div className="tok-opt-row">
                   <label>Min interval (active)</label>
@@ -1681,7 +1866,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                     style={{ width: 90 }}
                   />
                   <span className="form-hint">
-                    Minimum pipeline interval when events are actively arriving (minutes). Default: 5 min.
+                    After activity, the regular interval returns to this value. The default is 15 minutes.
                   </span>
                 </div>
                 <div className="tok-opt-row">
@@ -1693,7 +1878,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                     style={{ width: 90 }}
                   />
                   <span className="form-hint">
-                    Maximum pipeline interval when idle / no new events (minutes). Default: 60 min.
+                    Idle cycles double the interval up to this limit. The default is 120 minutes.
                   </span>
                 </div>
                 <div className="tok-opt-row">
@@ -1705,35 +1890,59 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                     style={{ width: 90 }}
                   />
                   <span className="form-hint">
-                    Size of each analysis window. Should match the pipeline interval. Default: 5 min.
+                    Each window covers this many minutes of events, independently of the scheduler. The default is 5 minutes.
                   </span>
                 </div>
               </fieldset>
 
-              <fieldset className="tok-opt-group">
+              <fieldset className="tok-opt-group" disabled={!canEditModels}>
                 <legend>Scoring &amp; Weights</legend>
                 <div className="tok-opt-row">
                   <label>Scoring chunk size</label>
                   <NumericInput
-                    min={500} max={100000} step={1000}
+                    min={500} max={100000} step={500}
                     value={pipeCfg.scoring_chunk_size ?? pipeCfg.scoring_limit_per_run ?? 5000}
                     onChange={(v) => setPipeCfg({ ...pipeCfg, scoring_chunk_size: v })}
                     style={{ width: 90 }}
                   />
                   <span className="form-hint">
-                    Events fetched per iteration (memory chunk). All unscored events are processed in a loop (10-min time guard). LLM cost is driven by unique templates, not this value. Default: 5000.
+                    Events fetched per system in one scheduled pass. Remaining events wait for the next pass. The default is 5,000 per system.
                   </span>
                 </div>
                 <div className="tok-opt-row">
+                  <label htmlFor="score-mode">Effective score mode</label>
+                  <select
+                    id="score-mode"
+                    value={forcedMode ?? pipeCfg.effective_score_mode}
+                    disabled={!!forcedMode}
+                    onChange={(e) => setPipeCfg({ ...pipeCfg, effective_score_mode: e.target.value === 'guarded' ? 'guarded' : 'blend' })}
+                  >
+                    <option value="blend">Blend (default)</option>
+                    <option value="guarded">Guarded</option>
+                  </select>
+                  <span className="form-hint">
+                    Blend combines the window assessment with the highest event score for each criterion.
+                    Guarded can raise IT Security or Operational Risk to 80% when the window assessment
+                    supports a very high event score. Confirmed Cisco port security violations in PostgreSQL
+                    can also raise IT Security.
+                  </span>
+                </div>
+                {forcedMode && (
+                  <p className="form-hint">
+                    <code>LOGPULSE_SCORE_MODE</code> forces <strong>{forcedMode}</strong>. The saved mode
+                    ({pipeCfg.effective_score_mode}) applies when the environment override is removed.
+                  </p>
+                )}
+                <div className="tok-opt-row">
                   <label>Meta-analysis weight (effective score)</label>
                   <NumericInput
-                    min={0} max={1} step={0.05}
+                    min={0.5} max={1} step={0.01}
                     value={pipeCfg.effective_score_meta_weight}
                     onChange={(v) => setPipeCfg({ ...pipeCfg, effective_score_meta_weight: v })}
                     style={{ width: 90 }}
                   />
                   <span className="form-hint">
-                    Weight of meta-analysis score in the blended effective score (0.0 = per-event only, 1.0 = meta only). Default: 0.7.
+                    Enter a weight above 0.5 and up to 1. At the default of 0.7, the window contributes 70% and the highest event contributes 30% before any guard applies.
                   </span>
                 </div>
                 <div className="tok-opt-row">
@@ -1751,7 +1960,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                 </div>
               </fieldset>
 
-              <fieldset className="tok-opt-group">
+              <fieldset className="tok-opt-group" disabled={!canEditModels}>
                 <legend>Ingestion</legend>
                 <div className="tok-opt-row">
                   <label className="tok-opt-toggle">
@@ -1792,53 +2001,22 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                 </div>
               </fieldset>
 
+              {invalidWeight && <p className="error-msg" role="alert">Meta-analysis weight must be above 0.5 and at most 1.</p>}
+              {invalidSchedule && <p className="error-msg" role="alert">The idle interval must be at least the active interval.</p>}
               <div className="prompt-editor-actions">
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={savingPipe}
-                  onClick={async () => {
-                    setSavingPipe(true);
-                    setPipeError('');
-                    setPipeSuccess('');
-                    try {
-                      const updated = await updatePipelineConfig(pipeCfg);
-                      setPipelineCfgResp(updated);
-                      setPipeCfg(updated.config);
-                      setPipeSuccess('Pipeline settings saved. Takes effect on the next cycle.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setPipeError(msg);
-                    } finally {
-                      setSavingPipe(false);
-                    }
-                  }}
+                  disabled={!canSavePipeline || invalidWeight || invalidSchedule}
+                  onClick={() => { void syncPipeline('save'); }}
                 >
                   {savingPipe ? 'Saving...' : 'Save Settings'}
                 </button>
                 <button
                   type="button"
                   className="btn btn-sm btn-outline"
-                  disabled={savingPipe}
-                  onClick={async () => {
-                    if (!window.confirm('Reset pipeline settings to defaults?')) return;
-                    setSavingPipe(true);
-                    setPipeError('');
-                    setPipeSuccess('');
-                    try {
-                      const updated = await updatePipelineConfig(pipelineCfgResp?.defaults ?? {});
-                      setPipelineCfgResp(updated);
-                      setPipeCfg(updated.config);
-                      setPipeSuccess('Settings reset to defaults.');
-                    } catch (err: unknown) {
-                      const msg = err instanceof Error ? err.message : String(err);
-                      if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setPipeError(msg);
-                    } finally {
-                      setSavingPipe(false);
-                    }
-                  }}
+                  disabled={!canSavePipeline || !pipelineCfgResp?.defaults}
+                  onClick={() => { void syncPipeline('reset'); }}
                 >
                   Reset to Defaults
                 </button>
@@ -1881,48 +2059,55 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
           </button>
 
           {showTaskModel && (
-            <div className="prompt-editor tok-opt-editor">
+            <fieldset className="prompt-editor tok-opt-editor model-controls" disabled={!canEditModels}>
               <fieldset className="tok-opt-group">
                 <legend>Model per Task</legend>
                 <span className="form-hint">
-                  Specify model names (e.g., <code>gpt-4o-mini</code>, <code>gpt-4o</code>).
+                  Choose a suggestion or enter a provider model ID. For example, use <code>gpt-6-luna</code> for scoring
+                  and <code>gpt-6.2-sol</code> for Ask AI.
                   Leave empty to use the global model.
                 </span>
                 <div className="tok-opt-row">
-                  <label>Scoring model</label>
+                  <label htmlFor="profile-scoring-model">Scoring model</label>
                   <input
                     type="text"
                     className="form-input"
+                    id="profile-scoring-model"
                     value={taskModelCfg.scoring_model}
                     onChange={(e) => setTaskModelCfg({ ...taskModelCfg, scoring_model: e.target.value })}
+                    list="ai-model-suggestions"
                     placeholder="(use global model)"
                     style={{ width: 220 }}
                   />
                   <span className="form-hint">Model for per-event scoring LLM calls.</span>
                 </div>
                 <div className="tok-opt-row">
-                  <label>Meta-analysis model</label>
+                  <label htmlFor="profile-meta-model">Meta-analysis model</label>
                   <input
                     type="text"
                     className="form-input"
+                    id="profile-meta-model"
                     value={taskModelCfg.meta_model}
                     onChange={(e) => setTaskModelCfg({ ...taskModelCfg, meta_model: e.target.value })}
+                    list="ai-model-suggestions"
                     placeholder="(use global model)"
                     style={{ width: 220 }}
                   />
                   <span className="form-hint">Model for meta-analysis / summary LLM calls.</span>
                 </div>
                 <div className="tok-opt-row">
-                  <label>Ask AI (RAG) model</label>
+                  <label htmlFor="profile-rag-model">Ask AI (RAG) model</label>
                   <input
                     type="text"
                     className="form-input"
+                    id="profile-rag-model"
                     value={taskModelCfg.rag_model}
                     onChange={(e) => setTaskModelCfg({ ...taskModelCfg, rag_model: e.target.value })}
+                    list="ai-model-suggestions"
                     placeholder="(use global model)"
                     style={{ width: 220 }}
                   />
-                  <span className="form-hint">Model for the "Ask AI" natural language query feature.</span>
+                  <span className="form-hint">Model for Ask AI answers, such as gpt-6.2-sol.</span>
                 </div>
               </fieldset>
 
@@ -1943,7 +2128,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                     } catch (err: unknown) {
                       const msg = err instanceof Error ? err.message : String(err);
                       if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setTaskModelError(msg);
+                      setTaskModelError('Could not update task models. Check your model IDs and reasoning levels.');
                     } finally {
                       setSavingTaskModel(false);
                     }
@@ -1975,7 +2160,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                     } catch (err: unknown) {
                       const msg = err instanceof Error ? err.message : String(err);
                       if (msg.includes('Authentication')) { onAuthError(); return; }
-                      setTaskModelError(msg);
+                      setTaskModelError('Could not update task models. Check your model IDs and reasoning levels.');
                     } finally {
                       setSavingTaskModel(false);
                     }
@@ -1984,7 +2169,7 @@ export function AiConfigSection({ onAuthError }: AiConfigSectionProps) {
                   Clear All Overrides
                 </button>
               </div>
-            </div>
+            </fieldset>
           )}
         </div>
       </div>

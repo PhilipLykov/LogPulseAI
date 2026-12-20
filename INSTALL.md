@@ -62,14 +62,14 @@ docker compose --profile db up -d --build
 
 ```bash
 # 4. Read one-time bootstrap credentials from backend container
-docker compose exec backend sh -lc "cat /app/bootstrap-secrets.txt"
+docker compose exec backend sh -lc "cat /app/data/bootstrap-secrets.txt"
 ```
 
 Open **http://localhost:8070** in your browser and log in with the credentials from step 4.
 After first successful login, delete the bootstrap file for security:
 
 ```bash
-docker compose exec backend sh -lc "rm -f /app/bootstrap-secrets.txt"
+docker compose exec backend sh -lc "rm -f /app/data/bootstrap-secrets.txt"
 ```
 
 > **That's it!** The backend and dashboard are running. Continue reading for detailed configuration, LAN/remote access, or advanced topics.
@@ -81,7 +81,7 @@ docker compose exec backend sh -lc "rm -f /app/bootstrap-secrets.txt"
 ### First Login
 
 1. Open the dashboard URL in your browser (default: `http://localhost:8070`).
-2. Enter the admin credentials from `/app/bootstrap-secrets.txt`.
+2. Enter the admin credentials from `/app/data/bootstrap-secrets.txt`.
 3. If the password was auto-generated, you will be prompted to set a new password immediately.
    - Requirements: at least **12 characters**, with uppercase, lowercase, digit, and special character.
 4. After login, you will see the main dashboard.
@@ -159,7 +159,7 @@ cp .env.example .env
 | `PORT` | No | `3000` | Backend listen port |
 | `ADMIN_USERNAME` | No | `admin` | Initial admin username |
 | `ADMIN_PASSWORD` | No | *(auto-generated)* | Initial admin password (min 12 chars) |
-| `PIPELINE_INTERVAL_MS` | No | `300000` | AI pipeline interval (ms) |
+| `LOGPULSE_WINDOW_CONCURRENCY` | No | `1` | Concurrent summaries across different systems, integer 1–4 |
 | `REDACTION_ENABLED` | No | `false` | Strip secrets before storage |
 | `TZ` | No | `Europe/Chisinau` | Application timezone |
 | `DB_EXTERNAL_PORT` | No | `127.0.0.1:5432` | Expose PostgreSQL to host network |
@@ -772,7 +772,7 @@ Go to **Settings > AI Model** after login.
 
 | Setting | Description | Recommended |
 |---------|-------------|-------------|
-| **Model** | LLM model name | `gpt-4o-mini` (cost), `gpt-5-mini` / `o3-mini` (reasoning) |
+| **Model** | LLM model name | Compact profile uses `gpt-6-luna` for automatic analysis and `gpt-6.2-sol` for Ask AI |
 | **Reasoning level** | How hard GPT-5 / o-series models think (`auto` … `max`) | `auto` (provider default); `low` for cheaper scoring |
 | **Reasoning level per task** | Separate scoring / meta-analysis / Ask AI levels on the same form | Inherit global unless you need a split |
 | **Per-task model overrides** | Different model names for scoring, meta-analysis, Ask AI | Inherit global unless you need a split |
@@ -781,7 +781,9 @@ Go to **Settings > AI Model** after login.
 | **Per-Criterion Prompts** | Individual instructions for each of the 6 criteria | Fine-tune for your environment |
 | **Token Optimization** | Caching, filtering, truncation, batch size | Enable all for cost savings |
 
-The AI pipeline runs every 5 minutes by default (configurable via `PIPELINE_INTERVAL_MS`).
+An independent scanner checks for closed windows every minute. The default window size is five minutes. Inference uses adaptive scheduling and faster retries while work is outstanding. See [model selection and worker limits](docs/impact-and-upgrade.md).
+
+For an existing installation use **Settings → AI Model → Compact**. Confirm the preview to replace task assignments and reset reasoning effort to Auto. The authenticated backend checks the configured HTTPS provider catalog, then saves the profile and audit record together. It keeps the provider and API key. Compatible gateways without the catalog endpoint can use the individual model fields. On a fresh OpenAI setup with no model overrides, Compact is the default. Setting a global model explicitly also directs Ask AI there unless its task override is set.
 
 ---
 
@@ -834,7 +836,7 @@ Go to **Settings > Database > Backup Configuration**:
 
 - **Global**: Default retention for all systems
 - **Per-system**: Override per system (e.g., 30 days for debug, 365 for security)
-- **Maintenance**: Automatic VACUUM ANALYZE and REINDEX
+- **Maintenance** runs retention cleanup and VACUUM ANALYZE. Schedule any targeted index rebuild separately.
 
 ---
 
@@ -904,7 +906,7 @@ psql -h your-pg-host -U syslog_ai -d logpulse_ai \
 
 # Then restart backend and check logs for new credentials:
 docker compose restart backend
-docker compose exec backend sh -lc "cat /app/bootstrap-secrets.txt"
+docker compose exec backend sh -lc "cat /app/data/bootstrap-secrets.txt"
 ```
 
 ### Backend fails to start
@@ -923,7 +925,7 @@ docker compose exec backend sh -lc "cat /app/bootstrap-secrets.txt"
 ### High LLM costs
 
 - Settings > AI Model > Token Optimization: enable caching, severity filtering, batch sizing
-- Switch to `gpt-4o-mini` if using a more expensive model
+- Compare the Compact and Luna only profiles against your own token counts
 - On GPT-5 / o-series models, set **Reasoning level** to `low` or `minimal` for cheaper scoring (Settings > AI Model)
 
 ### AI analysis stopped after the provider balance ran out
@@ -953,7 +955,7 @@ docker compose exec backend sh -c "ls -la /app/data/backups/"
 | `DB_USER` | No | `syslog_ai` | Database username |
 | `DB_PORT` | No | `5432` | PostgreSQL port |
 | `OPENAI_API_KEY` | No | — | LLM API key fallback (prefer Settings > AI Model in UI) |
-| `OPENAI_MODEL` | No | `gpt-4o-mini` | LLM model fallback (prefer Settings > AI Model) |
+| `OPENAI_MODEL` | No | `gpt-6-luna` on OpenAI | LLM model fallback (prefer Settings > AI Model) |
 | `OPENAI_REASONING_EFFORT` | No | `auto` | Reasoning level fallback (`auto`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`) |
 | `PORT` | No | `3000` | Backend listen port |
 | `HOST` | No | `0.0.0.0` | Backend bind address |
@@ -973,3 +975,8 @@ docker compose exec backend sh -c "ls -la /app/data/backups/"
 | `SYSLOG_RFC5424_PORT` | No | `5141` | Syslog RFC 5424 TCP listen port |
 | `OTEL_PORT` | No | `4318` | OpenTelemetry OTLP listen port |
 | `COLLECTOR_LOG_LEVEL` | No | `info` | Fluent Bit log verbosity |
+
+### Upgrade to 0.10
+
+Review [migrations, model context and optional pgvector](docs/impact-and-upgrade.md)
+before rebuilding. Preserve previous images and a restorable database snapshot.

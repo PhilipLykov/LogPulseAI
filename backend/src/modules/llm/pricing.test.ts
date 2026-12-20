@@ -34,9 +34,11 @@ describe('resolveModelPricing', () => {
     const sol = resolveModelPricing('gpt-5.6-sol');
     const luna = resolveModelPricing('gpt-5.6-luna');
     const terra = resolveModelPricing('gpt-5.6-terra');
-    assert.equal(alias?.input, 4.00);
-    assert.equal(alias?.output, 20.00);
-    assert.equal(sol?.input, 4.00);
+    assert.equal(alias?.input, 5.00);
+    assert.equal(alias?.output, 30.00);
+    assert.equal(sol?.input, 5.00);
+    assert.equal(sol?.cachedInput, 0.50);
+    assert.deepEqual(sol, alias);
     assert.equal(luna?.input, 0.20);
     assert.equal(terra?.input, 2.00);
     assert.notEqual(luna?.input, sol?.input);
@@ -111,5 +113,36 @@ describe('parseTokenUsage', () => {
       prompt_tokens_details: { cached_tokens: 80 },
     });
     assert.equal(u.tokenCached, 80);
+  });
+});
+
+describe('Standard text tariffs, 2026-12-19', () => {
+  const rates: [string, number, number, number][] = [
+    ['gpt-6-luna',0.10,0.01,0.50], ['gpt-6.1-terra',1,0.05,5],
+    ['gpt-6-sol',2,0.20,10], ['gpt-6.1-sol',2,0.10,10], ['gpt-6.2-sol',2,0.10,10],
+    ['gpt-6-astra',10,1,50], ['gpt-6.2-astra',8,0.40,40], ['gpt-6.3-astra',8,0.40,40],
+    ['gpt-6-cyber',20,2,100], ['gpt-6-rosalind',10,1,50],
+    ['gpt-6.2-astra-law',8,0.40,40], ['gpt-6.2-astra-healthcare',8,0.40,40],
+    ['gpt-6.3-astra-healthcare',8,0.40,40],
+    ['gpt-5.6-luna',0.20,0.02,1.20], ['gpt-5.6-sol',5,0.50,30], ['gpt-5.6-terra',2,0.20,12],
+  ];
+  for (const [name, input, cached, output] of rates) {
+    it(name + ' prices the entire request on either side of the threshold', () => {
+      const id = 'openai/' + name + '-2026-12-19';
+      for(const n of [272000,272001]) {
+        const factor = n > 272000 ? 2 : 1;
+        const outputFactor = n > 272000 ? 1.5 : 1;
+        const expected = ((n-200000)*input*factor + 200000*cached*factor + 5000*output*outputFactor)/1e6;
+        assert.ok(Math.abs(estimateCost(n,5000,id,200000,true)! - expected) < 1e-10);
+      }
+      assert.equal(estimateCost(1e6,0,name,1e6),cached);
+    });
+  }
+  it('preserves the actual chat-latest id and normalizes other latest snapshots', () => {
+    assert.equal(estimateCost(10000,1000,'chat-latest'),0.08);
+    assert.equal(estimateCost(10000,1000,'gpt-6.2-sol-latest'),0.03);
+    assert.equal(estimateCost(10000,1000,'gpt-6.1-terra'),0.015);
+    assert.equal(estimateCost(1e6,0,'gpt-5.4-nano'),0.20);
+    assert.equal(estimateCost(1e6,0,'gpt-5.4-pro'),30);
   });
 });

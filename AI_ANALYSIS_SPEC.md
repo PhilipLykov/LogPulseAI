@@ -6,7 +6,7 @@
 
 ## 1. Analysis Criteria (max 6)
 
-Every log (or log stream) that enters the system must be evaluated by the AI from **all** of the following aspects:
+Eligible events use six assessment axes. Deterministic outcomes and context-matched template scores can avoid a new model call. The axes are
 
 | # | Criterion | Description |
 |---|-----------|--------------|
@@ -64,7 +64,7 @@ Every log (or log stream) that enters the system must be evaluated by the AI fro
   - **Time-based:** e.g. every N minutes over the last M minutes of events (sliding or tumbling window).
   - **Count-based:** after every K events (or K deduplicated templates) in a group.
   - **Group-based:** when a correlation group is "closed" (e.g. by `service` + `host`, or `trace_id`, or tenant).
-- **Input to the LLM:** Preprocessed representation of **all** events in that window/group (after dedup and template extraction): e.g. list of templates + counts, time range, grouping keys, and optionally a few raw sample lines for critical or high-scoring events.
+- **Input to the LLM:** Complete eligible counts and maxima plus a bounded sample of representatives in that window/group: e.g. list of templates + counts, time range, grouping keys, and optionally a few raw sample lines for critical or high-scoring events.
 
 ### 3.2 What the LLM receives and returns
 
@@ -195,11 +195,13 @@ To keep LLM usage **predictable and low cost**, the system **must** implement:
 - Pause further LLM calls with a cooldown, then retry automatically. Surface the pause in the operator UI.
 - After a refill, recovery must also **reopen** events that were already marked scored with no positive scores, and must delete synthetic all-zero window results. Clearing the template cache alone leaves the dashboard at 0%.
 
-### 7.5 Reasoning level
+### 7.5 Model routing and reasoning level
+
+Compact uses GPT-6 Luna for event scores, scheduled summaries and system descriptions. Manual questions use GPT-6.2 Sol. An explicit global model or existing task overrides take precedence on upgrades. Applying a profile verifies both model IDs with the existing provider and resets reasoning effort to Auto. The provider catalog confirms identifiers only. See [model rollout and replay](docs/impact-and-upgrade.md).
 
 - Reasoning models (GPT-5 / GPT-6 / o-series) accept a **reasoning level** (`reasoning_effort`) that trades token cost and latency against analysis depth.
 - The operator sets a **global** default in Settings. Scoring, meta-analysis, and Ask AI may each override it on the same AI Model form. Empty per-task values inherit the global default.
-- Default is **auto** (the provider’s own default). The parameter is omitted for chat models such as `gpt-4o-mini`.
+- Default is **auto** (the provider’s own default). The parameter is omitted for incompatible models and effort values. The queue limits concurrent window assessments to one per system and up to four across independent systems.
 
 ---
 
@@ -217,3 +219,17 @@ To keep LLM usage **predictable and low cost**, the system **must** implement:
 - **Log platform context:** **README.md**, **MARKET_STUDY.md**, **LOGTIDE_OVERVIEW.md**
 
 **Rule:** When implementing or designing this feature, reread **PROJECT_INSTRUCTIONS.md** and this spec to stay aligned with the user’s requirements.
+
+## December 2026 shadow policy
+
+Use the [comparison procedure](docs/impact-and-upgrade.md) when evaluating the guarded policy. The 0.7 blend remains the base. In guarded mode, sustained failures qualify for a minimum score of 0.8 in their own criterion. Match at least three distinct failure instants spanning 30 seconds on one identified device and one unit or port. Exclude acknowledged, incomplete and explicitly normal events. A bounded selection for the prompt leaves all eligible rows in the aggregate. Keep the same eligibility predicate for recalculation.
+
+The optional compact response format for gpt-6-luna preserves the six criterion scores and requires an explicit event identifier. Reject incomplete rows and retries that would fabricate zero scores. Separate the cache by scoring context. Keep a maximum of 80 example events for the evaluated shadow profile. Check new source types against labeled controls before widening this policy.
+
+### Operator context in 0.10
+
+The system description applies to that system. Per-source descriptions are scoped by
+source identity to the actual rows in each model request, including sampled windows.
+The effect on severity depends on supporting evidence and affected services. Source
+labels are display text. They never determine ownership. See [impact, policy and
+cache semantics](docs/impact-and-upgrade.md).

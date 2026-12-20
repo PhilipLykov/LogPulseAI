@@ -41,7 +41,10 @@
 
 import { localTimestamp } from '../../config/index.js';
 import { logger } from '../../config/logger.js';
-import type { LogSourceSelector } from '../../types/index.js';
+import { matchesSelector } from './sourceMatch.js';
+import { flattenECS, normalizeEntry, resolveIngestOrigin } from './normalize.js';
+import { syslogHeader } from './syslogWire.js';
+import type { IngestEntry, LogSourceSelector } from '../../types/index.js';
 import type { ParseProfileMultilineMode } from './parseProfiles.js';
 
 // ── Types ────────────────────────────────────────────────────────
@@ -58,7 +61,7 @@ export interface MultilineSourceHint {
   source_id: string;
   selector: LogSourceSelector | LogSourceSelector[];
   parse_profile: string | null;
-  multiline_mode: ParseProfileMultilineMode;
+  multiline_mode: ParseProfileMultilineMode | 'generic';
   multiline_start_re?: RegExp;
 }
 
@@ -79,167 +82,148 @@ function decodeSyslogOctalEscapes(text: string): string {
     .replace(/#012/g, '\n');
 }
 
-function matchesSingleSelectorGroupRaw(entry: RawEntry, group: LogSourceSelector): boolean {
-  if (!group || typeof group !== 'object') return false;
-  const rules = Object.entries(group).filter(([, value]) => value !== undefined && value !== '');
-  if (rules.length === 0) return false;
-
-  for (const [field, pattern] of rules) {
-    const rawValue = entry[field];
-    if (rawValue === undefined || rawValue === null) {
-      const wildcard = String(pattern);
-      if (wildcard === '.*' || wildcard === '^.*$' || wildcard === '.+' || wildcard === '^.+$') continue;
-      return false;
-    }
-
-    const eventValue = String(rawValue);
-    try {
-      const regex = new RegExp(String(pattern), 'i');
-      if (!regex.test(eventValue)) return false;
-    } catch {
-      if (eventValue.toLowerCase() !== String(pattern).toLowerCase()) return false;
-    }
-  }
-
-  return true;
+interface FragmentScope {
+  key: string;
+  hint?: MultilineSourceHint;
 }
 
-function matchesSelectorRaw(entry: RawEntry, selector: LogSourceSelector | LogSourceSelector[]): boolean {
-  if (Array.isArray(selector)) {
-    if (selector.length === 0) return false;
-    return selector.some((group) => matchesSingleSelectorGroupRaw(entry, group));
-  }
-  return matchesSingleSelectorGroupRaw(entry, selector);
-}
-
-function findMatchingSourceHint(entry: RawEntry, sourceHints: MultilineSourceHint[]): MultilineSourceHint | null {
-  for (const hint of sourceHints) {
-    if (matchesSelectorRaw(entry, hint.selector)) {
-      return hint;
-    }
-  }
-  return null;
+/** Resolve ownership before any method can consume another entry. Different
+ * rules, levels or transport identities must never share a header. */
+function fragmentScope(
+  entry: unknown, hints: MultilineSourceHint[], remoteIp?: string,
+): FragmentScope | null {
+  if (!isValidEntry(entry) || syslogHeader(entry)) return null;
+  const e = entry;
+  // Independent structured records can contain their own routing and
+  // severity fields. Let the structured-log stage handle their expansion.
+  if (/^\s*\{/.test(e.message!)) return null;
+  const event = normalizeEntry(flattenECS({ ...e }) as IngestEntry);
+  if (!event) return null;
+  resolveIngestOrigin(event,remoteIp);
+  const hint = hints.find(h => matchesSelector(event,h.selector));
+  if ((hints.length && !hint) || hint?.multiline_mode === 'none') return null;
+  return {
+    key: JSON.stringify([hint?.source_id, event.severity, event.host, event.program,
+      event.source_ip, event.service, event.facility, e.host, e.program, e.source_ip,
+      e.pid, e.service, e.connector_id, e.external_id, event.trace_id, event.span_id,
+      e.seq, e.msgid, e.extradata, e.request_id, e.event_id]),
+    hint,
+  };
 }
 
 // ═══════════════════════════════════════════════════════════════════
 //  Method 1: [N-M] continuation headers (group-based)
 // ═══════════════════════════════════════════════════════════════════
 
-/** Parsed continuation metadata from a PostgreSQL syslog line. */
-interface PgContinuationInfo {
-  sessionLine: number;
-  continuation: number;
+export interface MultilineCounts {
+  nm_groups: number;
+  nm_sequences: number;
+  nm_repeated_groups: number;
+  nm_ambiguous: number;
+  pg_sequences: number;
+  pg_ambiguous: number;
+}
+
+interface Part {
+  idx: number;
+  entry: RawEntry;
+  m: number;
   body: string;
 }
 
-/**
- * Matches the PostgreSQL syslog continuation header at the start of a message.
- * Format: `[<session_line>-<continuation>] <rest>`
- *
- * Examples:
- *   `[5-1] 2026-02-16 13:45:58.351 EET [116965] syslog_ai@...`
- *   `[5-2] #011    WITH window_max AS (`
- */
-const PG_CONTINUATION_RE = /^\[(\d+)-(\d+)\]\s*/;
+const PG_CONTINUATION_RE = /^\[(\d+)-(\d+)\] ?/;
 
-function parsePgContinuation(message: string): PgContinuationInfo | null {
-  const m = PG_CONTINUATION_RE.exec(message);
-  if (!m) return null;
-  return {
-    sessionLine: parseInt(m[1], 10),
-    continuation: parseInt(m[2], 10),
-    body: message.slice(m[0].length),
-  };
+/** PostgreSQL write_syslog uses a per-process sequence and a 1-based
+ * chunk index. Keep the sequence as text (unsigned long on the sender).
+ * A separately routed STATEMENT can start at M>1, but only a matching
+ * full PostgreSQL prefix can anchor such a suffix. */
+function pgAnchor(part: Part): PgLogPrefixInfo | null {
+  const p = parsePgLogPrefix(part.body);
+  if (!p || (part.entry.pid != null && String(part.entry.pid)!==p.pid)) return null;
+  return p;
 }
 
-/** Index entry for the [N-M] group map. */
-interface NMIndexEntry {
-  idx: number;           // original batch index
-  entry: RawEntry;
-  continuation: number;  // M in [N-M]
-  body: string;          // message with [N-M] prefix stripped
-}
-
-/**
- * Group-based reassembly for [N-M] continuation headers.
- *
- * Pass 1: Index all [N-M] entries into groups keyed by (host, program, N).
- * Pass 2: For each head ([N-1]), collect continuations from the group sorted
- *          by M, merge, mark consumed.  Orphan continuations are emitted
- *          individually with the header stripped.
- *
- * @returns Set of consumed entry indices.
- */
-function reassembleNM(entries: unknown[], result: (unknown | null)[]): Set<number> {
-  const consumed = new Set<number>();
-  const groups = new Map<string, NMIndexEntry[]>();
-
-  // Pass 1: index
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
-    if (!isValidEntry(e)) continue;
-    const parsed = parsePgContinuation(e.message!);
-    if (!parsed) continue;
-
-    const key = `${e.host ?? ''}\0${e.program ?? ''}\0${parsed.sessionLine}`;
-    let group = groups.get(key);
-    if (!group) {
-      group = [];
-      groups.set(key, group);
+function numberedRuns(group: Part[]): Part[][] | null {
+  const ordered = group.slice().sort((a,b)=>a.m-b.m);
+  const start = ordered[0].m;
+  const anchor = pgAnchor(ordered[0]);
+  if (!anchor && parsePgLogPrefix(ordered[0].body)) return null;
+  if (start!==1 && (!anchor || !PG_CONTINUATION_LEVELS.has(anchor.level))) return null;
+  const copies = ordered.findIndex(p=>p.m!==start);
+  if (copies<0) return null;
+  if (group.length%copies!==0) return null;
+  const width = group.length / copies;
+  let identical = true;
+  for (let i=0; i<ordered.length; i++) {
+    const part = ordered[i];
+    if (part.m!==start+Math.floor(i/copies)) return null;
+    const reference = ordered[i-i%copies];
+    if (part.entry.message!==reference.entry.message) {
+      // Distinct payloads must not be paired by their position in a sort.
+      // A sender may alter outer whitespace. Never trim the stored SQL.
+      if (!anchor || decodeSyslogOctalEscapes(part.body).trim()!==decodeSyslogOctalEscapes(reference.body).trim()) return null;
+      identical=false;
     }
-    group.push({ idx: i, entry: e, continuation: parsed.continuation, body: parsed.body });
+    const p = parsePgLogPrefix(part.body);
+    if (p && (p.identity!==anchor?.identity || (i>=copies && !PG_CONTINUATION_LEVELS.has(p.level)))) return null;
   }
+  if (!identical) {
+    // Only intact, already ordered runs prove which variant each part
+    // belonged to. Do not transpose interleaved variants.
+    if (!group.every((p,i)=>p.m===start+i%width)) return null;
+    return Array.from({length:copies},(_,i)=>group.slice(i*width,(i+1)*width));
+  }
+  return Array.from({length:copies},(_,i)=>Array.from({length:width},(_,j)=>ordered[j*copies+i]));
+}
 
-  // Pass 2: merge within each group
+function reassembleNM(
+  entries: unknown[], scopes: (FragmentScope | null)[], result: unknown[], stats?: MultilineCounts,
+): Set<number> {
+  const consumed = new Set<number>();
+  const groups = new Map<string,Part[]>();
+  for (let i=0; i<entries.length; i++) {
+    const e=entries[i];
+    if (!isValidEntry(e)) continue;
+    const parsed = PG_CONTINUATION_RE.exec(e.message!);
+    if (!parsed) continue;
+    // Preserve every ambiguous piece unmodified. It cannot become a
+    // generic or profile fragment at a later stage.
+    result[i]=e;
+    consumed.add(i);
+    const m=Number(parsed[2]);
+    const ts=e.timestamp ?? e.time ?? e['@timestamp'];
+    if (!Number.isSafeInteger(m) || m<1 || String(m)!==parsed[2] ||
+        !(typeof ts==='number' ? Number.isFinite(ts) : typeof ts==='string' && ts.trim())) continue;
+    const key = JSON.stringify([scopes[i]!.key,ts,parsed[1]]);
+    const group=groups.get(key) ?? [];
+    group.push({idx:i,entry:e,m,body:e.message!.slice(parsed[0].length)});
+    groups.set(key,group);
+  }
   for (const group of groups.values()) {
-    // Sort by continuation index (stable — preserves insertion order for ties)
-    group.sort((a, b) => a.continuation - b.continuation);
-
-    // Find the head (continuation === 1)
-    const headIdx = group.findIndex((g) => g.continuation === 1);
-    if (headIdx < 0) {
-      // No head found — consolidate all orphans into ONE merged event
-      // (group is already sorted by continuation on line 140)
-      const parts = group.map(item => decodeSyslogOctalEscapes(item.body));
-      const first = group[0];
-      result[first.idx] = { ...first.entry, message: parts.join('\n') };
-      consumed.add(first.idx);
-      for (let k = 1; k < group.length; k++) {
-        result[group[k].idx] = undefined;
-        consumed.add(group[k].idx);
-      }
+    if (stats) stats.nm_groups++;
+    const runs = numberedRuns(group);
+    if (!runs) {
+      // Keep the existing representation of a standalone PostgreSQL
+      // header, even when other messages happen to share its HTTP batch.
+      const first=group[0];
+      if (group.every(p=>p.m===first.m && p.body===first.body) && pgAnchor(first)) {
+        for(const part of group) result[part.idx]={...part.entry,message:decodeSyslogOctalEscapes(part.body)};
+      } else if (stats && group.length>1) stats.nm_ambiguous++;
       continue;
     }
-
-    const head = group[headIdx];
-    const parts: string[] = [decodeSyslogOctalEscapes(head.body)];
-
-    // Collect sequential continuations starting from 2
-    let expectedNext = 2;
-    for (let j = headIdx + 1; j < group.length; j++) {
-      if (group[j].continuation === expectedNext) {
-        parts.push(decodeSyslogOctalEscapes(group[j].body));
-        consumed.add(group[j].idx);
-        result[group[j].idx] = undefined; // mark as consumed so final assembly skips it
-        expectedNext++;
-      }
-      // Non-sequential entries in the group are left as orphans
+    if (stats) {
+      stats.nm_sequences+=runs.length;
+      if (runs.length>1) stats.nm_repeated_groups++;
     }
-
-    // Build merged entry at the head's position
-    const mergedMessage = parts.join('\n');
-    result[head.idx] = { ...head.entry, message: mergedMessage };
-    consumed.add(head.idx);
-
-    // Emit any remaining items in the group that were not consumed as orphans
-    for (const item of group) {
-      if (!consumed.has(item.idx)) {
-        result[item.idx] = { ...item.entry, message: decodeSyslogOctalEscapes(item.body) };
-        consumed.add(item.idx);
-      }
+    for (const [head,...parts] of runs) {
+      // Without a PG timestamp/pid prefix retain the sequence in the
+      // visible message so equal bodies from distinct N keep distinct keys.
+      const lead = pgAnchor(head) ? head.body : head.entry.message!;
+      const message = [lead,...parts.map(p=>p.body)].map(decodeSyslogOctalEscapes).join('\n');
+      result[head.idx]={...head.entry,message};
+      for (const p of parts) result[p.idx]=undefined;
     }
   }
-
   return consumed;
 }
 
@@ -247,138 +231,73 @@ function reassembleNM(entries: unknown[], result: (unknown | null)[]): Set<numbe
 //  Method 2: PID + Timestamp grouping (standard PostgreSQL log prefix)
 // ═══════════════════════════════════════════════════════════════════
 
-/**
- * PostgreSQL log line prefix regex.
- *
- * Matches the standard `log_line_prefix` format used by PostgreSQL when
- * logging to syslog or stderr:
- *
- *   2026-02-17 01:14:58.777 EET [127949] user@db ERROR:  message...
- *   2026-02-17 01:14:58.777 EET [127949] user@db DETAIL:  Failing row...
- *
- * Capture groups:
- *   1: timestamp second-level (e.g. "2026-02-17 01:14:58")
- *   2: PID (e.g. "127949")
- *   3: log level (e.g. "ERROR", "DETAIL", "STATEMENT")
- */
+// Full printed timestamp (including fractions and zone), PID and
+// session label. Do not round to seconds or convert through Date.
 const PG_LOG_PREFIX_RE =
-  /^(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\.\d+\s+\w+\s+\[(\d+)\]\s+\S+\s+(ERROR|WARNING|LOG|FATAL|PANIC|DETAIL|HINT|CONTEXT|STATEMENT|QUERY):\s/;
+  /^(\d{4}-\d{2}-\d{2}[ \t]+\d{2}:\d{2}:\d{2}\.\d+[ \t]+\w+[ \t]+\[(\d+)\](?:[ \t]+\S+)?)[ \t]+(ERROR|WARNING|LOG|FATAL|PANIC|DETAIL|HINT|CONTEXT|STATEMENT|QUERY):(?=\s|$)/;
 
-/** Primary log levels that act as a group "head". */
-const PG_HEAD_LEVELS = new Set(['ERROR', 'WARNING', 'LOG', 'FATAL', 'PANIC']);
-
-/** Continuation log levels that get merged into a head. */
-const PG_CONTINUATION_LEVELS = new Set(['DETAIL', 'HINT', 'CONTEXT', 'STATEMENT', 'QUERY']);
-
-/**
- * Defined merge order for continuation types.
- * Lower value = appears first in the merged message.
- */
-const PG_CONTINUATION_ORDER: Record<string, number> = {
-  DETAIL: 1,
-  HINT: 2,
-  CONTEXT: 3,
-  STATEMENT: 4,
-  QUERY: 5,
+const PG_HEAD_LEVELS = new Set(['ERROR','WARNING','LOG','FATAL','PANIC']);
+const PG_CONTINUATION_LEVELS = new Set(['DETAIL','HINT','CONTEXT','STATEMENT','QUERY']);
+const PG_CONTINUATION_ORDER: Record<string,number> = {
+  DETAIL:1, HINT:2, CONTEXT:3, STATEMENT:4, QUERY:5,
 };
 
-interface PgLogPrefixInfo {
-  timestampSecond: string;
-  pid: string;
-  level: string;
-}
-
+interface PgLogPrefixInfo {identity:string; pid:string; level:string}
 function parsePgLogPrefix(message: string): PgLogPrefixInfo | null {
-  const m = PG_LOG_PREFIX_RE.exec(message);
-  if (!m) return null;
-  return {
-    timestampSecond: m[1],
-    pid: m[2],
-    level: m[3],
-  };
+  const m=PG_LOG_PREFIX_RE.exec(message);
+  return m && {identity:m[1],pid:m[2],level:m[3]};
 }
 
-/** Index entry for the PID-based group map. */
 interface PidIndexEntry {
   idx: number;
   entry: RawEntry;
   level: string;
-  message: string;
 }
 
-/**
- * Group-based reassembly for PostgreSQL log prefix (PID + timestamp).
- *
- * Groups entries by (host, program, PID, timestamp_second).  Within each
- * group, head entries (ERROR, WARNING, LOG, FATAL, PANIC) absorb
- * continuation entries (DETAIL, HINT, CONTEXT, STATEMENT, QUERY).
- *
- * If a group has multiple heads (rare — concurrent errors in same PID at
- * same second), only the FIRST head absorbs continuations.
- *
- * @param entries     Full batch
- * @param result      Output array (indexed by original position)
- * @param nmConsumed  Indices already consumed by Method 1
- */
 function reassemblePgLogPrefix(
-  entries: unknown[],
-  result: (unknown | null)[],
-  nmConsumed: Set<number>,
+  entries: unknown[], scopes: (FragmentScope | null)[], result: unknown[],
+  nmConsumed: Set<number>, stats?: MultilineCounts,
 ): void {
-  const groups = new Map<string, PidIndexEntry[]>();
-
-  // Pass 1: index entries not already consumed by Method 1
-  for (let i = 0; i < entries.length; i++) {
-    if (nmConsumed.has(i)) continue;
-    if (result[i] !== null) continue; // already placed by Method 1
-
-    const e = entries[i];
-    if (!isValidEntry(e)) continue;
-
-    const parsed = parsePgLogPrefix(e.message!);
-    if (!parsed) continue;
-
-    const key = `${e.host ?? ''}\0${e.program ?? ''}\0${parsed.pid}\0${parsed.timestampSecond}`;
-    let group = groups.get(key);
-    if (!group) {
-      group = [];
-      groups.set(key, group);
-    }
-    group.push({ idx: i, entry: e, level: parsed.level, message: e.message! });
+  const groups = new Map<string,PidIndexEntry[]>();
+  for(let i=0;i<entries.length;i++){
+    if (nmConsumed.has(i) || result[i]!==null) continue;
+    const e=entries[i];
+    if(!isValidEntry(e)) continue;
+    const p=parsePgLogPrefix(e.message!);
+    if (!p) continue;
+    if (e.pid!=null && String(e.pid)!==p.pid) {result[i]=e;continue;}
+    const ts=e.timestamp ?? e.time ?? e['@timestamp'];
+    const key=JSON.stringify([scopes[i]!.key,p.identity,ts]);
+    const group=groups.get(key) ?? [];
+    group.push({idx:i,entry:e,level:p.level});
+    groups.set(key,group);
   }
-
-  // Pass 2: merge within each group
-  for (const group of groups.values()) {
-    // Find the first head entry
-    const headItem = group.find((item) => PG_HEAD_LEVELS.has(item.level));
-    if (!headItem) {
-      // No head — leave all entries as-is (they'll be emitted in pass-through)
+  for(const group of groups.values()){
+    const heads=group.filter(item=>PG_HEAD_LEVELS.has(item.level));
+    if (!heads.length || heads.length===group.length) continue;
+    const tails=new Map<string,PidIndexEntry[]>();
+    for(const item of group) {
+      if(!PG_CONTINUATION_LEVELS.has(item.level)) continue;
+      const list=tails.get(item.level) ?? [];
+      list.push(item);
+      tails.set(item.level,list);
+    }
+    const lists=[...tails.values()].sort((a,b)=>PG_CONTINUATION_ORDER[a[0].level]-PG_CONTINUATION_ORDER[b[0].level]);
+    // Multiple heads or repeated levels cannot be assigned by arrival
+    // order. Only balanced copies with identical content are unambiguous.
+    if ([heads,...lists].some(list=>list.length!==heads.length ||
+      list.some(v=>v.entry.message!==list[0].entry.message))) {
+      for(const item of group) result[item.idx]=item.entry;
+      if(stats) stats.pg_ambiguous++;
       continue;
     }
-
-    // Collect continuation entries, sorted by defined order
-    const continuations = group
-      .filter((item) => item.idx !== headItem.idx && PG_CONTINUATION_LEVELS.has(item.level))
-      .sort((a, b) => (PG_CONTINUATION_ORDER[a.level] ?? 99) - (PG_CONTINUATION_ORDER[b.level] ?? 99));
-
-    if (continuations.length === 0) {
-      // No continuations — leave the head as-is
-      continue;
-    }
-
-    // Merge: head message + continuation messages (separated by newline)
-    const parts = [headItem.message, ...continuations.map((c) => c.message)];
-    const mergedMessage = parts.join('\n');
-
-    result[headItem.idx] = { ...headItem.entry, message: mergedMessage };
-
-    // Mark continuations as consumed (set to a sentinel that will be skipped)
-    for (const cont of continuations) {
-      result[cont.idx] = undefined; // sentinel: skip during final assembly
-    }
-
-    // If there are additional head entries in the same group (very rare),
-    // leave them as standalone entries (result[idx] stays null → pass-through).
+    heads.forEach((head,i)=>{
+      const parts=lists.map(list=>list[i]);
+      const message=[head,...parts].map(p=>p.entry.message).join('\n');
+      result[head.idx]={...head.entry,message};
+      for(const part of parts) result[part.idx]=undefined;
+      if(stats) stats.pg_sequences++;
+    });
   }
 }
 
@@ -455,7 +374,7 @@ interface GenericGroupEntry {
  * @param consumed    Indices already consumed by Methods 1 & 2
  */
 function reassembleGenericFragments(
-  entries: unknown[],
+  entries: unknown[], scopes: (FragmentScope | null)[],
   result: (unknown | null | undefined)[],
   consumed: Set<number>,
 ): number {
@@ -472,7 +391,7 @@ function reassembleGenericFragments(
     const ts = extractTimestampSecond(e);
     if (!ts) continue;
 
-    const key = `${e.host ?? ''}\0${e.program ?? ''}\0${ts}`;
+    const key = `${scopes[i]!.key}\0${ts}`;
     let group = groups.get(key);
     if (!group) {
       group = [];
@@ -526,32 +445,7 @@ function reassembleGenericFragments(
       }
     }
 
-    // Fragments before the first head — merge into the first head
-    if (heads.length > 0) {
-      const firstHead = heads[0];
-      const firstHeadGroupIdx = group.indexOf(firstHead);
-      const orphansBefore: GenericGroupEntry[] = [];
-      for (let f = 0; f < firstHeadGroupIdx && orphansBefore.length < MAX_FRAGMENT_MERGE - 1; f++) {
-        if (!group[f].isHead && !consumed.has(group[f].idx)) {
-          orphansBefore.push(group[f]);
-        }
-      }
-      if (orphansBefore.length > 0) {
-        // Prepend orphans to the head's (already merged) message
-        const currentMsg = result[firstHead.idx]
-          ? (result[firstHead.idx] as RawEntry).message ?? firstHead.message
-          : firstHead.message;
-        const preParts = [...orphansBefore.map((o) => o.message), currentMsg];
-        const entry = result[firstHead.idx] ?? firstHead.entry;
-        result[firstHead.idx] = { ...(entry as RawEntry), message: preParts.join('\n') };
-        consumed.add(firstHead.idx);
-        for (const orphan of orphansBefore) {
-          result[orphan.idx] = undefined;
-          consumed.add(orphan.idx);
-          mergedCount++;
-        }
-      }
-    }
+    // Leading fragments are not evidence for a later head.
   }
 
   return mergedCount;
@@ -568,7 +462,6 @@ interface ProfileGroupEntry {
 interface ProfileReassemblyResult {
   mergedCount: number;
   matchedIndices: Set<number>;
-  noBufferIndices: Set<number>;
   hintByIndex: Map<number, MultilineSourceHint>;
 }
 
@@ -601,11 +494,10 @@ function reassembleProfileFragments(
   entries: unknown[],
   result: (unknown | null | undefined)[],
   consumed: Set<number>,
-  sourceHints: MultilineSourceHint[],
+  scopes: (FragmentScope | null)[],
 ): ProfileReassemblyResult {
   const groups = new Map<string, ProfileGroupEntry[]>();
   const matchedIndices = new Set<number>();
-  const noBufferIndices = new Set<number>();
   const hintByIndex = new Map<number, MultilineSourceHint>();
 
   for (let i = 0; i < entries.length; i++) {
@@ -615,22 +507,16 @@ function reassembleProfileFragments(
     const e = entries[i];
     if (!isValidEntry(e)) continue;
 
-    const hint = findMatchingSourceHint(e, sourceHints);
-    if (!hint) continue;
+    const hint = scopes[i]?.hint;
+    if (!hint || hint.multiline_mode === 'generic') continue;
 
     matchedIndices.add(i);
     hintByIndex.set(i, hint);
 
-    // Explicitly disable multiline/buffering for this source profile.
-    if (hint.multiline_mode === 'none') {
-      noBufferIndices.add(i);
-      continue;
-    }
-
     const ts = extractTimestampSecond(e);
     if (!ts) continue;
 
-    const key = `${hint.source_id}\0${e.host ?? ''}\0${e.program ?? ''}\0${ts}`;
+    const key = `${scopes[i]!.key}\0${ts}`;
     let group = groups.get(key);
     if (!group) {
       group = [];
@@ -677,32 +563,10 @@ function reassembleProfileFragments(
       }
     }
 
-    const firstHead = heads[0];
-    const firstHeadIdx = group.indexOf(firstHead);
-    const leadingFragments: ProfileGroupEntry[] = [];
-    for (let i = 0; i < firstHeadIdx && leadingFragments.length < MAX_FRAGMENT_MERGE - 1; i++) {
-      if (!group[i].isHead && !consumed.has(group[i].idx)) {
-        leadingFragments.push(group[i]);
-      }
-    }
-
-    if (leadingFragments.length > 0) {
-      const currentMessage = result[firstHead.idx]
-        ? ((result[firstHead.idx] as RawEntry).message ?? firstHead.message)
-        : firstHead.message;
-      const mergedMessage = [...leadingFragments.map((frag) => frag.message), currentMessage].join('\n');
-      const baseEntry = (result[firstHead.idx] as RawEntry | null) ?? firstHead.entry;
-      result[firstHead.idx] = { ...baseEntry, message: mergedMessage };
-      consumed.add(firstHead.idx);
-      for (const frag of leadingFragments) {
-        result[frag.idx] = undefined;
-        consumed.add(frag.idx);
-        mergedCount++;
-      }
-    }
+    // Leading fragments stay independent in HTTP ingestion.
   }
 
-  return { mergedCount, matchedIndices, noBufferIndices, hintByIndex };
+  return { mergedCount, matchedIndices, hintByIndex };
 }
 
 // ═══════════════════════════════════════════════════════════════════
@@ -740,10 +604,6 @@ interface OrphanFragment {
 
 const _fragmentBuffer = new Map<string, OrphanFragment[]>();
 
-function hostProgKey(e: RawEntry): string {
-  return `${e.host ?? ''}\0${e.program ?? ''}`;
-}
-
 function parseTimestampMs(e: RawEntry): number | null {
   const raw = (e as any).timestamp ?? (e as any)['@timestamp'];
   if (!raw) return null;
@@ -773,11 +633,10 @@ function purgeExpiredFragments(now: number): RawEntry[] {
   return expired;
 }
 
-function tryMergeFromBuffer(head: RawEntry): RawEntry | null {
+function tryMergeFromBuffer(head: RawEntry, key: string): RawEntry | null {
   const ts = parseTimestampMs(head);
   if (ts === null) return null;
 
-  const key = hostProgKey(head);
   const frags = _fragmentBuffer.get(key);
   if (!frags || frags.length === 0) return null;
 
@@ -802,11 +661,9 @@ function tryMergeFromBuffer(head: RawEntry): RawEntry | null {
   return { ...head, message: mergedMsg };
 }
 
-function bufferOrphanFragment(entry: RawEntry, now: number): boolean {
+function bufferOrphanFragment(entry: RawEntry, now: number, key: string): boolean {
   const ts = parseTimestampMs(entry);
   if (ts === null) return false;
-
-  const key = hostProgKey(entry);
 
   let frags = _fragmentBuffer.get(key);
   if (!frags) {
@@ -857,33 +714,50 @@ export function _resetFragmentBuffer(): void {
 export function reassembleMultilineEntries(
   entries: unknown[],
   sourceHints: MultilineSourceHint[] = [],
+  bufferAcrossBatches = true,
+  remoteIp?: string,
+  stats?: MultilineCounts,
 ): unknown[] {
   const now = Date.now();
 
   // Flush expired buffer fragments → they re-enter the pipeline as standalone
-  const expiredFragments = purgeExpiredFragments(now);
+  const expiredFragments = bufferAcrossBatches ? purgeExpiredFragments(now) : [];
 
   if ((!entries || entries.length === 0) && expiredFragments.length === 0) {
     return entries ?? [];
   }
 
-  const safeEntries = entries ?? [];
+  const original = entries ?? [];
+  // Ordinary single-line traffic has no candidate for any of the grouping
+  // algorithms. Avoid normalizing and resolving all those sources twice.
+  if (!bufferAcrossBatches && !sourceHints.some(h => h.multiline_mode !== 'generic') &&
+      !original.some(e => {
+        if (!isValidEntry(e)) return false;
+        if (PG_CONTINUATION_RE.test(e.message!) || isFragment(e.message!)) return true;
+        const pg = parsePgLogPrefix(e.message!);
+        return pg && PG_CONTINUATION_LEVELS.has(pg.level);
+      })) return original;
+  if (!bufferAcrossBatches && original.length < 2 &&
+      (!isValidEntry(original[0]) || !PG_CONTINUATION_RE.test(original[0].message!))) return original;
+  const scopes = original.map(e => fragmentScope(e,sourceHints,remoteIp));
+  // All grouping methods skip isolated entries. Restore them at their
+  // exact position in the output, even when other groups are merged.
+  const safeEntries = original.map((entry,i) => scopes[i] ? entry : null);
 
   // result[i] = null means "not yet placed, will use original entry"
   // result[i] = undefined means "consumed by a merge, skip"
-  // result[i] = object means "placed (merged or orphan-stripped)"
+  // result[i] = object means "placed (merged or explicitly isolated)"
   const result: (unknown | null | undefined)[] = new Array(safeEntries.length).fill(null);
   const allConsumed = new Set<number>();
-  const noBufferIndices = new Set<number>();
   const profileHintByIndex = new Map<number, MultilineSourceHint>();
 
-  if (safeEntries.length > 1) {
+  if (safeEntries.length > 0) {
     // Method 1: [N-M] continuation headers
-    const nmConsumed = reassembleNM(safeEntries, result);
+    const nmConsumed = reassembleNM(safeEntries, scopes, result, stats);
     for (const idx of nmConsumed) allConsumed.add(idx);
 
     // Method 2: PID + timestamp grouping (on remaining entries)
-    reassemblePgLogPrefix(safeEntries, result, nmConsumed);
+    reassemblePgLogPrefix(safeEntries, scopes, result, nmConsumed, stats);
 
     // Mark entries already placed/consumed by Methods 1/2.
     for (let i = 0; i < result.length; i++) {
@@ -896,15 +770,27 @@ export function reassembleMultilineEntries(
   // Runs even for single-entry batches, because profiles may explicitly
   // disable cross-batch buffering (`multiline_mode = 'none'`).
   if (sourceHints.length > 0) {
-    const profileResult = reassembleProfileFragments(safeEntries, result, allConsumed, sourceHints);
+    const profileResult = reassembleProfileFragments(safeEntries, result, allConsumed, scopes);
     for (const idx of profileResult.matchedIndices) allConsumed.add(idx);
-    for (const idx of profileResult.noBufferIndices) noBufferIndices.add(idx);
     for (const [idx, hint] of profileResult.hintByIndex) profileHintByIndex.set(idx, hint);
   }
 
   if (safeEntries.length > 1) {
     // Method 4: Conservative generic fragment detection for non-profile entries
-    reassembleGenericFragments(safeEntries, result, allConsumed);
+    reassembleGenericFragments(safeEntries, scopes, result, allConsumed);
+  }
+
+  if (!bufferAcrossBatches && sourceHints.length) {
+    // A content selector may match only after joining lines. In that case
+    // retain all original records in this scope, including the fragments.
+    const unsafe = new Set<string>();
+    for (let i=0; i<result.length; i++) {
+      const scope = scopes[i];
+      if (scope && result[i] && fragmentScope(result[i],sourceHints,remoteIp)?.hint?.source_id !== scope.hint?.source_id) {
+        unsafe.add(scope.key);
+      }
+    }
+    if (unsafe.size) scopes.forEach((s,i) => { if (s && unsafe.has(s.key)) result[i]=null; });
   }
 
   // Method 5: Cross-batch buffer — merge buffered fragments into heads,
@@ -922,6 +808,8 @@ export function reassembleMultilineEntries(
   for (let i = 0; i < safeEntries.length; i++) {
     if (result[i] === undefined) continue;
 
+    const scope = scopes[i];
+    if (!scope) { output.push(original[i]); continue; }
     const entry = result[i] ?? safeEntries[i];
     if (!isValidEntry(entry)) {
       output.push(entry);
@@ -934,14 +822,16 @@ export function reassembleMultilineEntries(
     const profileHint = profileHintByIndex.get(i);
     const lineLooksLikeFragment = profileHint ? isProfileFragment(msg, profileHint) : isFragment(msg);
 
-    if (noBufferIndices.has(i)) {
+    // HTTP can only acknowledge what has been made durable. A buffered
+    // orphan would otherwise return 400 or disappear on a worker restart.
+    if (!bufferAcrossBatches) {
       output.push(entry);
       continue;
     }
 
     if (wasProcessedByMethod || !lineLooksLikeFragment) {
       // Head or already-merged entry — check buffer for matching fragments
-      const merged = tryMergeFromBuffer(re);
+      const merged = tryMergeFromBuffer(re,scope.key);
       if (merged) {
         output.push(merged);
         mergedFromBuffer++;
@@ -950,7 +840,7 @@ export function reassembleMultilineEntries(
       }
     } else {
       // Unprocessed fragment — buffer it instead of ingesting
-      if (bufferOrphanFragment(re, now)) {
+      if (bufferOrphanFragment(re, now,scope.key)) {
         newlyBuffered++;
       } else {
         // Buffer full — pass through as standalone

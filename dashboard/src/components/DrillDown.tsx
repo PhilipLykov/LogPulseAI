@@ -1,79 +1,406 @@
-import { useEffect, useState, useRef, useCallback, Fragment } from 'react';
+import { useEffect, useLayoutEffect, useState, useRef, useCallback, Fragment } from 'react';
+import { skippedEventNote, useManualReport } from './useManualReport';
+import { WindowEvidence } from './WindowEvidence';
+import { RuleImpact } from './RuleImpact';
 import {
   type DashboardSystem,
   type LogEvent,
   type MetaResult,
   type EventScoreRecord,
+  type GroupEventDetail,
   type GroupedEventScoreRecord,
   type Finding,
+  type ResolutionEvidence,
+  fetchResolutionWindows,
   CRITERIA,
   fetchSystemEvents,
   fetchSystemMeta,
   fetchGroupedEventScores,
   fetchGroupedEventDetails,
   fetchFindings,
+  captureSession,
+  ApiResponseError,
   acknowledgeFinding,
   reopenFinding,
   acknowledgeEvents,
   previewNormalBehavior,
   createNormalBehaviorTemplate,
   fetchNormalBehaviorTemplates,
-  reEvaluateSystem,
-  checkReEvaluateStatus,
+  unacknowledgeEvents,
+  unacknowledgeEventGroup,
   recalculateScores,
   type NormalBehaviorTemplate,
   type NormalBehaviorPreview,
-  fetchDashboardConfig,
   acknowledgeEventGroup,
   fetchEventsByIds,
   type EventDetail,
 } from '../api';
-import { ScoreBars, CRITERIA_LABELS } from './ScoreBar';
+import { SystemScores, CRITERIA_LABELS } from './ScoreBar';
 import { AskAiPanel } from './AskAiPanel';
 import { hasPermission } from '../utils/permissions';
+import { canManageNormalRules, isLiteralRule, useRuleCheck, confirmRuleRisk, checkLabel } from '../utils/normalBehavior';
 
 /** Auto-refresh interval for findings (ms). */
 const FINDINGS_POLL_INTERVAL = 60_000; // 60 seconds
+const FINDINGS_LIMIT = 500;
+const SESSION_CHANGED = 'Your session changed. Reload the page before continuing.';
+
+export interface ScoreNotice {
+  kind: 'events' | 'scores';
+  message: string;
+  review: boolean;
+}
 
 interface DrillDownProps {
   system: DashboardSystem;
   onBack: () => void;
   onAuthError: () => void;
   currentUser?: import('../api').CurrentUser | null;
-  /** Called after a "Mark OK" template is created so the parent can refresh system scores. */
-  onRefreshSystem?: () => void;
+  scoresStale?: boolean;
+  scoreBusy: boolean;
+  scoreNotice?: ScoreNotice;
+  onScoreNotice: (systemId: string, notice?: ScoreNotice) => void;
+  beginScoreWrite: (systemId: string) => (() => void) | undefined;
+  /** Invalidate scores for event changes. Finding ACKs only need a refresh. */
+  onRefreshSystem?: (scoresChanged?: boolean) => void;
 }
 
-export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshSystem }: DrillDownProps) {
+const NO_ASSESSMENT = 'No scheduled assessment is available for this period.';
+
+// Acknowledging the last active event can hide a previously scored window.
+// Never revive its old assessment, suggested action or proof. Scheduled reports
+// currently expose exclusion counts only in the local empty-window message.
+function emptyWindowNotice(meta: MetaResult) {
+  const scores = meta.meta_scores;
+  if (!scores || typeof scores !== 'object' || Array.isArray(scores) || Object.keys(scores).length ||
+      typeof meta.summary !== 'string') return NO_ASSESSMENT;
+  const match = /^Mark as OK previously excluded ([1-9]\d*) event\(s\) from scoring\. Only assessed events are included\. No risk assessment available\.$/.exec(meta.summary);
+  const note = match && skippedEventNote(Number(match[1]));
+  if (note) return note + ' No risk assessment was published for this window.';
+  // The rule may still have been active when the empty report was published.
+  return meta.summary === 'No eligible events in this window. No risk assessment available.'
+    ? NO_ASSESSMENT + ' Removing a Mark as OK rule does not score previously skipped events.'
+    : NO_ASSESSMENT;
+}
+
+function WindowSummary({ systemId, windowId, onAuthError, canReadEvidence, noData, sessionCurrent }: {
+  systemId: string; windowId: string; onAuthError: () => void; canReadEvidence: boolean; noData?: boolean;
+  sessionCurrent: () => boolean;
+}) {
   const [meta, setMeta] = useState<MetaResult | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(false);
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => {
+    let active = true;
+    if (!sessionCurrent()) return;
+    fetchSystemMeta(systemId, windowId)
+      .then(result => {
+        if (!active || !sessionCurrent()) return;
+        if (result.window_id !== windowId) throw new Error('Unexpected analysis window');
+        setMeta(result);
+      })
+      .catch(err => {
+        if (!active || !sessionCurrent()) return;
+        if ((err instanceof ApiResponseError && err.status === 401) ||
+            (err instanceof Error && err.message.includes('Authentication'))) onAuthError();
+        else setError(true);
+      });
+    return () => { active = false; };
+  }, [systemId, windowId, onAuthError, attempt, sessionCurrent]);
+
+  if (error) return (
+    <div className="error-msg" role="alert">
+      Could not load this window’s summary.{' '}
+      <button className="btn btn-xs btn-outline" onClick={() => { setError(false); setAttempt(n => n + 1); }}>
+        Retry
+      </button>
+    </div>
+  );
+  if (!meta) return <div className="meta-summary-body" role="status">Loading summary…</div>;
+  if (noData) return <div className="meta-summary-body" role="status">{emptyWindowNotice(meta)}</div>;
+  return (
+    <>
+      <div className="meta-summary-body">{meta.summary}</div>
+      {typeof meta.analysis_confidence === 'number' && (
+        <div className="meta-summary-confidence">
+          <strong>Analysis confidence:</strong> {Math.round(meta.analysis_confidence * 100)}%
+        </div>
+      )}
+      {meta.recommended_action && (
+        <div className="meta-summary-recommendation"><strong>Recommended:</strong> {meta.recommended_action}</div>
+      )}
+      {meta.created_at && <small>Report created {safeDate(meta.created_at)}</small>}
+      {canReadEvidence && Array.isArray(meta.key_event_ids) && meta.key_event_ids.length > 0 &&
+        <WindowEvidence systemId={systemId} windowId={windowId} onAuthError={onAuthError} />}
+    </>
+  );
+}
+
+function EventSeverity({ value }: { value?: string | null }) {
+  const level = value?.trim();
+  if (!level) return <span className="severity-badge unknown" title="The event has no assigned severity">Unknown</span>;
+  return <span className={'severity-badge ' + level.toLowerCase()}>{level}</span>;
+}
+
+const truncateMsg = (msg: string, max = 500) =>
+  msg.length > max ? msg.slice(0, max) + ' \u2026' : msg;
+
+// Old servers may return other systems' external IDs. Never choose the
+// first hit by order or guess which of two equally scoped hits is correct.
+function ownedEvents<T extends { id: string; system_id: string }>(rows: T[], systemId: string, ids: string[]): T[] {
+  const wanted = new Set(ids);
+  const found = new Map<string, T | null>();
+  for (const row of rows) {
+    if (row.system_id === systemId && wanted.has(row.id)) {
+      found.set(row.id, found.has(row.id) ? null : row);
+    }
+  }
+  return [...found.values()].filter((row): row is T => row !== null);
+}
+
+// Paired resolution evidence comes from two runs on one PostgreSQL source.
+// Check the entire set on either click. Never substitute the displayed window,
+// the finding's original meta result or the first event returned by the API.
+async function pairedResolutionEvent(
+  system: DashboardSystem, finding: Finding, evidence: ResolutionEvidence, selected: string, active: () => boolean,
+): Promise<LogEvent | undefined> {
+  const prior = finding.key_event_ids;
+  const primary = evidence.event_ids;
+  const extra = evidence.corroborating_event_ids;
+  const resolvedAt = finding.resolved_at;
+  if (system.event_source !== 'postgresql' || finding.system_id !== system.id ||
+      !finding.resolved_by_meta_id || !resolvedAt || !Number.isFinite(Date.parse(resolvedAt)) ||
+      !Array.isArray(prior) || !prior.length || prior.length > 20 ||
+      !Array.isArray(primary) || !primary.length || primary.length > 20 ||
+      !Array.isArray(extra) || !extra.length || extra.length > 20) return;
+  const proofs = [...primary, ...extra];
+  const ids = [...prior, ...proofs];
+  if (!proofs.includes(selected) || new Set(ids).size !== ids.length) return;
+  const rows = await fetchSystemEvents(system.id, { event_ids: ids, limit: ids.length + 1 });
+  if (!active() || rows.length !== ids.length || ownedEvents(rows, system.id, ids).length !== ids.length) return;
+  const source = rows[0];
+  if (![source.log_source_id, source.source_ip, source.host].every(value =>
+    typeof value === 'string' && value.trim() && value.trim() !== '-')) return;
+  if (rows.some(row => row.log_source_id !== source.log_source_id || row.source_ip !== source.source_ip ||
+      row.host !== source.host || !Number.isFinite(Date.parse(row.timestamp)))) return;
+
+  // Bound the read, then require one exact [from, to) interval and its meta ID.
+  // Missing/overlapping windows and old APIs must fail closed.
+  const windows = await fetchResolutionWindows(system.id, resolvedAt);
+  if (!active()) return;
+  const matching = windows.filter(w => {
+    const from = Date.parse(w.from_ts), to = Date.parse(w.to_ts);
+    return w.system_id === system.id && w.trigger === 'time' && to <= Date.parse(resolvedAt) &&
+      rows.every(row => {
+        const at = Date.parse(row.timestamp);
+        return prior.includes(row.id) ? at < from : at >= from && at < to;
+      });
+  });
+  if (matching.length !== 1 || typeof matching[0].id !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(matching[0].id)) return;
+  const windowId = matching[0].id;
+  const meta = await fetchSystemMeta(system.id, windowId);
+  if (!active() || meta.id !== finding.resolved_by_meta_id || meta.window_id !== windowId) return;
+  return rows.find(row => row.id === selected);
+}
+
+function proofIdentity(f: Finding) {
+  return JSON.stringify([f.id, f.system_id, f.status, f.resolved_by_meta_id, f.resolved_at, f.key_event_ids, f.resolution_evidence]);
+}
+
+// Mounted only for the selected finding. Its key changes when a refresh
+// replaces the evidence, even if the finding itself retains its ID.
+function FindingEvidence({ systemId, ids, onAuthError }: {
+  systemId: string; ids: string[]; onAuthError: () => void;
+}) {
+  const [requested] = useState(() => [...new Set(ids)].slice(0, 50));
+  const [events, setEvents] = useState<EventDetail[] | null>(null);
+  const [failed, setFailed] = useState(false);
+  useEffect(() => {
+    let active = true;
+    fetchEventsByIds(requested, systemId).then(result => {
+      if (active) setEvents(ownedEvents(result.events, systemId, requested));
+    }).catch(err => {
+      if (!active) return;
+      if (err instanceof Error && err.message.includes('Authentication')) onAuthError();
+      else setFailed(true);
+    });
+    return () => { active = false; };
+  }, [requested, systemId, onAuthError]);
+
+  if (failed) return <div role="alert" className="error-msg">Could not load source events. Close and reopen to retry.</div>;
+  if (!events) return <div role="status">Loading source events…</div>;
+  if (!events.length) return <div role="status">No source events available for this finding.</div>;
+  return (
+    <div className="finding-proof-events">
+      <div className="finding-proof-events-list">
+        <h5>Source Events</h5>
+        {events.map(ev => (
+          <div key={ev.id} className="finding-proof-event">
+            <span className="proof-event-time">{safeDate(ev.timestamp)}</span>
+            <EventSeverity value={ev.severity} />
+            <span className="proof-event-host">{ev.host || '\u2014'}</span>
+            <span className="proof-event-program">{ev.program || '\u2014'}</span>
+            <span className="proof-event-message">{truncateMsg(ev.message ?? '')}</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+const GROUP_PAGE_SIZE = 100;
+
+// Mounted for one expansion of one list snapshot. Keep only the current
+// messages, plus cursor boundaries and IDs to reject overlapping pages.
+function GroupEvents({ systemId, criterion, group, windowId, showAcknowledged, columns,
+  sessionCurrent, onAuthError, onRefresh, renderRow }: {
+  systemId: string; criterion: typeof CRITERIA[number]; group: GroupedEventScoreRecord;
+  windowId?: string; showAcknowledged: boolean; columns: number;
+  sessionCurrent: () => boolean; onAuthError: () => void; onRefresh: () => void;
+  renderRow: (event: EventScoreRecord) => React.ReactNode;
+}) {
+  const [page, setPage] = useState(0);
+  const [result, setResult] = useState<{ page: number; rows: GroupEventDetail[]; error?: string }>();
+  const history = useRef({ next: [] as string[], positions: new Map<string, number>() });
+  const total = group.occurrence_count;
+  const offset = page * GROUP_PAGE_SIZE;
+
+  useEffect(() => {
+    let active = true;
+    const { next, positions } = history.current;
+    const after = page ? next[page - 1] : undefined;
+    const changed = 'The group changed or the page expired. Refresh groups to start again.';
+    const fail = (error: string) => setResult({ page, rows: [], error });
+    if (!sessionCurrent() || (page && !after)) return;
+    fetchGroupedEventDetails(systemId, group.group_key, {
+      criterion_id: criterion.id, limit: GROUP_PAGE_SIZE, show_acknowledged: showAcknowledged,
+      window_id: windowId, min_score: 0.001, after,
+    }).then(rows => {
+      if (!active || !sessionCurrent()) return;
+      const expected = Math.min(GROUP_PAGE_SIZE, total - offset);
+      const cursor = rows.at(-1)?.page_cursor;
+      // Legacy servers may cap the first response. Never request another
+      // page without a continuation, or relabel a repeated first response.
+      const revisiting = !!next[page];
+      const wrongPage = rows.some((row, i) => {
+        const position = positions.get(row.event_id);
+        return !row.event_id || (row.group_key != null && row.group_key !== group.group_key) ||
+          (row.criterion_slug && row.criterion_slug !== criterion.slug) ||
+          ((revisiting || position !== undefined) && position !== offset + i);
+      });
+      if (!rows.length || rows.length > expected || (rows.length < expected && (page || cursor)) ||
+          (page === 0 && cursor && group.event_id && rows[0].event_id !== group.event_id) ||
+          new Set(rows.map(row => row.event_id)).size !== rows.length || wrongPage) {
+        fail(changed);
+        return;
+      }
+      if (typeof cursor === 'string' && cursor.trim()) {
+        if (next.slice(0, page).includes(cursor)) { fail(changed); return; }
+        next[page] = cursor;
+      }
+      rows.forEach((row, i) => positions.set(row.event_id, offset + i));
+      setResult({ page, rows });
+    }).catch(err => {
+      if (!active || !sessionCurrent()) return;
+      if (err instanceof ApiResponseError && err.status === 401) onAuthError();
+      else if (err instanceof ApiResponseError && err.status === 409) fail(changed);
+      else fail('Could not load this page. Refresh groups to try again.');
+    });
+    return () => { active = false; };
+  }, [page, offset, total, group.group_key, group.event_id, criterion, systemId, showAcknowledged, windowId, sessionCurrent, onAuthError]);
+
+  const current = sessionCurrent();
+  const error = !current ? SESSION_CHANGED : result?.page === page ? result.error : undefined;
+  const rows = result?.page === page && current ? result.rows : [];
+  const end = offset + rows.length;
+  const more = end < total;
+  const cursor = rows.at(-1)?.page_cursor;
+  const canContinue = typeof cursor === 'string' && !!cursor.trim();
+  return (
+    <>
+      <tr className="criterion-detail-loading-row">
+        <td colSpan={columns}>
+          {error ? (
+            <span role="alert">{error}{' '}
+              {current && <button className="btn btn-xs btn-outline" onClick={onRefresh}>Refresh groups</button>}
+            </span>
+          ) : !rows.length ? (
+            <span role="status">Loading event page {page + 1}…</span>
+          ) : (
+            <>
+              <span role="status">Page {page + 1} · Events {offset + 1}–{end} of {total}</span>{' '}
+              {total > GROUP_PAGE_SIZE && <>
+                <button className="btn btn-xs btn-outline" disabled={!page} onClick={() => setPage(page - 1)}>Previous page</button>{' '}
+                <button className="btn btn-xs btn-outline" disabled={!more || !canContinue} onClick={() => setPage(page + 1)}>Next page</button>
+              </>}
+              {more && !canContinue && <span role="status"> This server did not provide a next page.</span>}
+            </>
+          )}
+        </td>
+      </tr>
+      {rows.map(renderRow)}
+    </>
+  );
+}
+
+export function DrillDown(props: DrillDownProps) {
+  return <SystemDrillDown key={props.system.id + '/' + props.currentUser?.id} {...props} />;
+}
+
+function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale, scoreBusy, scoreNotice, onScoreNotice, beginScoreWrite, onRefreshSystem }: DrillDownProps) {
+  const [sessionCurrent] = useState(() => captureSession(currentUser?.id));
+  const manual = useManualReport(system.id, currentUser, onAuthError, sessionCurrent);
+  const manualReport = manual.report;
+  const skipped = manualReport?.unassessed_count;
+  // Report eligibility includes ACKs and normal-behavior rules across all criteria.
+  const scoreBlocked = scoreBusy || !!scoresStale || manual.loading;
+  const [days, setDays] = useState(system.reeval_window_days);
+  const periodChanged = days !== system.reeval_window_days;
+  const [scopeHours, setScopeHours] = useState<1 | 24 | 168>(24);
+  const [revision, refreshGroups] = useState(0);
+  const [action, setAction] = useState<'report' | 'events' | null>(null);
+  const dialog = useRef<HTMLDialogElement>(null);
+  useEffect(() => {
+    const node = dialog.current;
+    if (action && node && !node.open) node.showModal();
+    return () => node?.close();
+  }, [action]);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
 
   // Criterion drill-down state (grouped view)
   const [selectedCriterion, setSelectedCriterion] = useState<string | null>(null);
-  const [criterionGroups, setCriterionGroups] = useState<GroupedEventScoreRecord[]>([]);
+  const [eventRange, setEventRange] = useState<'latest' | 'peak' | 'history'>('latest');
+  const peak = selectedCriterion ? system.peak_scores?.[selectedCriterion] : undefined;
+  const measured = system.score_status !== 'pending' && system.score_status !== 'no_data' &&
+    !!system.latest_window && Object.keys(system.scores).length > 0;
+  const hasLatest = measured && selectedCriterion && Number.isFinite(system.scores[selectedCriterion]?.effective);
+  const range = eventRange === 'peak' && peak ? 'peak'
+    : eventRange === 'history' || !hasLatest ? 'history' : 'latest';
+  const windowId = range === 'peak' ? peak?.window_id : range === 'latest' ? system.latest_window?.id : undefined;
+  const criterion = CRITERIA.find(c => c.slug === selectedCriterion);
+  const [groupList, setGroupList] = useState<{ query: string; rows: GroupedEventScoreRecord[] }>();
   const [criterionLoading, setCriterionLoading] = useState(false);
   const [criterionError, setCriterionError] = useState('');
-  // Expanded group: tracks which group_key is expanded + its loaded events
+  const lastGroupQuery = useRef('');
   const [expandedGroup, setExpandedGroup] = useState<string | null>(null);
-  const [expandedGroupEvents, setExpandedGroupEvents] = useState<EventScoreRecord[]>([]);
-  const [expandedGroupLoading, setExpandedGroupLoading] = useState(false);
 
   // Findings state
   const [findings, setFindings] = useState<Finding[]>([]);
-  const [findingsLoading, setFindingsLoading] = useState(false);
-  const [findingsTab, setFindingsTab] = useState<'open' | 'acknowledged' | 'resolved'>('open');
+  const [findingsLoading, setFindingsLoading] = useState(true);
+  const [findingsError, setFindingsError] = useState('');
+  const [findingNotice, setFindingNotice] = useState('');
+  const findingsRead = useRef(0);
+  const findingWrite = useRef(false);
+  const [findingsTab, setFindingsTab] = useState<Finding['status']>('open');
+  const selectedFindingsTab = useRef<Finding['status']>('open');
   const [ackingId, setAckingId] = useState<string | null>(null);
 
   // ── "Mark as Normal Behavior" modal state ───────────────
   const [markOkModal, setMarkOkModal] = useState<{
     eventId?: string;
     message: string;
-    systemId?: string;
-    host?: string;
-    program?: string;
+    severity: string | null;
   } | null>(null);
   const [markOkPreview, setMarkOkPreview] = useState<NormalBehaviorPreview | null>(null);
   const [markOkPattern, setMarkOkPattern] = useState('');
@@ -83,173 +410,137 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
   const [markOkError, setMarkOkError] = useState('');
   const [markOkSuccess, setMarkOkSuccess] = useState('');
 
-  // ── Re-evaluate meta-analysis state ─────────────────────
-  const [reEvalLoading, setReEvalLoading] = useState(false);
-  const [reEvalMsg, setReEvalMsg] = useState('');
-  const reEvalPollRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const mountedRef = useRef(true);
-
   // ── Recalculate scores state (fast, no LLM) ────────────
   const [recalcLoading, setRecalcLoading] = useState(false);
-  const [recalcMsg, setRecalcMsg] = useState('');
+  const reportBlocked = scoreBusy || !!scoresStale || recalcLoading ||
+    (manual.loading && !manual.retryable) || !hasPermission(currentUser ?? null, 'events:acknowledge');
+  const [sessionWarning, setSessionWarning] = useState(false);
+  const recalcMsg = scoreNotice?.kind === 'scores' ? scoreNotice.message : '';
+  const bulkAckMsg = scoreNotice?.kind === 'events' ? scoreNotice.message : '';
+  function recordUpdate(kind: ScoreNotice['kind'], message: string, pending = false) {
+    if (sessionCurrent()) onScoreNotice(system.id, { kind, message, review: pending || message.startsWith('Error:') });
+  }
 
   // ── Proof event modal (for events not in the loaded list) ──
+  const proofRequest = useRef(0);
+  const proofContext = useRef<string | null>(null);
+  const detailRequest = useRef(0);
   const [proofEvent, setProofEvent] = useState<LogEvent | null>(null);
   const [proofEventLoading, setProofEventLoading] = useState(false);
+  const closeProof = useCallback(() => {
+    ++proofRequest.current;
+    proofContext.current = null;
+    setProofEvent(null);
+    setProofEventLoading(false);
+  }, []);
 
   // ── Event detail modal (from criterion drill-down) ──────
   const [detailEvent, setDetailEvent] = useState<EventDetail | null>(null);
   const [detailEventLoading, setDetailEventLoading] = useState(false);
   const [detailEventNotFound, setDetailEventNotFound] = useState(false);
 
-  // ── Per-group Ack state ──────────────────────────────────
-  const ackingGroupKeys = useRef(new Set<string>());
-  const [, forceAckRender] = useState(0);
   const [showAcknowledged, setShowAcknowledged] = useState(false);
+  const query = JSON.stringify([system.id, system.event_source, selectedCriterion, showAcknowledged,
+    range, windowId, range === 'history' ? system.score_display_window_days : null, scoresStale]);
+  const criterionGroups = groupList?.query === query && sessionCurrent() ? groupList.rows : [];
 
   // ── Finding proof events (Show Events) ───────────────────
-  const [findingProofEvents, setFindingProofEvents] = useState<EventDetail[]>([]);
-  const [findingProofLoading, setFindingProofLoading] = useState<string | null>(null);
   const [findingProofShown, setFindingProofShown] = useState<string | null>(null);
 
   // ── Dashboard config (score display window label) ─────
-  const [scoreWindowDays, setScoreWindowDays] = useState(7);
+  const scoreWindowDays = system.score_display_window_days;
 
   // ── Normal behavior templates (for hiding "Mark OK" on already-matched events) ──
-  const [normalTemplates, setNormalTemplates] = useState<NormalBehaviorTemplate[]>([]);
-  const normalRegexes = useRef<Array<{
+  const canMarkOk = canManageNormalRules(currentUser);
+  const [normalRegexes, setNormalRegexes] = useState<Array<{
     regex: RegExp; hostRegex: RegExp | null; programRegex: RegExp | null; id: string;
   }>>([]);
-
-  /** Compile a set of normal-behavior templates into regex entries. */
-  function compileNormalTemplates(templates: NormalBehaviorTemplate[]) {
-    const compiled: Array<{
-      regex: RegExp; hostRegex: RegExp | null; programRegex: RegExp | null; id: string;
-    }> = [];
-    for (const t of templates) {
-      if (!t.enabled) continue;
-      try {
-        const regex = new RegExp(t.pattern_regex, 'i');
-        let hostRegex: RegExp | null = null;
-        let programRegex: RegExp | null = null;
-        if (t.host_pattern) try { hostRegex = new RegExp(t.host_pattern, 'i'); } catch { /* skip */ }
-        if (t.program_pattern) try { programRegex = new RegExp(t.program_pattern, 'i'); } catch { /* skip */ }
-        compiled.push({ regex, hostRegex, programRegex, id: t.id });
-      } catch { /* skip invalid regex */ }
-    }
-    return compiled;
-  }
-
-  // Build compiled regexes when templates change
-  useEffect(() => {
-    normalRegexes.current = compileNormalTemplates(normalTemplates);
-  }, [normalTemplates]);
-
-  /**
-   * Loads normal-behavior templates and compiles regexes.
-   * Returns the fetched templates so callers can use them immediately
-   * without waiting for a React re-render cycle.
-   */
-  const loadNormalTemplates = useCallback(async (): Promise<NormalBehaviorTemplate[]> => {
+  const templateLoad = useRef(0);
+  const loadNormalTemplates = useCallback(async () => {
+    if (!canMarkOk || !sessionCurrent()) return;
+    const request = ++templateLoad.current;
     try {
-      const templates = await fetchNormalBehaviorTemplates({ system_id: system.id, enabled: 'true' });
-      setNormalTemplates(templates);
-      normalRegexes.current = compileNormalTemplates(templates);
-      return templates;
+      const templates: NormalBehaviorTemplate[] = await fetchNormalBehaviorTemplates({ system_id: system.id, enabled: 'true' });
+      if (request !== templateLoad.current || !sessionCurrent()) return;
+      const compiled = [];
+      for (const t of templates) {
+        if (!t.enabled || !t.id || !t.pattern_regex || (t.system_id !== null && t.system_id !== system.id)) continue;
+        // The server filters all rules. Only safe literal badges are computed in the browser.
+        if ([t.pattern_regex, t.host_pattern, t.program_pattern].some(p => p && (p.length > 4000 || !isLiteralRule(p)))) continue;
+        try {
+          compiled.push({
+            regex: new RegExp(t.pattern_regex, 'i'),
+            hostRegex: t.host_pattern ? new RegExp(t.host_pattern, 'i') : null,
+            programRegex: t.program_pattern ? new RegExp(t.program_pattern, 'i') : null,
+            id: t.id,
+          });
+        } catch { /* An invalid host or program must not turn into an unrestricted match. */ }
+      }
+      setNormalRegexes(compiled);
     } catch {
-      return [];
+      if (request === templateLoad.current) setNormalRegexes([]);
     }
-  }, [system.id]);
+  }, [system.id, canMarkOk, sessionCurrent]);
 
-  useEffect(() => { loadNormalTemplates(); }, [loadNormalTemplates]);
-
-  // Load dashboard config to display the correct time range label
   useEffect(() => {
-    fetchDashboardConfig()
-      .then((resp) => {
-        if (resp?.config?.score_display_window_days) {
-          setScoreWindowDays(resp.config.score_display_window_days);
-        }
-      })
-      .catch(() => { /* use default 7 */ });
-  }, []);
+    const requests = templateLoad;
+    void loadNormalTemplates();
+    return () => { requests.current++; };
+  }, [loadNormalTemplates]);
 
-  /** Check if a message matches any active normal-behavior template. */
-  const isNormalBehavior = useCallback((message: string, host?: string, program?: string): boolean => {
-    for (const entry of normalRegexes.current) {
-      if (!entry.regex.test(message)) continue;
-      if (entry.hostRegex && !entry.hostRegex.test(host ?? '')) continue;
-      if (entry.programRegex && !entry.programRegex.test(program ?? '')) continue;
-      return true;
-    }
-    return false;
-  }, []);
-
-  // Stable reference for auth error handler
+  // A late mutation or auth failure belongs to the initiating user and system.
+  const mounted = useRef(true);
   const onAuthErrorRef = useRef(onAuthError);
-  onAuthErrorRef.current = onAuthError;
-
-  // ── Load meta-analysis summary ─────────────────────────
-  const loadData = useCallback(() => {
-    setLoading(true);
-    setError('');
-    fetchSystemMeta(system.id)
-      .then((m) => setMeta(m))
-      .catch((err) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes('Authentication')) {
-          onAuthErrorRef.current();
-          return;
-        }
-        if (msg.includes('No meta result') || msg.includes('No windows found')) {
-          setMeta(null);
-          return;
-        }
-        setError(msg);
-      })
-      .finally(() => setLoading(false));
-  }, [system.id]);
+  useLayoutEffect(() => {
+    mounted.current = true;
+    onAuthErrorRef.current = onAuthError;
+    return () => {
+      mounted.current = false;
+      onAuthErrorRef.current = () => {};
+    };
+  }, [onAuthError]);
 
   // ── Load findings ───────────────────────────────────────
   const loadFindings = useCallback(async () => {
+    if (!mounted.current || findingWrite.current || selectedFindingsTab.current !== findingsTab) return;
+    const read = ++findingsRead.current;
+    const current = () => mounted.current && read === findingsRead.current;
     setFindingsLoading(true);
     try {
-      // Fetch all findings (including resolved for display)
-      const all = await fetchFindings(system.id, { limit: 200 });
-      setFindings(all);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) {
+      if (!sessionCurrent()) throw new Error(SESSION_CHANGED);
+      // Resolved history must never push an open incident out of the result.
+      // Only request history when its tab is selected.
+      const statuses: Finding['status'][] = findingsTab === 'open' ? ['open'] : ['open', findingsTab];
+      const pages = await Promise.all(statuses.map(async status => {
+        const rows = await fetchFindings(system.id, { status, limit: FINDINGS_LIMIT });
+        if (rows.some(f => f.system_id !== system.id)) throw new Error('Mismatched findings.');
+        return rows.filter(f => f.status === status);
+      }));
+      if (!current()) return;
+      if (!sessionCurrent()) throw new Error(SESSION_CHANGED);
+      const rows = pages.flat();
+      if (new Set(rows.map(f => f.id)).size !== rows.length) throw new Error('Findings changed.');
+      if (proofContext.current && !rows.some(f => proofIdentity(f) === proofContext.current)) closeProof();
+      setFindings(rows);
+      setFindingsError('');
+    } catch (err) {
+      if (!current()) return;
+      if (sessionCurrent() && err instanceof ApiResponseError && err.status === 401) {
         onAuthErrorRef.current();
+        return;
       }
-      // Don't set error for findings — just keep stale data
+      setFindingsError(sessionCurrent() ? 'Could not load findings. Refresh to retry.' : SESSION_CHANGED);
+      setFindingProofShown(null);
     } finally {
-      setFindingsLoading(false);
+      if (current()) setFindingsLoading(false);
     }
-  }, [system.id]);
+  }, [system.id, findingsTab, sessionCurrent, closeProof]);
 
   useEffect(() => {
-    loadData();
-    loadFindings();
-  }, [loadData, loadFindings]);
-
-
-  // ── Auto-refresh findings ───────────────────────────────
-  useEffect(() => {
-    const timer = setInterval(() => {
-      loadFindings();
-    }, FINDINGS_POLL_INTERVAL);
+    void loadFindings();
+    const timer = setInterval(loadFindings, FINDINGS_POLL_INTERVAL);
     return () => clearInterval(timer);
   }, [loadFindings]);
-
-  // Cleanup: cancel re-evaluate poll and mark unmounted
-  useEffect(() => {
-    mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      if (reEvalPollRef.current) clearTimeout(reEvalPollRef.current);
-    };
-  }, []);
 
   // Move focus to heading on mount for accessibility
   useEffect(() => {
@@ -311,53 +602,75 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
     setTimeout(() => setCopiedId((prev) => (prev === id ? null : prev)), 2000);
   };
 
-  /** Open event detail modal — fetch full event by ID. */
-  const openEventDetail = useCallback(async (eventId: string) => {
-    setDetailEventLoading(true);
+  function closeDetail() {
+    ++detailRequest.current;
     setDetailEvent(null);
     setDetailEventNotFound(false);
-    try {
-      const res = await fetchEventsByIds([eventId]);
-      if (res.events.length > 0) {
-        setDetailEvent(res.events[0]);
-      } else {
-        setDetailEventNotFound(true);
-      }
-    } catch {
-      setDetailEventNotFound(true);
-    } finally {
-      setDetailEventLoading(false);
-    }
-  }, []);
+    setDetailEventLoading(false);
+  }
 
-  /** Open event detail for a grouped row (single-event group).
-   *  Fetches the group's events first to obtain the real event_id. */
-  const openGroupEventDetail = useCallback(async (grp: GroupedEventScoreRecord) => {
+  const openEventDetail = useCallback(async (record: EventScoreRecord | GroupedEventScoreRecord) => {
+    const request = ++detailRequest.current;
     setDetailEventLoading(true);
     setDetailEvent(null);
     setDetailEventNotFound(false);
-    const criterion = CRITERIA.find((c) => c.slug === grp.criterion_slug);
     try {
-      const events = await fetchGroupedEventDetails(system.id, grp.group_key, {
-        criterion_id: criterion?.id,
-        limit: 1,
-      });
-      if (events.length > 0) {
-        const res = await fetchEventsByIds([events[0].event_id]);
-        if (res.events.length > 0) {
-          setDetailEvent(res.events[0]);
-        } else {
-          setDetailEventNotFound(true);
-        }
-      } else {
+      // Use the exact representative clicked. Only old servers omit its ID.
+      let target = record;
+      if (!record.event_id && 'group_key' in record) {
+        const criterion = CRITERIA.find(c => c.slug === record.criterion_slug);
+        const rows = await fetchGroupedEventDetails(system.id, record.group_key, {
+          criterion_id: criterion?.id,
+          limit: 2, min_score: 0.001, show_acknowledged: showAcknowledged, window_id: windowId,
+        });
+        if (request !== detailRequest.current) return;
+        if (rows.length !== 1) throw new Error('The group changed.');
+        target = rows[0];
+      }
+      if (!target.event_id) throw new Error('Missing event reference.');
+      const ids = [target.event_id];
+      const res = await fetchEventsByIds(ids, system.id);
+      if (request !== detailRequest.current) return;
+      const [event] = ownedEvents(res.events, system.id, ids);
+      if (!event || (target.timestamp && Date.parse(event.timestamp) !== Date.parse(target.timestamp))) {
         setDetailEventNotFound(true);
+      } else {
+        setDetailEvent(event);
       }
     } catch {
-      setDetailEventNotFound(true);
+      if (request === detailRequest.current) setDetailEventNotFound(true);
     } finally {
-      setDetailEventLoading(false);
+      if (request === detailRequest.current) setDetailEventLoading(false);
     }
-  }, [system.id]);
+  }, [system.id, showAcknowledged, windowId]);
+
+  async function openProof(finding: Finding, evidence: ResolutionEvidence, eid: string) {
+    if (finding.system_id !== system.id || !sessionCurrent() || !hasPermission(currentUser ?? null, 'events:view')) return;
+    const request = ++proofRequest.current;
+    proofContext.current = proofIdentity(finding);
+    const active = () => mounted.current && request === proofRequest.current && sessionCurrent();
+    const paired = evidence.corroborating_event_ids !== undefined;
+    setProofEventLoading(true);
+    setProofEvent(null);
+    try {
+      const event = paired
+        ? await pairedResolutionEvent(system, finding, evidence, eid, active)
+        : ownedEvents(await fetchSystemEvents(system.id, { event_ids: [eid], limit: 2 }), system.id, [eid])[0];
+      if (!active()) return;
+      if (!event) throw new Error('No matching event.');
+      setProofEvent(event);
+    } catch (error) {
+      if (!active()) return;
+      if (error instanceof ApiResponseError && error.status === 401) { onAuthErrorRef.current(); return; }
+      setProofEvent({
+        id: eid, system_id: system.id, timestamp: '',
+        message: paired ? 'Could not verify both events against the original source and resolution window. Close and retry.'
+          : '(Could not verify this event for the selected system.)',
+      } as LogEvent);
+    } finally {
+      if (request === proofRequest.current) setProofEventLoading(false);
+    }
+  }
 
   /** Build plain-text from an EventDetail for clipboard copy. */
   const eventDetailToText = (ev: EventDetail): string => {
@@ -375,207 +688,181 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
     return lines.join('\n');
   };
 
-  // ── Criterion click handler (grouped view) ─────────────
-  const handleCriterionClick = useCallback(async (slug: string) => {
-    if (selectedCriterion === slug) {
-      setSelectedCriterion(null);
-      setCriterionGroups([]);
+  // Only the currently selected criterion and ACK filter may populate the table.
+  const handleCriterionClick = (slug: string) => {
+    setEventRange('latest');
+    setSelectedCriterion(prev => prev === slug ? null : slug);
+  };
+  useEffect(() => {
+    // Scores can arrive after a reopen without changing the window ID. Refresh
+    // groups, retaining the reader's page if the open group did not change.
+    if (query !== lastGroupQuery.current) {
+      lastGroupQuery.current = query;
+      setGroupList(undefined);
       setExpandedGroup(null);
-      setExpandedGroupEvents([]);
-      return;
+      setCriterionError('');
+      setCriterionLoading(true);
     }
-
-    setSelectedCriterion(slug);
-    setCriterionGroups([]);
-    setExpandedGroup(null);
-    setExpandedGroupEvents([]);
-    setCriterionLoading(true);
-    setCriterionError('');
-
-    const criterion = CRITERIA.find((c) => c.slug === slug);
-    if (!criterion) {
-      setCriterionError(`Unknown criterion: ${slug}`);
-      setCriterionLoading(false);
-      return;
-    }
-
-    try {
-      const data = await fetchGroupedEventScores(system.id, {
-        criterion_id: criterion.id,
-        limit: 50,
-        min_score: 0.001,
-        show_acknowledged: showAcknowledged,
-      });
-      // Filter out events already marked as normal behavior (defense-in-depth:
-      // scores may not be zeroed yet if retroactive update didn't match)
-      setCriterionGroups(data.filter((g) => !isNormalBehavior(g.message, g.hosts?.[0], g.program ?? undefined)));
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) {
-        onAuthErrorRef.current();
-        return;
+    if (!sessionCurrent() || scoresStale || !criterion || (range !== 'history' && !windowId)) return;
+    let active = true;
+    fetchGroupedEventScores(system.id, {
+      criterion_id: criterion.id, limit: 50, min_score: 0.001, show_acknowledged: showAcknowledged, window_id: windowId,
+    }).then(data => {
+      if (!active || !sessionCurrent()) return;
+      setCriterionError('');
+      setGroupList({ query, rows: data });
+      setExpandedGroup(key => key && data.some(g => g.group_key === key && g.occurrence_count > 1) ? key : null);
+    }).catch(err => {
+      if (!active || !sessionCurrent()) return;
+      const reason = err instanceof Error ? err.message : String(err);
+      if ((err instanceof ApiResponseError && err.status === 401) || reason.includes('Authentication')) onAuthErrorRef.current();
+      else {
+        setCriterionError(reason);
+        setGroupList(undefined);
+        setExpandedGroup(null);
       }
-      setCriterionError(msg);
-    } finally {
-      setCriterionLoading(false);
-    }
-  }, [selectedCriterion, system.id, isNormalBehavior, showAcknowledged]);
+    }).finally(() => { if (active) setCriterionLoading(false); });
+    return () => { active = false; };
+  }, [system, criterion, query, showAcknowledged, revision, range, windowId, scoresStale, sessionCurrent]);
 
-  // ── Expand a grouped row to show individual events ─────
-  const handleExpandGroup = useCallback(async (groupKey: string) => {
-    if (expandedGroup === groupKey) {
-      setExpandedGroup(null);
-      setExpandedGroupEvents([]);
-      return;
-    }
+  const handleExpandGroup = (key: string) => setExpandedGroup(prev => prev === key ? null : key);
 
-    setExpandedGroup(groupKey);
-    setExpandedGroupEvents([]);
-    setExpandedGroupLoading(true);
+  // Findings change separately from event ACKs. Invalidate reads that
+  // predate a write and never continue a batch under a replacement login.
+  const [batchFindingAck, setBatchFindingAck] = useState(false);
 
-    const criterion = CRITERIA.find((c) => c.slug === selectedCriterion);
-
+  async function changeFindings(rows: Finding[], reopen = false, batch = false) {
+    if (!rows.length || findingWrite.current || batchFindingAck || findingsError) return;
+    if (batch && !window.confirm(`Acknowledge the ${rows.length} displayed open findings for "${system.name}"?`)) return;
+    findingWrite.current = true;
+    ++findingsRead.current;
+    setFindingsLoading(false);
+    setFindingNotice('');
+    if (batch) setBatchFindingAck(true);
+    else setAckingId(rows[0].id);
+    let changed = 0;
     try {
-      const data = await fetchGroupedEventDetails(system.id, groupKey, {
-        criterion_id: criterion?.id,
-        limit: 100,
-      });
-      setExpandedGroupEvents(data);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) {
-        onAuthErrorRef.current();
-        return;
+      for (const f of rows) {
+        if (!mounted.current) return;
+        if (!sessionCurrent() || f.system_id !== system.id) throw new Error(SESSION_CHANGED);
+        const updated = await (reopen ? reopenFinding : acknowledgeFinding)(f.id);
+        if (!mounted.current) return;
+        if (!sessionCurrent()) throw new Error(SESSION_CHANGED);
+        if (updated.id !== f.id || updated.system_id !== system.id ||
+            updated.status !== (reopen ? 'open' : 'acknowledged')) throw new Error('Unexpected finding response.');
+        setFindings(prev => prev.map(x => x.id === f.id ? updated : x));
+        changed++;
       }
-      // Silently fail — the user can click again
-      console.error('Failed to load group detail:', msg);
+      if (batch) setFindingNotice(`${changed} findings acknowledged.`);
+    } catch (err) {
+      if (!mounted.current) return;
+      if (!sessionCurrent()) setFindingsError(SESSION_CHANGED);
+      else if (err instanceof ApiResponseError && err.status === 401) onAuthErrorRef.current();
+      else setFindingNotice(`Error: Confirmed ${changed} of ${rows.length} changes. Refresh before retrying.`);
     } finally {
-      setExpandedGroupLoading(false);
-    }
-  }, [expandedGroup, selectedCriterion, system.id]);
-
-  // ── Finding acknowledge / reopen ────────────────────────
-  const handleAcknowledge = useCallback(async (findingId: string) => {
-    setAckingId(findingId);
-    try {
-      const updated = await acknowledgeFinding(findingId);
-      setFindings((prev) => prev.map((f) => (f.id === findingId ? updated : f)));
-      onRefreshSystem?.();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) {
-        onAuthErrorRef.current();
-        return;
-      }
-    } finally {
-      setAckingId(null);
-    }
-  }, [onRefreshSystem]);
-
-  const handleReopen = useCallback(async (findingId: string) => {
-    setAckingId(findingId);
-    try {
-      const updated = await reopenFinding(findingId);
-      setFindings((prev) => prev.map((f) => (f.id === findingId ? updated : f)));
-      onRefreshSystem?.();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) {
-        onAuthErrorRef.current();
-        return;
-      }
-    } finally {
-      setAckingId(null);
-    }
-  }, [onRefreshSystem]);
-
-  // ── Bulk ack: all open findings ─────────────────────────
-  const [bulkAcking, setBulkAcking] = useState(false);
-  const [bulkAckMsg, setBulkAckMsg] = useState('');
-
-  const handleAckAllFindings = useCallback(async () => {
-    const open = findings.filter((f) => f.status === 'open');
-    if (open.length === 0) return;
-    if (!window.confirm(
-      `Acknowledge ALL ${open.length} open finding${open.length !== 1 ? 's' : ''} for "${system.name}"?`,
-    )) return;
-
-    setBulkAcking(true);
-    setBulkAckMsg('');
-    try {
-      let acked = 0;
-      for (const f of open) {
-        const updated = await acknowledgeFinding(f.id);
-        setFindings((prev) => prev.map((x) => (x.id === f.id ? updated : x)));
-        acked++;
-      }
-      setBulkAckMsg(`${acked} finding${acked !== 1 ? 's' : ''} acknowledged.`);
-      setTimeout(() => setBulkAckMsg(''), 4000);
-      onRefreshSystem?.();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
-      setBulkAckMsg(`Error: ${msg}`);
-      setTimeout(() => setBulkAckMsg(''), 5000);
-    } finally {
-      setBulkAcking(false);
-    }
-  }, [findings, system.name, onRefreshSystem]);
-
-  // ── Bulk ack: all events ──────────────────────────────
-  const handleAckAllEvents = useCallback(async () => {
-    if (!window.confirm(
-      `Acknowledge ALL events for "${system.name}" up to now?\n\nAcknowledged events will be excluded from future LLM scoring.`,
-    )) return;
-
-    setBulkAcking(true);
-    setBulkAckMsg('');
-    try {
-      const res = await acknowledgeEvents({ system_id: system.id });
-      setBulkAckMsg(res.message);
-      setTimeout(() => setBulkAckMsg(''), 4000);
-
-      // Refresh criterion groups if a drill-down is open
-      if (selectedCriterion) {
-        const criterion = CRITERIA.find((c) => c.slug === selectedCriterion);
-        if (criterion) {
-          try {
-            const data = await fetchGroupedEventScores(system.id, {
-              criterion_id: criterion.id,
-              limit: 50,
-              min_score: 0.001,
-              show_acknowledged: showAcknowledged,
-            });
-            setCriterionGroups(data.filter((g) => !isNormalBehavior(g.message, g.hosts?.[0], g.program ?? undefined)));
-            setExpandedGroup(null);
-            setExpandedGroupEvents([]);
-          } catch { /* ignore refresh error */ }
+      findingWrite.current = false;
+      if (mounted.current) {
+        setAckingId(null);
+        if (batch) setBatchFindingAck(false);
+        if (sessionCurrent()) {
+          if (changed) onRefreshSystem?.();
+          void loadFindings();
         }
       }
+    }
+  }
 
-      // Refresh meta-analysis, findings, and parent scores
-      loadData();
-      loadFindings();
-      onRefreshSystem?.();
-    } catch (err: unknown) {
+  // A write can finish after Back. Invalidate that system's card even if
+  // this screen closed, but never refresh on behalf of a different login.
+  const refreshScores = useCallback(() => {
+    if (!sessionCurrent()) return;
+    if (onRefreshSystem) onRefreshSystem(true);
+    else if (mounted.current) refreshGroups(n => n + 1);
+  }, [sessionCurrent, onRefreshSystem]);
+
+  async function changeScores<T extends Promise<unknown>>(send: () => T): Promise<Awaited<T>> {
+    if (scoreBlocked || manual.inFlight()) throw new Error('Wait for the current operation on this system.');
+    const finish = beginScoreWrite(system.id);
+    if (!finish) throw new Error('Another event update is still in progress.');
+    try {
+      onScoreNotice(system.id);
+      const result = await send();
+      refreshScores();
+      return result;
+    } catch (err) {
+      if (err instanceof ApiResponseError && err.status < 500 && err.status !== 408) throw err;
+      // The transaction may already have committed. Read the result instead
+      // of retrying a relative time range or leaving a stale group actionable.
+      refreshScores();
+      throw new Error('Could not confirm the change. Check the refreshed scores and events before retrying.');
+    } finally {
+      finish();
+    }
+  }
+
+  // Acknowledge or reopen a bounded period, never the entire retention history.
+  const handleEventPeriod = async (restore: boolean) => {
+    if (scoreBlocked) return;
+    if (!sessionCurrent()) { setSessionWarning(true); return; }
+    setAction(null);
+    try {
+      const body = { system_id: system.id, period_hours: scopeHours };
+      const result = await changeScores(() => restore ? unacknowledgeEvents(body) : acknowledgeEvents(body));
+      if (!sessionCurrent()) return;
+      const count = 'acknowledged' in result ? result.acknowledged : result.unacknowledged;
+      const info = result.recalc_status === 'failed'
+        ? 'Error: Changes saved. ' + result.message + ' Scores may be stale. Use Recalculate scores to retry.'
+        : result.recalc_status === 'pending_scoring' ? 'Status at update · ' + result.message
+        : `${count.toLocaleString()} events ${restore ? 'reopened' : 'acknowledged'} in the last ${scopeHours}h.` +
+          (result.recalc_status === 'queued' ? ' Scores refresh after processing.' : '');
+      recordUpdate('events', info, result.recalc_status === 'pending_scoring' || result.recalc_status === 'queued');
+      if (mounted.current) loadFindings();
+    } catch (err) {
+      if (!sessionCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
-      setBulkAckMsg(`Error: ${msg}`);
-      setTimeout(() => setBulkAckMsg(''), 5000);
-    } finally {
-      setBulkAcking(false);
+      recordUpdate('events', 'Error: ' + msg);
     }
-  }, [system.id, system.name, selectedCriterion, showAcknowledged, isNormalBehavior, loadData, loadFindings, onRefreshSystem]);
+  };
 
   // ── Mark as Normal Behavior ────────────────────────────
+  const markDialog = useRef<HTMLDialogElement>(null);
+  const markBackdrop = useRef(false);
+  const markRequest = useRef(0);
+  const savingRule = useRef(false);
+  const impactErrors = useRef(0);
+  const closeMarkOk = useCallback(() => {
+    if (savingRule.current) return;
+    ++markRequest.current;
+    setMarkOkModal(null);
+  }, []);
+  useLayoutEffect(() => {
+    const node = markDialog.current;
+    if (!node) return;
+    node.showModal();
+    return () => node.close();
+  }, [markOkModal]);
+  useEffect(() => {
+    if (!markOkSuccess || !markOkModal) return;
+    const timer = window.setTimeout(closeMarkOk, 2500);
+    return () => window.clearTimeout(timer);
+  }, [markOkSuccess, markOkModal, closeMarkOk]);
+
   const openMarkOkModal = useCallback(async (
-    eventIdOrUndef: string | undefined,
+    eventId: string | undefined,
     message: string,
-    systemId?: string,
+    severity: string | null,
     host?: string,
     program?: string,
+    group?: GroupedEventScoreRecord,
   ) => {
-    setMarkOkModal({ eventId: eventIdOrUndef, message, systemId, host, program });
+    if (!canMarkOk || scoreBlocked) return;
+    const request = ++markRequest.current;
+    const current = () => mounted.current && request === markRequest.current && sessionCurrent();
+    // A UUID-shaped Elasticsearch _id can also exist in PostgreSQL.
+    const storedId = system.event_source === 'postgresql' && eventId &&
+      /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(eventId) ? eventId : undefined;
+    setMarkOkModal({ eventId:storedId, message, severity });
     setMarkOkPreview(null);
     setMarkOkPattern('');
     setMarkOkHostPattern('');
@@ -584,263 +871,166 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
     setMarkOkSuccess('');
     setMarkOkLoading(true);
     try {
-      const preview = eventIdOrUndef
-        ? await previewNormalBehavior({ event_id: eventIdOrUndef, host, program })
-        : await previewNormalBehavior({ message, host, program });
+      // A group's host list is alphabetical and excludes missing hosts. The
+      // example instead comes from the strongest, most recent occurrence.
+      if (group && (group.hosts.length > 1 || (group.event_id && group.occurrence_count > 1))) {
+        const [row] = await fetchGroupedEventDetails(system.id, group.group_key, {
+          criterion_id: CRITERIA.find(c => c.slug === group.criterion_slug)?.id,
+          min_score: 0.001, limit: 1, show_acknowledged: showAcknowledged, window_id: windowId,
+        });
+        if (!current()) return;
+        if (!row || (group.event_id && group.event_id !== row.event_id) ||
+            row.message !== message || (row.program ?? '') !== (program ?? '')) {
+          setMarkOkError('This group changed. Close the dialog and open the current example.');
+          return;
+        }
+        host = row.host ?? undefined;
+      }
+      if (!sessionCurrent()) { setMarkOkError(SESSION_CHANGED); return; }
+      const preview = await previewNormalBehavior(storedId
+        ? { event_id: storedId, event_system_id: system.id, host, program }
+        : { message, host, program });
+      if (!current()) return;
+      if (preview.original_message !== message) {
+        setMarkOkError('This event changed. Close the dialog and select it again.');
+        return;
+      }
       setMarkOkPreview(preview);
       setMarkOkPattern(preview.suggested_pattern);
       setMarkOkHostPattern(preview.suggested_host_pattern ?? '');
       setMarkOkProgramPattern(preview.suggested_program_pattern ?? '');
-    } catch {
-      try {
-        const preview = await previewNormalBehavior({ message, host, program });
-        setMarkOkPreview(preview);
-        setMarkOkPattern(preview.suggested_pattern);
-        setMarkOkHostPattern(preview.suggested_host_pattern ?? '');
-        setMarkOkProgramPattern(preview.suggested_program_pattern ?? '');
-      } catch {
-        setMarkOkError('Failed to generate pattern preview');
-      }
+    } catch (err) {
+      if (!current()) return;
+      if (err instanceof Error && err.message.includes('Authentication')) onAuthErrorRef.current();
+      else setMarkOkError('Could not preview this event. Close the dialog and try again.');
     } finally {
-      setMarkOkLoading(false);
+      if (current()) setMarkOkLoading(false);
     }
-  }, []);
+  }, [system.id, system.event_source, showAcknowledged, windowId, sessionCurrent, scoreBlocked, canMarkOk]);
 
-  const handleMarkOkConfirm = useCallback(async () => {
-    if (!markOkModal || !markOkPattern.trim()) return;
+  function markOkControl(eventId: string | undefined, message: string, severity: string | null, host?: string, program?: string, group?: GroupedEventScoreRecord) {
+    if (!canMarkOk) return null;
+    // A repeated group's first host may differ from that of its example.
+    const match = (!group || group.occurrence_count === 1) && normalRegexes.find(rule =>
+      rule.regex.test(message) && (!rule.hostRegex || rule.hostRegex.test(host ?? '')) &&
+      (!rule.programRegex || rule.programRegex.test(program ?? '')));
+    if (match) {
+      return <span className="mark-ok-done" title={`Matches rule ${match.id}`}>✓ Normal · {match.id.slice(0, 8)}</span>;
+    }
+    return (
+      <button className="btn btn-xs btn-mark-ok" disabled={scoreBlocked}
+        onClick={ev => { ev.stopPropagation(); void openMarkOkModal(eventId, message, severity, host, program, group); }}
+        title="Mark this event pattern as normal behavior">
+        Mark OK
+      </button>
+    );
+  }
+
+  const draftCheck = useRuleCheck(markOkPattern, markOkHostPattern, markOkProgramPattern,
+    markOkModal ? markOkPreview?.original_message : undefined, markOkPreview?.host, markOkPreview?.program);
+  const draftBlocked = !!(draftCheck.pending || draftCheck.invalid || draftCheck.unsafe || draftCheck.mismatch);
+  const handleMarkOkConfirm = async () => {
+    if (draftBlocked || !canMarkOk || scoreBlocked || !markOkModal || !markOkPreview || !markOkPattern.trim() || markOkSuccess || savingRule.current) return;
+    if (!sessionCurrent()) { setMarkOkError(SESSION_CHANGED); return; }
+    if (!confirmRuleRisk(system.name, impactErrors.current, markOkModal.severity)) return;
+    if (!sessionCurrent()) { setMarkOkError(SESSION_CHANGED); return; }
+    savingRule.current = true;
     setMarkOkLoading(true);
     setMarkOkError('');
     try {
-      await createNormalBehaviorTemplate({
+      const rule = await changeScores(() => createNormalBehaviorTemplate({
         event_id: markOkModal.eventId,
-        system_id: markOkModal.systemId ?? system.id,
-        pattern: markOkPattern.trim(),
-        host_pattern: markOkHostPattern.trim() || null,
-        program_pattern: markOkProgramPattern.trim() || null,
-        message: !markOkModal.eventId ? markOkModal.message : undefined,
-        host: markOkModal.host,
-        program: markOkModal.program,
-      });
-      setMarkOkSuccess('Template created. Scores will update shortly. Future matching events will be treated as normal behavior.');
-      setTimeout(() => {
-        setMarkOkModal(null);
-        setMarkOkSuccess('');
-      }, 2500);
-
-      await loadNormalTemplates();
-
-      if (selectedCriterion) {
-        const criterion = CRITERIA.find((c) => c.slug === selectedCriterion);
-        if (criterion) {
-          try {
-            const data = await fetchGroupedEventScores(system.id, {
-              criterion_id: criterion.id,
-              limit: 50,
-              min_score: 0.001,
-              show_acknowledged: showAcknowledged,
-            });
-            setCriterionGroups(data.filter((g) => !isNormalBehavior(g.message, g.hosts?.[0], g.program ?? undefined)));
-            setExpandedGroup(null);
-            setExpandedGroupEvents([]);
-          } catch { /* ignore refresh error */ }
-        }
-      }
-
-      onRefreshSystem?.();
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
-      setMarkOkError(`Error: ${msg}`);
-    } finally {
-      setMarkOkLoading(false);
-    }
-  }, [markOkModal, markOkPattern, markOkHostPattern, markOkProgramPattern, system.id, selectedCriterion, onRefreshSystem, loadNormalTemplates, isNormalBehavior, showAcknowledged]);
-
-  // Refs for values needed inside the poll closure (avoid stale captures)
-  const selectedCriterionRef = useRef(selectedCriterion);
-  selectedCriterionRef.current = selectedCriterion;
-  const showAcknowledgedRef = useRef(showAcknowledged);
-  showAcknowledgedRef.current = showAcknowledged;
-
-  // ── Re-evaluate meta-analysis handler ───────────────────
-  const handleReEvaluate = useCallback(async () => {
-    if (reEvalLoading) return;
-    if (!window.confirm(
-      'Re-evaluate meta-analysis for this system?\n\nThis will run a fresh AI analysis on recent events. Progress will be shown below.',
-    )) return;
-
-    setReEvalLoading(true);
-    setReEvalMsg('Processing...');
-    try {
-      const res = await reEvaluateSystem(system.id);
-      if (!res.jobId) {
-        if (mountedRef.current) {
-          setReEvalMsg(res.message || 'Done.');
-          setTimeout(() => { if (mountedRef.current) setReEvalMsg(''); }, 5000);
-          setReEvalLoading(false);
-        }
+        event_system_id: markOkModal.eventId ? system.id : undefined,
+        system_id: system.id,
+        pattern: markOkPattern,
+        host_pattern: markOkHostPattern.trim() ? markOkHostPattern : null,
+        program_pattern: markOkProgramPattern.trim() ? markOkProgramPattern : null,
+        message: markOkModal.message,
+        host: markOkPreview.host ?? undefined,
+        program: markOkPreview.program ?? undefined,
+      }));
+      if (!mounted.current || !sessionCurrent()) return;
+      const confirmed = rule?.id ? rule.system_id === system.id : rule && 'ok' in rule && rule.ok === true;
+      if (!confirmed) {
+        setMarkOkError('Creation could not be confirmed. Check Normal Behavior in Settings before retrying.');
         return;
       }
-
-      const jobId = res.jobId;
-      const poll = async () => {
-        if (!mountedRef.current) return;
-        try {
-          const status = await checkReEvaluateStatus(system.id, jobId);
-          if (!mountedRef.current) return;
-
-          if (status.status === 'processing') {
-            setReEvalMsg(`Analyzing... ${status.elapsed_seconds ?? 0}s elapsed`);
-            reEvalPollRef.current = setTimeout(poll, 3000);
-            return;
-          }
-          if (status.status === 'error') {
-            setReEvalMsg(`Error: ${status.error ?? 'Unknown error'}`);
-            setTimeout(() => { if (mountedRef.current) setReEvalMsg(''); }, 10000);
-            setReEvalLoading(false);
-            return;
-          }
-          // Done — use refs to read current values (not stale closure captures)
-          setReEvalMsg(status.message || 'Re-evaluation complete.');
-          setTimeout(() => { if (mountedRef.current) setReEvalMsg(''); }, 5000);
-
-          const curCriterion = selectedCriterionRef.current;
-          if (curCriterion) {
-            const criterion = CRITERIA.find((c) => c.slug === curCriterion);
-            if (criterion) {
-              try {
-                const data = await fetchGroupedEventScores(system.id, {
-                  criterion_id: criterion.id,
-                  limit: 50,
-                  min_score: 0.001,
-                  show_acknowledged: showAcknowledgedRef.current,
-                });
-                if (mountedRef.current) {
-                  setCriterionGroups(data.filter((g) => !isNormalBehavior(g.message, g.hosts?.[0], g.program ?? undefined)));
-                  setExpandedGroup(null);
-                  setExpandedGroupEvents([]);
-                }
-              } catch { /* ignore */ }
-            }
-          }
-          try {
-            const freshMeta = await fetchSystemMeta(system.id);
-            if (mountedRef.current && freshMeta) setMeta(freshMeta);
-          } catch { /* ignore */ }
-          loadFindings();
-          onRefreshSystem?.();
-          if (mountedRef.current) setReEvalLoading(false);
-        } catch (err: unknown) {
-          if (!mountedRef.current) return;
-          const msg = err instanceof Error ? err.message : String(err);
-          if (msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
-          setReEvalMsg(`Error: ${msg}`);
-          setTimeout(() => { if (mountedRef.current) setReEvalMsg(''); }, 10000);
-          setReEvalLoading(false);
-        }
-      };
-      reEvalPollRef.current = setTimeout(poll, 3000);
+      setMarkOkSuccess(rule.id ? `Rule ${rule.id.slice(0, 8)} created. Check Normal Behavior in Settings.` : 'Template created.');
+      void loadNormalTemplates();
     } catch (err: unknown) {
-      if (!mountedRef.current) return;
+      if (!mounted.current || !sessionCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
-      setReEvalMsg(`Error: ${msg}`);
-      setTimeout(() => { if (mountedRef.current) setReEvalMsg(''); }, 10000);
-      setReEvalLoading(false);
+      if (err instanceof ApiResponseError && err.code === 'duplicate_rule') {
+        setMarkOkError('This active rule already exists. Review Normal Behavior in Settings before retrying.');
+      } else if (err instanceof ApiResponseError && err.code === 'sample_mismatch') {
+        setMarkOkError('The server could not match the selected event. Check the source, message, host and program.');
+      } else setMarkOkError(msg);
+    } finally {
+      savingRule.current = false;
+      if (mounted.current) setMarkOkLoading(false);
     }
-  }, [reEvalLoading, system.id, onRefreshSystem, loadFindings, isNormalBehavior]);
+  };
 
-  // ── Recalculate scores handler (fast, no LLM) ──────────
-  const handleRecalculate = useCallback(async () => {
-    if (recalcLoading) return;
+  const handleRecalculate = async () => {
+    if (recalcLoading || scoreBlocked) return;
+    if (!sessionCurrent()) { setSessionWarning(true); return; }
     setRecalcLoading(true);
-    setRecalcMsg('');
     try {
-      const res = await recalculateScores(system.id);
-      if (res.recalc_status === 'queued') {
-        setRecalcMsg('Recalculation queued. Scores will refresh shortly.');
-      } else {
-        setRecalcMsg(`Recalculated (${res.updated_rows ?? 0} rows)`);
-      }
-      setTimeout(() => setRecalcMsg(''), 5000);
-
-      if (selectedCriterion) {
-        const criterion = CRITERIA.find((c) => c.slug === selectedCriterion);
-        if (criterion) {
-          try {
-            const data = await fetchGroupedEventScores(system.id, {
-              criterion_id: criterion.id,
-              limit: 50,
-              min_score: 0.001,
-              show_acknowledged: showAcknowledged,
-            });
-            setCriterionGroups(data.filter((g) => !isNormalBehavior(g.message, g.hosts?.[0], g.program ?? undefined)));
-            setExpandedGroup(null);
-            setExpandedGroupEvents([]);
-          } catch { /* ignore */ }
-        }
-      }
-
-      onRefreshSystem?.();
-    } catch (err: unknown) {
+      const result = await changeScores(() => recalculateScores(system.id));
+      if (!sessionCurrent()) return;
+      if (!result.ok) throw new Error('Calculation did not complete.');
+      const queued = result.recalc_status === 'queued';
+      const count = result.updated_rows ? `Updated ${result.updated_rows.toLocaleString()} score records.` : 'No scores changed.';
+      recordUpdate('scores', queued ? 'Calculation queued. Refresh to check progress.'
+        : result.skipped_windows ? count + ' Skipped windows with pending events. Their scores may be stale.'
+          : count, queued || result.skipped_windows);
+    } catch (err) {
+      if (!sessionCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
-      setRecalcMsg(`Error: ${msg}`);
-      setTimeout(() => setRecalcMsg(''), 6000);
+      recordUpdate('scores', 'Error: ' + msg);
     } finally {
-      setRecalcLoading(false);
+      if (mounted.current) setRecalcLoading(false);
     }
-  }, [recalcLoading, system.id, selectedCriterion, onRefreshSystem, isNormalBehavior, showAcknowledged]);
+  };
 
-  // ── Per-group Ack handler ───────────────────────────────
-  const handleAckGroup = useCallback(async (groupKey: string) => {
-    if (ackingGroupKeys.current.has(groupKey)) return;
-    ackingGroupKeys.current.add(groupKey);
-    forceAckRender((n) => n + 1);
+  const handleAckGroup = async (groupKey: string, restore = false) => {
+    if (scoreBlocked) return;
+    if (!window.confirm(`${restore ? 'Reopen' : 'Acknowledge'} all matching events for "${system.name}" across all criteria?\n\nThis affects the entire group in this system, including events outside this page, the selected period and the selected criterion.`)) return;
+    if (!sessionCurrent()) { setSessionWarning(true); return; }
     try {
-      await acknowledgeEventGroup({ system_id: system.id, group_key: groupKey });
-      if (!showAcknowledged) {
-        setCriterionGroups((prev) => prev.filter((g) => g.group_key !== groupKey));
-      } else {
-        setCriterionGroups((prev) =>
-          prev.map((g) => (g.group_key === groupKey ? { ...g, acknowledged: true } : g)),
-        );
-      }
-      onRefreshSystem?.();
-      loadFindings();
-    } catch (err: unknown) {
+      const body = { system_id: system.id, group_key: groupKey };
+      const result = await changeScores(() => restore ? unacknowledgeEventGroup(body) : acknowledgeEventGroup(body));
+      if (!sessionCurrent()) return;
+      const prefix = result.recalc_status === 'failed' ? 'Error: ' : result.recalc_status === 'pending_scoring' ? 'Status at update · ' : '';
+      const retry = result.recalc_status === 'failed' ? ' Scores may be stale. Use Recalculate scores to retry.' : '';
+      recordUpdate('events', prefix + result.message + retry,
+        result.recalc_status === 'pending_scoring' || result.recalc_status === 'queued');
+      if (mounted.current) loadFindings();
+    } catch (err) {
+      if (!sessionCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
-      alert(`Ack failed: ${msg}`);
-    } finally {
-      ackingGroupKeys.current.delete(groupKey);
-      forceAckRender((n) => n + 1);
+      recordUpdate('events', 'Error: ' + msg);
     }
-  }, [system.id, showAcknowledged, onRefreshSystem, loadFindings]);
+  };
 
-  // ── Show Events for a finding (fetch by key_event_ids) ──
-  const handleShowFindingEvents = useCallback(async (findingId: string, keyEventIds: string[]) => {
-    // Toggle off if already showing this finding's events
-    if (findingProofShown === findingId) {
-      setFindingProofShown(null);
-      setFindingProofEvents([]);
-      return;
-    }
-    setFindingProofLoading(findingId);
-    setFindingProofShown(findingId);
-    setFindingProofEvents([]);
-    try {
-      const resp = await fetchEventsByIds(keyEventIds.slice(0, 50));
-      setFindingProofEvents(resp.events);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
-      setFindingProofShown(null);
-      alert(`Failed to load events: ${msg}`);
-    } finally {
-      setFindingProofLoading(null);
-    }
-  }, [findingProofShown]);
+  const dismissNotice = scoreNotice && (
+    <button type="button" className="btn btn-xs btn-outline" aria-label="Dismiss last update"
+      onClick={() => onScoreNotice(system.id)}>Dismiss</button>
+  );
+
+  const selectFindingsTab = (tab: Finding['status']) => {
+    if (tab === findingsTab || findingWrite.current) return;
+    closeProof();
+    ++findingsRead.current;
+    setFindingsLoading(true);
+    setFindingProofShown(null);
+    setFindingNotice('');
+    selectedFindingsTab.current = tab;
+    setFindingsTab(tab);
+  };
 
   // ── Compute filtered findings ───────────────────────────
   const openFindings = findings.filter((f) => f.status === 'open');
@@ -852,9 +1042,6 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
     resolvedFindings;
 
   const findingsPanelRef = useRef<HTMLDivElement>(null);
-
-  const truncateMsg = (msg: string, max = 500) =>
-    msg.length > max ? msg.slice(0, max) + ' \u2026' : msg;
 
   // Severity breakdown for the banner (only count OPEN findings — acked are handled)
   const severityBreakdown = openFindings.reduce<Record<string, number>>((acc, f) => {
@@ -885,31 +1072,111 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
             <p className="drill-down-description">{system.description}</p>
           )}
         </div>
-        <div className="dd-top-actions">
-          {hasPermission(currentUser ?? null, 'events:acknowledge') && (
-            <button
-              className="btn btn-sm btn-danger"
-              onClick={handleAckAllEvents}
-              disabled={bulkAcking}
-              title="Acknowledge all events for this system up to now"
-            >
-              {bulkAcking ? '...' : 'Ack All Events'}
+        {hasPermission(currentUser ?? null, 'events:acknowledge') && (
+          <div className="review-actions">
+            <button className="btn btn-sm btn-outline" onClick={handleRecalculate}
+              disabled={scoreBlocked || recalcLoading} title="Refresh the system using stored event and AI scores. No AI call.">
+              {recalcLoading ? 'Recalculating…' : 'Recalculate scores'}
             </button>
-          )}
-        </div>
+            <button className="btn btn-sm btn-primary" onClick={() => {
+              setDays(system.reeval_window_days);
+              setAction('report');
+            }} disabled={reportBlocked}>
+              {manual.denied ? 'Report access denied' : manual.retryable ? 'Run AI report'
+                : manual.paused || manual.sessionChanged ? 'Report status unknown' : manual.loading ? 'Report in progress…' : 'Run AI report'}
+            </button>
+            <button className="btn btn-sm btn-outline" onClick={() => setAction('events')}
+              disabled={scoreBlocked || recalcLoading}>
+              Manage events
+            </button>
+          </div>
+        )}
       </div>
-
+      {action && (
+        <dialog ref={dialog} className="review-dialog" aria-labelledby="review-title"
+          onCancel={() => setAction(null)}>
+          <h3 id="review-title">{action === 'events' ? 'Manage events' : 'Run a manual AI report'}</h3>
+          <p className="review-scope">{system.name}</p>
+          {action === 'events' ? (
+            <>
+              <label htmlFor="event-range">Event period</label>
+              <select id="event-range" value={scopeHours} className="config-input"
+                onChange={e => setScopeHours(Number(e.target.value) as 1 | 24 | 168)}>
+                <option value={1}>Last hour</option>
+                <option value={24}>Last 24 hours</option>
+                <option value={168}>Last 7 days</option>
+              </select>
+              <p>Acknowledge excludes events in this period from scoring. Reopen clears all acknowledgements in the period, including earlier ones. Events recorded as skipped by Mark as OK stay unassessed.</p>
+              <p>The period uses server time. All criteria are included. Logs are retained. Reopened events may incur AI costs.</p>
+              <div className="review-actions">
+                <button type="button" className="btn btn-outline" onClick={() => setAction(null)}>Cancel</button>
+                <button type="button" className="btn btn-outline" disabled={scoreBlocked} onClick={() => handleEventPeriod(true)}>Reopen events</button>
+                <button type="button" className="btn btn-danger" disabled={scoreBlocked} onClick={() => handleEventPeriod(false)}>Acknowledge events</button>
+              </div>
+            </>
+          ) : (
+            <>
+              <p>{days ? `Last ${days} day${days === 1 ? '' : 's'}` : 'Configured reporting period'} · Excludes acknowledged events.</p>
+              <p>This report excludes events recorded as skipped by Mark as OK, even after rule removal.</p>
+              {periodChanged && <p role="alert">The reporting period changed. Cancel and reopen this dialog to confirm the new period.</p>}
+              {manual.retryable
+                ? <p>Retries the same request. An existing report will be reused. If it was never received, starting it may incur charges.</p>
+                : <p>Creates a separate report. Scheduled scores and alerts stay unchanged. AI charges may apply if there are eligible events.</p>}
+              {system.event_source === 'postgresql' && (
+                <p>Before analysis starts, the report may wait up to three minutes for scheduled event scoring.</p>
+              )}
+              <p>Until the report finishes, event changes and score recalculation are unavailable for this system. You can still review events and manage findings.</p>
+              <div className="review-actions">
+                <button type="button" className="btn btn-outline" onClick={() => setAction(null)}>Cancel</button>
+                <button type="button" className="btn btn-primary" disabled={periodChanged || reportBlocked}
+                  onClick={() => {
+                    if (reportBlocked || periodChanged) return;
+                    setAction(null);
+                    if (!sessionCurrent()) { setSessionWarning(true); return; }
+                    // Hand the per-system guard to the report synchronously, before React commits the new state.
+                    const release = beginScoreWrite(system.id);
+                    if (!release) return;
+                    try { manual.start(days); } finally { release(); }
+                  }}>Start report</button>
+              </div>
+            </>
+          )}
+        </dialog>
+      )}
+      {sessionWarning && <div role="alert" className="error-msg">{SESSION_CHANGED}</div>}
+      {scoreBusy && <div role="status" className="reeval-msg">
+        {recalcLoading ? 'Recalculating saved scores…' : 'Updating scores and events…'}
+      </div>}
+      {recalcMsg && <div role="status" className={recalcMsg.startsWith('Error') ? 'error-msg' : 'reeval-msg'}>
+        Last recalculation · <span>{recalcMsg}</span>{' '}
+        {dismissNotice}
+      </div>}
+      {manual.message && (
+        <div role="status" className={manual.message.startsWith('Error') ? 'error-msg' : 'reeval-msg'}>
+          {manual.message}{' '}
+          {manual.loading && !manual.sessionChanged && !manual.denied && (
+            <span>
+              {manual.paused
+                ? 'Report status is unknown. Check it before changing events or recalculating scores.'
+                : 'Event changes and recalculation for this system will be available when the report finishes.'}{' '}
+            </span>
+          )}
+          {manual.paused && <button type="button" className="btn btn-xs btn-outline" onClick={manual.resume}>Check status</button>}
+          {manualReport?.window_id && <a href="#manual-report">{manual.previous ? 'View previous report' : 'View report'}</a>}
+        </div>
+      )}
       {/* ── Bulk ack status message ── */}
       {bulkAckMsg && (
-        <div className={`bulk-ack-msg${bulkAckMsg.startsWith('Error') ? ' bulk-ack-error' : ''}`}>
-          {bulkAckMsg}
+        <div role="status" className={`bulk-ack-msg${bulkAckMsg.startsWith('Error') ? ' bulk-ack-error' : ''}`}>
+          Last event update · <span>{bulkAckMsg}</span>{' '}
+          {dismissNotice}
         </div>
       )}
 
       {/* ── Active Issues Summary banner ── */}
       {/* Only show the alarming banner when there are OPEN findings.
           If all findings are acknowledged, the user has already handled them. */}
-      {!findingsLoading && openFindings.length > 0 && (
+      {!findingsLoading && !findingsError && openFindings.length > 0 && (
         <div
           className="active-issues-banner"
           onClick={() => findingsPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
@@ -945,23 +1212,46 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
       )}
 
       {/* Current scores — clickable for criterion drill-down */}
-      {Object.keys(system.scores).length > 0 && (
+      {scoresStale ? (
+        <div className="drill-down-scores" role="status">
+          Waiting for updated scores. Use Refresh dashboard data to retry if the update fails.
+        </div>
+      ) : (
         <div className="drill-down-scores">
-          <p className="drill-down-score-hint">Click a score bar to see the highest-scoring events for that criterion. <span className="score-timerange">Scores reflect last {scoreWindowDays} day{scoreWindowDays !== 1 ? 's' : ''}.</span></p>
-          <ScoreBars
-            scores={system.scores}
+          <SystemScores
+            system={system}
+            historyDays={scoreWindowDays}
             onCriterionClick={handleCriterionClick}
             selectedCriterion={selectedCriterion}
           />
+          {(system.score_status === 'ready' || system.score_status === 'provisional') && (
+            <p className="drill-down-score-hint">Select a score to see events from that window. Switch to the peak or full period for context.</p>
+          )}
+          {!measured && hasPermission(currentUser ?? null, 'events:acknowledge') && (
+            <label className="drill-down-score-hint">
+              Review acknowledged events{' '}
+              <select className="event-range" value={showAcknowledged ? selectedCriterion ?? '' : ''}
+                onChange={e => {
+                  setEventRange('history');
+                  setShowAcknowledged(true);
+                  setSelectedCriterion(e.target.value);
+                }}>
+                <option value="" disabled>Choose a criterion</option>
+                {CRITERIA.map(c => <option key={c.slug} value={c.slug}>{CRITERIA_LABELS[c.slug]}</option>)}
+              </select>
+            </label>
+          )}
         </div>
       )}
 
       {/* ── Criterion drill-down panel ── */}
-      {selectedCriterion && (() => {
-        const scoreInfo = system.scores[selectedCriterion];
-        const effectivePct = scoreInfo ? Math.round((Number(scoreInfo.effective) || 0) * 100) : 0;
-        const metaPct = scoreInfo ? Math.round((Number(scoreInfo.meta) || 0) * 100) : 0;
-        const maxEventPct = scoreInfo ? Math.round((Number(scoreInfo.max_event) || 0) * 100) : 0;
+      {!scoresStale && selectedCriterion && (() => {
+        const scoreInfo = range === 'peak' ? peak : system.scores[selectedCriterion];
+        const bounds = range === 'peak' ? peak : system.latest_window;
+        if (range !== 'history' && !Number.isFinite(scoreInfo?.effective)) return null;
+        const effectivePct = scoreInfo && Math.round(scoreInfo.effective * 100);
+        const metaPct = scoreInfo?.meta == null ? null : Math.round(scoreInfo.meta * 100);
+        const maxEventPct = scoreInfo && Math.round(scoreInfo.max_event * 100);
         const criterionLabel = CRITERIA_LABELS[selectedCriterion] ?? selectedCriterion;
 
         return (
@@ -971,73 +1261,52 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                 Events scored for: <span className="criterion-drilldown-name">{criterionLabel}</span>
               </h4>
               <div className="criterion-drilldown-actions">
+                <select className="event-range" aria-label="Scored event period" value={range}
+                  onChange={e => setEventRange(e.target.value as typeof eventRange)}>
+                  {hasLatest && <option value="latest">Latest window</option>}
+                  {peak && <option value="peak">Peak window</option>}
+                  <option value="history">{scoreWindowDays
+                    ? `Last ${scoreWindowDays} day${scoreWindowDays === 1 ? '' : 's'}` : 'Configured history'}</option>
+                </select>
                 {hasPermission(currentUser ?? null, 'events:acknowledge') && (
                   <>
                     <label className="show-acked-toggle" title="Show acknowledged events (muted)">
                       <input
                         type="checkbox"
                         checked={showAcknowledged}
-                        onChange={(e) => {
-                          setShowAcknowledged(e.target.checked);
-                          // Re-fetch with the new toggle
-                          const criterion = CRITERIA.find((c) => c.slug === selectedCriterion);
-                          if (criterion) {
-                            fetchGroupedEventScores(system.id, {
-                              criterion_id: criterion.id,
-                              limit: 50,
-                              min_score: 0.001,
-                              show_acknowledged: e.target.checked,
-                            }).then((data) => {
-                              setCriterionGroups(data.filter((g) => !isNormalBehavior(g.message, g.hosts?.[0], g.program ?? undefined)));
-                            }).catch(() => { /* ignore */ });
-                          }
-                        }}
+                        onChange={e => setShowAcknowledged(e.target.checked)}
                       />
-                      Show ack'd
+                      Include acknowledged
                     </label>
-                    <button
-                      className="btn btn-xs btn-primary"
-                      onClick={handleRecalculate}
-                      disabled={recalcLoading}
-                      title="Recalculate scores from existing data (fast, no LLM call)"
-                    >
-                      {recalcLoading ? 'Recalculating…' : 'Recalculate'}
-                    </button>
                   </>
                 )}
                 <button
                   className="btn btn-xs btn-outline"
-                  onClick={() => { setSelectedCriterion(null); setCriterionGroups([]); setExpandedGroup(null); setExpandedGroupEvents([]); }}
+                  onClick={() => { setSelectedCriterion(null); setGroupList(undefined); setExpandedGroup(null); }}
                 >
                   Close
                 </button>
               </div>
             </div>
-            {recalcMsg && (
-              <div className={`reeval-msg${recalcMsg.startsWith('Error') ? ' reeval-error' : ''}`}>
-                {recalcMsg}
-              </div>
-            )}
 
             {/* Score breakdown: meta vs event components */}
-            {scoreInfo && effectivePct > 0 && (
-              <div className="criterion-score-breakdown">
-                <span className="breakdown-item">
-                  <strong>Dashboard Score:</strong>{' '}
-                  <span style={{ color: scoreColorFromValue(Number(scoreInfo.effective) || 0) }}>{effectivePct}%</span>
-                </span>
-                <span className="breakdown-separator">= </span>
-                <span className="breakdown-item" title="Score from AI meta-analysis (holistic assessment of all events together)">
-                  Meta-analysis: <span style={{ color: metaPct > 0 ? scoreColorFromValue(Number(scoreInfo.meta) || 0) : 'var(--muted)' }}>{metaPct}%</span>
-                  <span className="breakdown-weight"> (&times;70%)</span>
-                </span>
-                <span className="breakdown-separator"> + </span>
-                <span className="breakdown-item" title="Highest individual event score for this criterion">
-                  Max event: <span style={{ color: maxEventPct > 0 ? scoreColorFromValue(Number(scoreInfo.max_event) || 0) : 'var(--muted)' }}>{maxEventPct}%</span>
-                  <span className="breakdown-weight"> (&times;30%)</span>
-                </span>
-              </div>
-            )}
+            {range === 'history' ? (
+              <p className="assessment-note">Showing up to 50 groups over the entire display period. Large histories may take longer.</p>
+            ) : scoreInfo && (
+            <div className="criterion-score-breakdown">
+              {bounds && <span>{safeDate(bounds.from)} – {safeDate(bounds.to)}</span>}
+              <span className="breakdown-item">
+                <strong>{range === 'peak' ? 'Peak score' : 'Latest score'}</strong>{' '}
+                <span style={{ color: scoreColorFromValue(scoreInfo.effective) }}>{effectivePct}%</span>
+              </span>
+              <span className="breakdown-item">
+                Meta-analysis{' '}
+                {metaPct == null ? (system.event_only ? 'unavailable' : 'pending') : <span style={{ color: scoreColorFromValue(scoreInfo.meta!) }}>{metaPct}%</span>}
+              </span>
+              <span className="breakdown-item">
+                Max event <span style={{ color: scoreColorFromValue(scoreInfo.max_event) }}>{maxEventPct}%</span>
+              </span>
+            </div>)}
 
             {criterionLoading && (
               <div className="settings-loading"><div className="spinner" /> Loading scored events…</div>
@@ -1046,16 +1315,15 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
 
             {!criterionLoading && !criterionError && criterionGroups.length === 0 && (
               <div className="criterion-drilldown-empty">
-                {effectivePct > 0 && metaPct > 0 && maxEventPct === 0 ? (
+                {range !== 'history' && effectivePct != null && effectivePct > 0 && metaPct != null && metaPct > 0 && maxEventPct === 0 ? (
                   <>
-                    No individual events scored above 0% for <strong>{criterionLabel}</strong>.
-                    The dashboard score of {effectivePct}% comes entirely from the{' '}
-                    <strong>AI meta-analysis</strong> ({metaPct}%), which evaluates all events holistically
-                    and detected concerns relevant to this criterion across the event pattern.
+                    No scored events match the current filters for <strong>{criterionLabel}</strong>.
+                    The saved meta-analysis for this window scored {metaPct}%.
+                    {!showAcknowledged && <> Select <strong>Include acknowledged</strong> to check excluded events.</>}
                   </>
                 ) : (
                   <>
-                    No events have been scored for this criterion yet. Events are scored by the AI pipeline every 5 minutes.
+                    No scored events match these filters. Try a different period{showAcknowledged ? '.' : ' or include acknowledged events.'}
                   </>
                 )}
               </div>
@@ -1089,7 +1357,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                             className={`criterion-event-row criterion-group-row${isExpanded ? ' criterion-group-expanded' : ''}${hasMultiple ? ' criterion-group-clickable' : ''}${grp.acknowledged ? ' group-acknowledged' : ''}`}
                             onClick={hasMultiple ? () => handleExpandGroup(grp.group_key) : undefined}
                             style={hasMultiple ? { cursor: 'pointer' } : undefined}
-                            title={hasMultiple ? (isExpanded ? 'Click to collapse' : `Click to see all ${grp.occurrence_count} events`) : undefined}
+                            title={hasMultiple ? (isExpanded ? 'Click to collapse' : 'View events in this group') : undefined}
                           >
                             <td className="criterion-expand-cell">
                               {hasMultiple && (
@@ -1112,11 +1380,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                               )}
                             </td>
                             <td>
-                              {grp.severity && (
-                                <span className={`severity-badge ${grp.severity.toLowerCase()}`}>
-                                  {grp.severity}
-                                </span>
-                              )}
+                              <EventSeverity value={grp.severity} />
                             </td>
                             <td style={{ whiteSpace: 'nowrap' }}>
                               {grp.first_seen === grp.last_seen
@@ -1128,7 +1392,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                             <td>{grp.program ?? '—'}</td>
                             <td
                               className={`criterion-message-cell${!hasMultiple ? ' criterion-message-clickable' : ''}`}
-                              onClick={!hasMultiple ? (ev) => { ev.stopPropagation(); openGroupEventDetail(grp); } : undefined}
+                              onClick={!hasMultiple ? (ev) => { ev.stopPropagation(); openEventDetail(grp); } : undefined}
                               title={!hasMultiple ? 'Click to view full event details' : undefined}
                             >
                               {truncateMsg(grp.message)}
@@ -1137,7 +1401,9 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                               <td className="criterion-actions-cell">
                                 {grp.acknowledged ? (
                                   <>
-                                    <span className="ack-done-label" title="This event group has been acknowledged">Ack&apos;d</span>
+                                    <button className="btn btn-xs btn-outline"
+                                      onClick={ev => { ev.stopPropagation(); void handleAckGroup(grp.group_key, true); }}
+                                      disabled={scoreBlocked}>Reopen group</button>
                                     <button
                                       className={`btn btn-xs ${copiedId === grp.group_key ? 'btn-success-outline' : 'btn-outline'}`}
                                       onClick={(ev) => { ev.stopPropagation(); copyToClipboard(groupRecordToText(grp), grp.group_key); }}
@@ -1148,24 +1414,17 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                                   </>
                                 ) : (
                                   <>
-                                    {isNormalBehavior(grp.message, grp.hosts?.[0], grp.program ?? undefined) ? (
-                                      <span className="mark-ok-done" title="Already marked as normal behavior">✓ Normal</span>
-                                    ) : (
-                                      <button
-                                        className="btn btn-xs btn-mark-ok"
-                                        onClick={(ev) => { ev.stopPropagation(); openMarkOkModal(undefined, grp.message, system.id, grp.hosts?.[0], grp.program ?? undefined); }}
-                                        title="Mark this event pattern as normal behavior"
-                                      >
-                                        Mark OK
-                                      </button>
-                                    )}
+                                    {!!grp.acknowledged_count && <button className="btn btn-xs btn-outline"
+                                      onClick={ev => { ev.stopPropagation(); void handleAckGroup(grp.group_key, true); }}
+                                      disabled={scoreBlocked}>Reopen ({grp.acknowledged_count})</button>}
+                                    {markOkControl(grp.event_id, grp.message, grp.severity, grp.hosts?.[0], grp.program ?? undefined, grp)}
                                     <button
                                       className="btn btn-xs btn-ack-group"
                                       onClick={(ev) => { ev.stopPropagation(); handleAckGroup(grp.group_key); }}
-                                      disabled={ackingGroupKeys.current.has(grp.group_key)}
-                                      title="Acknowledge this event group — removes from score calculation"
+                                      disabled={scoreBlocked}
+                                      title="Exclude this group from score calculation"
                                     >
-                                      {ackingGroupKeys.current.has(grp.group_key) ? '…' : 'Ack'}
+                                      Ack
                                     </button>
                                     <button
                                       className={`btn btn-xs ${copiedId === grp.group_key ? 'btn-success-outline' : 'btn-outline'}`}
@@ -1181,16 +1440,17 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                           </tr>
 
                           {/* Expanded detail rows */}
-                          {isExpanded && (
-                            expandedGroupLoading ? (
-                              <tr className="criterion-detail-loading-row">
-                                <td colSpan={hasPermission(currentUser ?? null, 'events:acknowledge') ? 9 : 8}>
-                                  <div className="settings-loading"><div className="spinner" /> Loading events…</div>
-                                </td>
-                              </tr>
-                            ) : (
-                              expandedGroupEvents.map((ev, idx) => (
-                                <tr key={`${ev.event_id}-${idx}`} className="criterion-event-row criterion-detail-row">
+                          {isExpanded && hasMultiple && criterion && (
+                            <GroupEvents
+                              key={JSON.stringify([query, revision, grp.event_id, grp.score, grp.occurrence_count,
+                                grp.first_seen, grp.last_seen, grp.acknowledged_count, grp.acknowledged])}
+                              systemId={system.id} criterion={criterion} group={grp}
+                              showAcknowledged={showAcknowledged} windowId={windowId}
+                              columns={hasPermission(currentUser ?? null, 'events:acknowledge') ? 9 : 8}
+                              sessionCurrent={sessionCurrent} onAuthError={onAuthError}
+                              onRefresh={() => { setCriterionLoading(true); refreshGroups(n => n + 1); }}
+                              renderRow={ev => (
+                                <tr key={ev.event_id} className="criterion-event-row criterion-detail-row">
                                   <td></td>
                                   <td className="criterion-score-cell">
                                     <span className="criterion-score-badge" style={{ color: scoreColorFromValue(Number(ev.score) || 0) }}>
@@ -1199,33 +1459,21 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                                   </td>
                                   <td></td>
                                   <td>
-                                    {ev.severity && (
-                                      <span className={`severity-badge ${ev.severity.toLowerCase()}`}>{ev.severity}</span>
-                                    )}
+                                    <EventSeverity value={ev.severity} />
                                   </td>
                                   <td style={{ whiteSpace: 'nowrap' }}>{safeDate(ev.timestamp)}</td>
                                   <td>{ev.host ?? '—'}</td>
                                   <td>{ev.program ?? '—'}</td>
                                   <td
                                     className="criterion-message-cell criterion-message-clickable"
-                                    onClick={() => openEventDetail(ev.event_id)}
+                                    onClick={() => openEventDetail(ev)}
                                     title="Click to view full event details"
                                   >
                                     {truncateMsg(ev.message)}
                                   </td>
                                   {hasPermission(currentUser ?? null, 'events:acknowledge') && (
                                     <td className="criterion-actions-cell">
-                                      {isNormalBehavior(ev.message, ev.host ?? undefined, ev.program ?? undefined) ? (
-                                        <span className="mark-ok-done" title="Already marked as normal behavior">✓ Normal</span>
-                                      ) : (
-                                        <button
-                                          className="btn btn-xs btn-mark-ok"
-                                          onClick={() => openMarkOkModal(ev.event_id, ev.message, system.id, ev.host ?? undefined, ev.program ?? undefined)}
-                                          title="Mark this event pattern as normal behavior"
-                                        >
-                                          Mark OK
-                                        </button>
-                                      )}
+                                      {markOkControl(ev.event_id, ev.message, ev.severity, ev.host ?? undefined, ev.program ?? undefined)}
                                       <button
                                         className={`btn btn-xs ${copiedId === ev.event_id ? 'btn-success-outline' : 'btn-outline'}`}
                                         onClick={() => copyToClipboard(scoreRecordToText(ev), ev.event_id)}
@@ -1236,8 +1484,8 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                                     </td>
                                   )}
                                 </tr>
-                              ))
-                            )
+                              )}
+                            />
                           )}
                         </Fragment>
                       );
@@ -1258,116 +1506,127 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
         );
       })()}
 
-      {error && <div className="error-msg" role="alert">{error}</div>}
-      {loading && (
-        <div className="loading" aria-live="polite">
-          <div className="spinner" />
-          Loading…
+      <div className="meta-summary">
+        <div className="meta-summary-header">
+          <h4>Scheduled analysis</h4>
         </div>
-      )}
-
-      {/* ── Meta summary ── */}
-      {!loading && (
-        <div className="meta-summary">
-          <div className="meta-summary-header">
-            <span className="meta-summary-icon">&#x1F9E0;</span>
-            <h4>Meta Analysis Summary</h4>
-            {hasPermission(currentUser ?? null, 'events:acknowledge') && (
-              <button
-                className="btn btn-xs btn-primary"
-                style={{ marginLeft: 'auto' }}
-                onClick={handleReEvaluate}
-                disabled={reEvalLoading}
-                title="Re-run AI meta-analysis on recent events (excludes events marked as normal behavior)"
-              >
-                {reEvalLoading ? 'Analyzing…' : 'Re-evaluate'}
-              </button>
-            )}
+        {system.latest_window && (
+          <p className="assessment-note">{safeDate(system.latest_window.from)} – {safeDate(system.latest_window.to)}</p>
+        )}
+        {scoresStale ? (
+          <div className="meta-summary-body" role="status">Waiting for the latest assessment status.</div>
+        ) : system.latest_window?.id && (system.score_status === 'ready' || system.score_status === 'no_data') ? (
+          <WindowSummary key={system.id + '/' + system.latest_window.id + '/' + system.score_status} systemId={system.id}
+            noData={system.score_status === 'no_data'} sessionCurrent={sessionCurrent}
+            canReadEvidence={system.event_source === 'postgresql' && hasPermission(currentUser ?? null, 'events:view')}
+            windowId={system.latest_window.id} onAuthError={onAuthError} />
+        ) : (
+          <div className="meta-summary-body">
+            {system.event_only
+              ? 'No eligible events were available at analysis time. Run AI report to review currently active events.'
+              : system.score_status === 'pending' || system.score_status === 'provisional'
+              ? 'Analysis is pending for this window.'
+              : NO_ASSESSMENT}
           </div>
-          {reEvalMsg && (
-            <div className={`reeval-msg${reEvalMsg.startsWith('Error') ? ' reeval-error' : ''}`}>
-              {reEvalMsg}
-            </div>
+        )}
+      </div>
+
+      {manualReport?.window_id && (
+        <details id="manual-report" className="meta-summary" open key={manualReport.window_id}>
+          <summary style={{ cursor: 'pointer' }}>
+            <strong>{manual.previous ? 'Previous manual report' : 'Manual report'}</strong>
+            {manualReport.event_count != null && ` · ${manualReport.event_count.toLocaleString()} assessed`}
+            {skipped != null && Number.isSafeInteger(skipped) && skipped > 0 &&
+              ` · ${skipped.toLocaleString()} unassessed (Mark as OK)`}
+          </summary>
+          <p className="assessment-note">{manualReport.window_from && manualReport.window_to
+            ? safeDate(manualReport.window_from) + ' – ' + safeDate(manualReport.window_to) + ' · ' : ''}
+            Scheduled scores are unchanged.</p>
+          {manualReport.summary ? <div className="meta-summary-body">{manualReport.summary}</div>
+            : <WindowSummary systemId={system.id} windowId={manualReport.window_id} canReadEvidence={false}
+                sessionCurrent={sessionCurrent} onAuthError={onAuthError} />}
+          {system.event_source === 'postgresql' && hasPermission(currentUser ?? null, 'events:view') &&
+            <WindowEvidence systemId={system.id} windowId={manualReport.window_id} onAuthError={onAuthError} />}
+          {manualReport.scores && Object.keys(manualReport.scores).length > 0 && (
+            <table className="criterion-events-table" aria-label="Manual report scores">
+              <thead><tr><th>Criterion</th><th>Effective</th><th>Meta</th><th>Max event</th></tr></thead>
+              <tbody>
+                {CRITERIA.map(({ slug, name }) => {
+                  const row = manualReport.scores?.[slug];
+                  return <tr key={slug}>
+                    <td>{name}</td>
+                    {(['effective', 'meta', 'max_event'] as const).map(field => (
+                      <td key={field}>{row && Number.isFinite(row[field]) ? Math.round(row[field] * 100) + '%' : '—'}</td>
+                    ))}
+                  </tr>;
+                })}
+              </tbody>
+            </table>
           )}
-          {meta ? (
-            <>
-              <div className="meta-summary-body">
-                {meta.summary}
-              </div>
-              {typeof meta.analysis_confidence === 'number' && (
-                <div className="meta-summary-confidence">
-                  <strong>Analysis confidence:</strong> {Math.round(meta.analysis_confidence * 100)}%
-                </div>
-              )}
-              {meta.recommended_action && (
-                <div className="meta-summary-recommendation">
-                  <strong>Recommended:</strong> {meta.recommended_action}
-                </div>
-              )}
-            </>
-          ) : (
-            <div className="meta-summary-body" style={{ opacity: 0.6, fontStyle: 'italic' }}>
-              No AI analysis available yet. Click &ldquo;Re-evaluate&rdquo; to run the initial analysis.
-            </div>
-          )}
-        </div>
+        </details>
       )}
 
       {/* ── Persistent Findings panel ── */}
-      {!loading && (
         <div className="findings-panel" ref={findingsPanelRef}>
           <div className="findings-panel-header">
             <h4>AI Findings</h4>
             <div className="findings-tabs">
               <button
                 className={`findings-tab${findingsTab === 'open' ? ' active' : ''}`}
-                onClick={() => setFindingsTab('open')}
+                disabled={ackingId !== null || batchFindingAck}
+                onClick={() => selectFindingsTab('open')}
               >
                 Open{openFindings.length > 0 && <span className="findings-tab-count">{openFindings.length}</span>}
               </button>
               <button
                 className={`findings-tab${findingsTab === 'acknowledged' ? ' active' : ''}`}
-                onClick={() => setFindingsTab('acknowledged')}
+                disabled={ackingId !== null || batchFindingAck}
+                onClick={() => selectFindingsTab('acknowledged')}
               >
                 Ack&apos;d{ackedFindings.length > 0 && <span className="findings-tab-count">{ackedFindings.length}</span>}
               </button>
               <button
                 className={`findings-tab${findingsTab === 'resolved' ? ' active' : ''}`}
-                onClick={() => setFindingsTab('resolved')}
+                disabled={ackingId !== null || batchFindingAck}
+                onClick={() => selectFindingsTab('resolved')}
               >
                 Resolved{resolvedFindings.length > 0 && <span className="findings-tab-count">{resolvedFindings.length}</span>}
               </button>
             </div>
-            {findingsTab === 'open' && openFindings.length > 0 && hasPermission(currentUser ?? null, 'events:acknowledge') && (
+            {!findingsError && findingsTab === 'open' && openFindings.length > 0 && hasPermission(currentUser ?? null, 'events:acknowledge') && (
               <button
                 className="btn btn-xs btn-ack"
-                onClick={handleAckAllFindings}
-                disabled={bulkAcking || ackingId !== null}
-                title="Acknowledge all open findings"
+                onClick={() => void changeFindings(openFindings, false, true)}
+                disabled={batchFindingAck || ackingId !== null || findingsLoading}
+                title="Acknowledge displayed open findings"
               >
-                {bulkAcking ? '...' : 'Ack All'}
+                {batchFindingAck ? '...' : openFindings.length >= FINDINGS_LIMIT ? 'Ack shown' : 'Ack All'}
               </button>
             )}
-            <button className="btn btn-xs btn-outline" onClick={loadFindings} title="Refresh findings">
+            <button className="btn btn-xs btn-outline" disabled={ackingId !== null || batchFindingAck}
+              onClick={loadFindings} title="Refresh findings">
               ↻ Refresh
             </button>
           </div>
 
+          {findingsError && <div className="error-msg" role="alert">{findingsError}</div>}
+          {findingNotice && <div role="status">{findingNotice}</div>}
+          {!findingsError && displayedFindings.length >= FINDINGS_LIMIT && (
+            <p className="assessment-note">Showing the latest {FINDINGS_LIMIT} findings in this tab. Older findings may exist.</p>
+          )}
           {findingsLoading && (
             <div className="settings-loading"><div className="spinner" /> Loading findings…</div>
           )}
 
-          {displayedFindings.length === 0 && !findingsLoading && (
+          {!findingsError && displayedFindings.length === 0 && !findingsLoading && (
             <div className="findings-empty">
-              {findingsTab === 'open' && (ackedFindings.length > 0
-                ? 'No open findings. All issues have been acknowledged.'
-                : 'No open findings. The AI has not detected any active issues.')}
+              {findingsTab === 'open' && 'No open findings for this system.'}
               {findingsTab === 'acknowledged' && 'No acknowledged findings.'}
               {findingsTab === 'resolved' && 'No resolved findings yet.'}
             </div>
           )}
 
-          {displayedFindings.length > 0 && (
+          {!findingsError && displayedFindings.length > 0 && (
             <div className="findings-list-new">
               {displayedFindings.map((f) => {
                 const occurrences = Number(f.occurrence_count) || 1;
@@ -1430,65 +1689,53 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                     )}
                     {/* Resolution evidence for resolved findings — with clickable event links */}
                     {f.status === 'resolved' && f.resolution_evidence && (() => {
-                      let evidence: { text?: string; event_ids?: string[] } | null = null;
+                      let evidence: ResolutionEvidence;
                       try {
                         evidence = typeof f.resolution_evidence === 'string'
-                          ? JSON.parse(f.resolution_evidence)
-                          : f.resolution_evidence as { text?: string; event_ids?: string[] };
-                      } catch { /* legacy plain-text evidence */ }
-
-                      if (evidence && typeof evidence === 'object' && evidence.text) {
+                          ? JSON.parse(f.resolution_evidence) : f.resolution_evidence;
+                      } catch {
+                        return <p className="finding-resolution-evidence">Resolution: {String(f.resolution_evidence)}</p>;
+                      }
+                      if (!evidence || typeof evidence.text !== 'string' || !evidence.text) {
+                        return <p className="finding-resolution-evidence">Resolution details unavailable.</p>;
+                      }
+                      const showLinks = (refs: string[] | undefined, extra: boolean) => {
+                        if (!hasPermission(currentUser ?? null, 'events:view') || !Array.isArray(refs)) return null;
+                        const ids = [...new Set(refs.filter(id => typeof id === 'string' && id.length > 0))].slice(0, 20);
+                        if (!ids.length) return null;
                         return (
-                          <div className="finding-resolution-evidence" title="Evidence for resolution">
-                            <strong>Resolution:</strong> {evidence.text}
-                            {evidence.event_ids && evidence.event_ids.length > 0 && (
-                              <div className="resolution-event-links">
-                                <span className="resolution-links-label">Proof events:</span>
-                                {evidence.event_ids.map((eid, idx) => (
-                                  <button
-                                    key={eid}
-                                    className="resolution-event-link"
-                                    title={`View event ${eid}`}
-                                    onClick={(ev) => {
-                                      ev.stopPropagation();
-                                      setProofEventLoading(true);
-                                      setProofEvent(null);
-                                      fetchSystemEvents(system.id, { event_ids: [eid], limit: 1 })
-                                        .then((evts) => {
-                                          if (evts.length > 0) {
-                                            setProofEvent(evts[0]);
-                                          } else {
-                                            setProofEvent({ id: eid, system_id: system.id, timestamp: '', message: '(Event not found — it may have been deleted by retention.)' } as LogEvent);
-                                          }
-                                        })
-                                        .catch(() => {
-                                          setProofEvent({ id: eid, system_id: system.id, timestamp: '', message: '(Failed to load event.)' } as LogEvent);
-                                        })
-                                        .finally(() => setProofEventLoading(false));
-                                    }}
-                                  >
-                                    Event #{idx + 1}
-                                  </button>
-                                ))}
-                              </div>
-                            )}
+                          <div className="resolution-event-links">
+                            <span className="resolution-links-label">{extra ? 'Additional evidence:' : 'Proof events:'}</span>
+                            {ids.map((eid, idx) => (
+                              <button
+                                key={eid}
+                                className="resolution-event-link"
+                                title={`View ${extra ? 'corroborating ' : ''}event ${eid}`}
+                                onClick={ev => {
+                                  ev.stopPropagation();
+                                  void openProof(f, evidence, eid);
+                                }}
+                              >
+                                {extra ? 'Corroborating event' : 'Event'} #{idx + 1}
+                              </button>
+                            ))}
                           </div>
                         );
-                      }
-
-                      // Fallback for legacy plain-text evidence
+                      };
                       return (
-                        <p className="finding-resolution-evidence" title="Evidence for resolution">
-                          Resolution: {String(f.resolution_evidence)}
-                        </p>
+                        <div className="finding-resolution-evidence" title="Evidence for resolution">
+                          <strong>Resolution:</strong> {evidence.text}
+                          {showLinks(evidence.event_ids, false)}
+                          {showLinks(evidence.corroborating_event_ids, true)}
+                        </div>
                       );
                     })()}
                     <div className="finding-card-actions">
                       {f.status === 'open' && hasPermission(currentUser ?? null, 'events:acknowledge') && (
                         <button
                           className="btn btn-xs btn-ack"
-                          onClick={() => handleAcknowledge(f.id)}
-                          disabled={ackingId === f.id}
+                          onClick={() => void changeFindings([f])}
+                          disabled={ackingId !== null || batchFindingAck}
                         >
                           {ackingId === f.id ? 'Acknowledging…' : '✓ Acknowledge'}
                         </button>
@@ -1501,8 +1748,8 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                           {hasPermission(currentUser ?? null, 'events:acknowledge') && (
                             <button
                               className="btn btn-xs btn-outline"
-                              onClick={() => handleReopen(f.id)}
-                              disabled={ackingId === f.id}
+                              onClick={() => void changeFindings([f], true)}
+                              disabled={ackingId !== null || batchFindingAck}
                             >
                               Reopen
                             </button>
@@ -1515,41 +1762,28 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                         </span>
                       )}
                       {/* Show Events button — available on all finding statuses when key_event_ids exist */}
-                      {f.key_event_ids && f.key_event_ids.length > 0 && (
+                      {f.system_id === system.id && Array.isArray(f.key_event_ids) && f.key_event_ids.length > 0 && (
                         <button
                           className={`btn btn-xs btn-outline${findingProofShown === f.id ? ' btn-active' : ''}`}
-                          onClick={() => handleShowFindingEvents(f.id, f.key_event_ids!)}
-                          disabled={findingProofLoading === f.id}
+                          onClick={() => setFindingProofShown(prev => prev === f.id ? null : f.id)}
+                          aria-expanded={findingProofShown === f.id}
                           title={findingProofShown === f.id ? 'Hide source events' : 'Show the source events that contributed to this finding'}
                         >
-                          {findingProofLoading === f.id ? 'Loading\u2026' : findingProofShown === f.id ? 'Hide Events' : `Show Events (${f.key_event_ids.length})`}
+                          {findingProofShown === f.id ? 'Hide Events' : `Show Events (${f.key_event_ids.length})`}
                         </button>
                       )}
                     </div>
                     {/* Proof events panel — scoped to this finding only */}
-                    {findingProofShown === f.id && findingProofEvents.length > 0 && (
-                      <div className="finding-proof-events">
-                        <div className="finding-proof-events-list">
-                          <h5>Source Events</h5>
-                          {findingProofEvents.map((ev) => (
-                            <div key={ev.id} className="finding-proof-event">
-                              <span className="proof-event-time">{safeDate(ev.timestamp)}</span>
-                              <span className={`severity-badge ${(ev.severity || 'info').toLowerCase()}`}>{ev.severity || 'info'}</span>
-                              <span className="proof-event-host">{ev.host || '\u2014'}</span>
-                              <span className="proof-event-program">{ev.program || '\u2014'}</span>
-                              <span className="proof-event-message">{truncateMsg(ev.message)}</span>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
+                    {findingProofShown === f.id && f.system_id === system.id && Array.isArray(f.key_event_ids) && f.key_event_ids.length ? (
+                      <FindingEvidence key={JSON.stringify([f.meta_result_id, f.key_event_ids])}
+                        systemId={system.id} ids={f.key_event_ids} onAuthError={onAuthError} />
+                    ) : null}
                   </div>
                 );
               })}
             </div>
           )}
         </div>
-      )}
 
       {/* ── Section divider ── */}
       <hr className="drilldown-section-divider" />
@@ -1566,7 +1800,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
       {/* ── Mark as Normal Behavior Modal ── */}
       {/* ── Proof Event Detail Modal ── */}
       {(proofEvent || proofEventLoading) && (
-        <div className="modal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !proofEventLoading) { setProofEvent(null); } }}>
+        <div className="modal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !proofEventLoading) closeProof(); }}>
           <div className="modal-content proof-event-modal" onClick={(ev) => ev.stopPropagation()}>
             <h3>Proof Event</h3>
             {proofEventLoading ? (
@@ -1577,7 +1811,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                   <tbody>
                     <tr><th>ID</th><td><code className="proof-event-id">{proofEvent.id}</code></td></tr>
                     {proofEvent.timestamp && <tr><th>Time</th><td>{safeDate(proofEvent.timestamp)}</td></tr>}
-                    {proofEvent.severity && <tr><th>Severity</th><td><span className={`severity-badge ${proofEvent.severity.toLowerCase()}`}>{proofEvent.severity}</span></td></tr>}
+                    <tr><th>Severity</th><td><EventSeverity value={proofEvent.severity} /></td></tr>
                     {proofEvent.host && <tr><th>Host</th><td>{proofEvent.host}</td></tr>}
                     {proofEvent.source_ip && <tr><th>Source IP</th><td>{proofEvent.source_ip}</td></tr>}
                     {proofEvent.program && <tr><th>Program</th><td>{proofEvent.program}</td></tr>}
@@ -1592,7 +1826,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
               </div>
             ) : null}
             <div className="modal-actions">
-              <button className="btn btn-outline" onClick={() => setProofEvent(null)}>Close</button>
+              <button className="btn btn-outline" onClick={closeProof}>Close</button>
             </div>
           </div>
         </div>
@@ -1600,7 +1834,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
 
       {/* ── Event Detail Modal (from criterion drill-down) ── */}
       {(detailEvent || detailEventLoading || detailEventNotFound) && (
-        <div className="modal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !detailEventLoading) { setDetailEvent(null); setDetailEventNotFound(false); } }}>
+        <div className="modal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !detailEventLoading) closeDetail(); }}>
           <div className="modal-content event-detail-modal" onClick={(ev) => ev.stopPropagation()}>
             <h3>Event Details</h3>
             {detailEventLoading ? (
@@ -1611,7 +1845,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                   <tbody>
                     <tr><th>ID</th><td><code className="proof-event-id">{detailEvent.id}</code></td></tr>
                     {detailEvent.timestamp && <tr><th>Time</th><td>{safeDate(detailEvent.timestamp)}</td></tr>}
-                    {detailEvent.severity && <tr><th>Severity</th><td><span className={`severity-badge ${detailEvent.severity.toLowerCase()}`}>{detailEvent.severity}</span></td></tr>}
+                    <tr><th>Severity</th><td><EventSeverity value={detailEvent.severity} /></td></tr>
                     {detailEvent.host && <tr><th>Host</th><td>{detailEvent.host}</td></tr>}
                     {detailEvent.source_ip && <tr><th>Source IP</th><td>{detailEvent.source_ip}</td></tr>}
                     {detailEvent.program && <tr><th>Program</th><td>{detailEvent.program}</td></tr>}
@@ -1624,7 +1858,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                 </div>
               </div>
             ) : (
-              <p className="text-secondary">Event not found.</p>
+              <p className="text-secondary">Could not verify this event for the selected system.</p>
             )}
             <div className="modal-actions">
               {detailEvent && (
@@ -1636,28 +1870,32 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                   {copiedId === `detail-${detailEvent.id}` ? 'Copied!' : 'Copy Event'}
                 </button>
               )}
-              <button className="btn btn-outline" onClick={() => { setDetailEvent(null); setDetailEventNotFound(false); }}>Close</button>
+              <button className="btn btn-outline" onClick={closeDetail}>Close</button>
             </div>
           </div>
         </div>
       )}
 
       {markOkModal && (
-        <div className="modal-overlay" onMouseDown={(e) => { if (e.target === e.currentTarget && !markOkLoading) setMarkOkModal(null); }}>
+        <dialog ref={markDialog} className="modal-overlay mark-ok-overlay" aria-labelledby="mark-ok-title"
+          onCancel={e => { e.preventDefault(); closeMarkOk(); }}
+          onMouseDown={e => { markBackdrop.current = e.target === e.currentTarget; }}
+          onClick={e => { if (markBackdrop.current && e.target === e.currentTarget) closeMarkOk(); }}>
           <div className="modal-content mark-ok-modal" onClick={(ev) => ev.stopPropagation()}>
-            <h3>Mark as Normal Behavior</h3>
-            <p className="mark-ok-description">
-              Future events matching these patterns will be treated as normal behavior
-              and excluded from AI scoring and analysis.
+            <h3 id="mark-ok-title">Mark as Normal Behavior</h3>
+            <p id="mark-ok-scope" className="mark-ok-description" style={{ overflowWrap: 'anywhere' }}>
+              Exclude matches on <strong>{system.name}</strong> from AI scoring and analysis.
+              Matching ignores case and the separate <strong>severity</strong> field.
+              Even a critical event with the same text can match. Turning the rule off will not score events already skipped.
             </p>
 
             <div className="mark-ok-original">
-              <label>Original message:</label>
+              <label>Original message · <EventSeverity value={markOkModal.severity} /></label>
               <pre className="mark-ok-message">{markOkModal.message}</pre>
             </div>
 
             {markOkLoading && !markOkPreview && (
-              <div className="settings-loading"><div className="spinner" /> Generating pattern…</div>
+              <div className="settings-loading" role="status"><div className="spinner" /> Generating pattern…</div>
             )}
 
             {markOkPreview && (
@@ -1668,10 +1906,11 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                 <textarea
                   id="mark-ok-pattern-input"
                   className="mark-ok-pattern-input"
+                  aria-describedby="mark-ok-scope mark-ok-match"
                   value={markOkPattern}
                   onChange={(ev) => setMarkOkPattern(ev.target.value)}
                   rows={3}
-                  disabled={markOkLoading}
+                  disabled={markOkLoading || !!markOkSuccess}
                 />
 
                 <div className="mark-ok-filter-row">
@@ -1683,7 +1922,7 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                       className="mark-ok-filter-input"
                       value={markOkHostPattern}
                       onChange={(ev) => setMarkOkHostPattern(ev.target.value)}
-                      disabled={markOkLoading}
+                      disabled={markOkLoading || !!markOkSuccess}
                       placeholder="e.g. ^myserver$"
                     />
                   </div>
@@ -1695,19 +1934,40 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                       className="mark-ok-filter-input"
                       value={markOkProgramPattern}
                       onChange={(ev) => setMarkOkProgramPattern(ev.target.value)}
-                      disabled={markOkLoading}
+                      disabled={markOkLoading || !!markOkSuccess}
                       placeholder="e.g. ^postgres$"
                     />
                   </div>
                 </div>
 
+                <p id="mark-ok-match" className="mark-ok-hint" role="status">
+                  <span style={{ color: draftCheck.invalid || draftCheck.unsafe || draftCheck.mismatch ? 'var(--yellow)' : undefined }}>
+                    {checkLabel(draftCheck)}
+                  </span><br />
+                  {isLiteralRule(markOkPattern) ? (draftBlocked ? 'Literal message' : 'Exact message') : (
+                    <strong style={{ color: 'var(--yellow)' }}>Regex may match other messages and hide failures</strong>
+                  )} · {!markOkHostPattern.trim() ? 'All hosts' : isLiteralRule(markOkHostPattern) ? (draftBlocked ? 'Literal host' : 'Exact host') : 'Host regex'} ·{' '}
+                  {!markOkProgramPattern.trim() ? 'All programs' : isLiteralRule(markOkProgramPattern) ? (draftBlocked ? 'Literal program' : 'Exact program') : 'Program regex'}
+                </p>
+                {!markOkLoading && !markOkSuccess && canMarkOk && (
+                  <RuleImpact errorCount={impactErrors}
+                    context={[query, markOkModal.eventId, system.event_source, revision]}
+                    scope={system.name} sessionCurrent={sessionCurrent} onAuthError={onAuthError}
+                    disabled={!!draftCheck.pending || !!draftCheck.invalid}
+                    mask={{
+                      system_id: system.id, pattern: markOkPattern,
+                      host_pattern: markOkHostPattern.trim() ? markOkHostPattern : null,
+                      program_pattern: markOkProgramPattern.trim() ? markOkProgramPattern : null,
+                    }}
+                  />
+                )}
                 <details className="mark-ok-regex-ref">
                   <summary>Regex quick reference</summary>
                   <table className="regex-ref-table">
                     <tbody>
-                      <tr><td><code>{'.*'}</code></td><td>any text (including empty)</td></tr>
-                      <tr><td><code>{'.+'}</code></td><td>any text (at least one character)</td></tr>
-                      <tr><td><code>{'[^ ]+'}</code></td><td>any non-space word</td></tr>
+                      <tr><td><code>{'.*'}</code></td><td>zero or more characters</td></tr>
+                      <tr><td><code>{'.+'}</code></td><td>one or more characters</td></tr>
+                      <tr><td><code>{'[^ ]+'}</code></td><td>one or more characters except spaces</td></tr>
                       <tr><td><code>{'[0-9]+'}</code></td><td>one or more digits</td></tr>
                       <tr><td><code>{'[0-9a-f]+'}</code></td><td>hex value</td></tr>
                       <tr><td><code>{'[a-zA-Z]+'}</code></td><td>one or more letters</td></tr>
@@ -1718,9 +1978,9 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
                     </tbody>
                   </table>
                   <p className="mark-ok-hint" style={{ marginTop: '0.3rem' }}>
-                    The auto-generated pattern replaces variable data (IPs, numbers, IDs)
-                    with simple placeholders. You can edit the pattern before saving.
-                    Leave host/program empty to match all.
+                    New suggestions keep the full message, including numbers, IPs and IDs.
+                    Editing a regex can widen its scope. Existing rules stay unchanged.
+                    For a line break use <code>{'\\n'}</code>. A dot can match line breaks in PostgreSQL but skip them in this view.
                   </p>
                 </details>
               </div>
@@ -1732,21 +1992,21 @@ export function DrillDown({ system, onBack, onAuthError, currentUser, onRefreshS
             <div className="mark-ok-actions">
               <button
                 className="btn btn-outline"
-                onClick={() => setMarkOkModal(null)}
-                disabled={markOkLoading}
+                onClick={closeMarkOk}
+                disabled={markOkLoading && !!markOkPreview}
               >
-                Cancel
+                {markOkSuccess ? 'Close' : 'Cancel'}
               </button>
               <button
                 className="btn btn-primary"
                 onClick={handleMarkOkConfirm}
-                disabled={markOkLoading || !markOkPattern.trim() || !!markOkSuccess}
+                disabled={draftBlocked || scoreBlocked || markOkLoading || !markOkPreview || !markOkPattern.trim() || !!markOkSuccess}
               >
-                {markOkLoading ? 'Saving…' : 'Confirm — Mark as Normal'}
+                {markOkLoading && markOkPreview ? 'Saving…' : 'Confirm — Mark as Normal'}
               </button>
             </div>
           </div>
-        </div>
+        </dialog>
       )}
     </div>
   );

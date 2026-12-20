@@ -279,7 +279,7 @@
     <div class="feature-card">
       <div class="feature-icon">&#129302;</div>
       <h3>6-Criteria AI Scoring</h3>
-      <p>Every event is evaluated by an LLM across IT Security, Performance, Failure Prediction, Anomaly Detection, Compliance, and Operational Risk. Each criterion uses a dedicated, tunable prompt.</p>
+      <p>Eligible events are assessed using local evidence, cached decisions or AI across IT Security, Performance, Failure Prediction, Anomaly Detection, Compliance, and Operational Risk. Each criterion uses a dedicated, tunable prompt.</p>
     </div>
     <div class="feature-card">
       <div class="feature-icon">&#127919;</div>
@@ -369,7 +369,7 @@
     <span class="cmd">docker compose --profile db up -d --build</span><br>
     <br>
     <span class="comment"># Get your login credentials</span><br>
-    <span class="cmd">docker compose exec backend sh -lc "cat /app/bootstrap-secrets.txt"</span><br>
+    <span class="cmd">docker compose exec backend sh -lc "cat /app/data/bootstrap-secrets.txt"</span><br>
     <br>
     <span class="comment"># Open http://localhost:8070 and configure your LLM in Settings</span>
   </div>

@@ -2,6 +2,7 @@ import type { Knex } from 'knex';
 import type { NormalizedEvent, LogSource, LogSourceSelector } from '../../types/index.js';
 import { localTimestamp } from '../../config/index.js';
 import { logger } from '../../config/logger.js';
+import { matchesSourceValue } from './selectorValue.js';
 import { getParseProfile } from './parseProfiles.js';
 import type { MultilineSourceHint } from './multiline.js';
 
@@ -22,6 +23,28 @@ export function invalidateSourceCache(): void {
   _generation++;
 }
 
+// Old installations could retain local selectors on an Elasticsearch system.
+// Keep those rules visible for repair, but use the same eligible set for
+// ingestion, multiline hints and Discovery. This runs on cache load, not per row.
+export function localSourceRules(db: Knex) {
+  return db('log_sources').join('monitored_systems as owner','owner.id','log_sources.system_id')
+    .where('owner.event_source','postgresql');
+}
+
+// Partitioned events have no source FK. One query per batch checks distinct
+// owners. Never accept a subset when a source is missing or being deleted.
+export async function lockBatchSources(trx: Knex.Transaction,
+  rows: ReadonlyArray<{log_source_id:string; system_id:string}>): Promise<boolean> {
+  const owners = new Map<string, string>();
+  for (const row of rows) {
+    if (owners.has(row.log_source_id) && owners.get(row.log_source_id) !== row.system_id) return false;
+    owners.set(row.log_source_id, row.system_id);
+  }
+  const sources = await trx('log_sources').whereIn('id', [...owners.keys()])
+    .orderBy('id').select('id', 'system_id').forKeyShare().skipLocked();
+  return sources.length === owners.size && sources.every(s => owners.get(s.id) === s.system_id);
+}
+
 async function loadSources(db: Knex): Promise<LogSource[]> {
   if (_cachedSources) return _cachedSources;
 
@@ -31,7 +54,7 @@ async function loadSources(db: Knex): Promise<LogSource[]> {
   const gen = _generation;
 
   const promise = (async () => {
-    const rows = await db('log_sources').orderBy('priority', 'asc').select('*');
+    const rows = await localSourceRules(db).orderBy('priority', 'asc').orderBy('log_sources.id').select('log_sources.*');
     const sources = rows.map((r: any) => {
       let selector: LogSourceSelector | LogSourceSelector[] = {};
       try {
@@ -45,13 +68,10 @@ async function loadSources(db: Knex): Promise<LogSource[]> {
       return { ...r, selector };
     });
 
-    // Only write to cache if generation hasn't changed during our load.
-    // If invalidateSourceCache() was called while we were loading, our data
-    // is potentially stale — discard it and let the next caller retry.
-    if (_generation === gen) {
-      _cachedSources = sources;
-    }
-
+    // A commit may have invalidated the selector list while the query ran.
+    // Existing waiters need the fresh result too, including multiline hints.
+    if (_generation !== gen) return loadSources(db);
+    _cachedSources = sources;
     return sources;
   })().finally(() => {
     // Only clear if this is still the current in-flight promise
@@ -105,21 +125,23 @@ export async function matchSource(
 
 /**
  * Source hints used by multiline pre-processing.
- * Only sources with a valid parse profile are returned.
+ * The first match wins, including rules without a profile.
  */
 export async function getSourceHints(db: Knex): Promise<MultilineSourceHint[]> {
   const sources = await loadSources(db);
   const hints: MultilineSourceHint[] = [];
 
   for (const source of sources) {
-    if (!source.parse_profile || typeof source.parse_profile !== 'string') continue;
-    const profile = getParseProfile(source.parse_profile);
-    if (!profile) continue;
+    const profile = source.parse_profile ? getParseProfile(source.parse_profile) : undefined;
+    if (!profile) {
+      hints.push({source_id:source.id,selector:source.selector,parse_profile:null,multiline_mode:'generic'});
+      continue;
+    }
 
     const hint: MultilineSourceHint = {
       source_id: source.id,
       selector: source.selector,
-      parse_profile: source.parse_profile,
+      parse_profile: profile.id,
       multiline_mode: profile.multiline.mode,
     };
 
@@ -127,8 +149,8 @@ export async function getSourceHints(db: Knex): Promise<MultilineSourceHint[]> {
       try {
         hint.multiline_start_re = new RegExp(profile.multiline.startPattern);
       } catch {
-        // Static profile validation guard: ignore invalid start regex.
-        continue;
+        // A broken pattern must not promote a lower priority rule.
+        hint.multiline_mode = 'none';
       }
     }
 
@@ -150,7 +172,7 @@ function isCatchAllSelector(selector: LogSourceSelector | LogSourceSelector[]): 
   });
 }
 
-function matchesSelector(event: NormalizedEvent, selector: LogSourceSelector | LogSourceSelector[]): boolean {
+export function matchesSelector(event: NormalizedEvent, selector: LogSourceSelector | LogSourceSelector[]): boolean {
   if (Array.isArray(selector)) {
     if (selector.length === 0) return false;
     return selector.some(group => matchesSingleGroup(event, group));
@@ -177,14 +199,7 @@ function matchesSingleGroup(event: NormalizedEvent, group: LogSourceSelector): b
       return false;
     }
 
-    const ev = String(eventValue);
-
-    try {
-      const regex = new RegExp(String(pattern), 'i');
-      if (!regex.test(ev)) return false;
-    } catch {
-      if (ev.toLowerCase() !== String(pattern).toLowerCase()) return false;
-    }
+    if (!matchesSourceValue(key, String(pattern), eventValue)) return false;
   }
 
   return true;

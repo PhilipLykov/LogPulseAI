@@ -5,6 +5,7 @@ import { requireAuth } from '../../middleware/auth.js';
 import { PERMISSIONS } from '../../middleware/permissions.js';
 import { localTimestamp } from '../../config/index.js';
 import { sendNotification, type AlertPayload } from './channels.js';
+import { resetTelegramRecipient } from './evaluator.js';
 import { writeAuditLog, getActorName } from '../../middleware/audit.js';
 import {
   computeNextRunAt,
@@ -78,9 +79,6 @@ export async function registerAlertingRoutes(app: FastifyInstance): Promise<void
     { preHandler: requireAuth(PERMISSIONS.NOTIFICATIONS_MANAGE) },
     async (request, reply) => {
       const { id } = request.params;
-      const existing = await db('notification_channels').where({ id }).first();
-      if (!existing) return reply.code(404).send({ error: 'Channel not found' });
-
       const { name, config, enabled, scope } = request.body as any;
       const updates: Record<string, any> = { updated_at: new Date().toISOString() };
       if (name !== undefined) updates.name = name;
@@ -88,7 +86,19 @@ export async function registerAlertingRoutes(app: FastifyInstance): Promise<void
       if (enabled !== undefined) updates.enabled = enabled;
       if (scope !== undefined) updates.scope = scope;
 
-      await db('notification_channels').where({ id }).update(updates);
+      const changed = await db.transaction(async trx => {
+        const existing = await trx('notification_channels').where({id}).forUpdate().first();
+        if (!existing) return false;
+        await trx('notification_channels').where({ id }).update(updates);
+        // Also protect installations whose current delivery predates the
+        // recipient marker. Renaming a channel or rotating a token is safe.
+        if (existing.type === 'telegram' && config !== undefined &&
+            existing.config?.chat_id !== config?.chat_id) {
+          await resetTelegramRecipient(trx, id);
+        }
+        return true;
+      });
+      if (!changed) return reply.code(404).send({ error: 'Channel not found' });
 
       await writeAuditLog(db, {
         actor_name: getActorName(request),

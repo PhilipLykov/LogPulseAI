@@ -1,55 +1,37 @@
-import { v4 as uuidv4 } from 'uuid';
 import type { FastifyInstance } from 'fastify';
+import type { Knex } from 'knex';
 import { getDb } from '../../db/index.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { PERMISSIONS } from '../../middleware/permissions.js';
-import { CRITERIA } from '../../types/index.js';
 import { localTimestamp } from '../../config/index.js';
 import { logger } from '../../config/logger.js';
 import { writeAuditLog, getActorName } from '../../middleware/audit.js';
-import { getEventSource, getDefaultEventSource } from '../../services/eventSourceFactory.js';
+import { getEventSource } from '../../services/eventSourceFactory.js';
+import { EVENT_UUID, EXTERNAL_EVENT_ID, verifyEventSelection } from '../events/routes.js';
 import { OpenAiAdapter } from '../llm/adapter.js';
 import { resolveAiConfig } from '../llm/aiConfig.js';
-import { metaAnalyzeWindow } from '../pipeline/metaAnalyze.js';
-import { DEFAULT_W_META } from '../events/recalcScores.js';
+import { systemScores } from '../scores/systemScores.js';
 import { queueEffectiveScoreRecalc } from '../events/recalcQueue.js';
-import { runPerEventScoringJob } from '../pipeline/scoringJob.js';
-import { classifyLlmException, isLlmRequestError } from '../llm/llmErrors.js';
-
-/** In-memory tracker for background re-evaluate jobs. */
-const reEvalJobs = new Map<string, {
-  status: 'processing' | 'done' | 'error';
-  result?: any;
-  error?: string;
-  startedAt: number;
-}>();
-
-/** Clean up completed jobs older than 5 minutes. */
-function cleanupReEvalJobs(): void {
-  const cutoff = Date.now() - 5 * 60 * 1000;
-  for (const [id, job] of reEvalJobs) {
-    if (job.startedAt < cutoff && job.status !== 'processing') {
-      reEvalJobs.delete(id);
-    }
-  }
-}
+import { reserveReport, completeReport, reportOwner, reportStatus, validRequestId } from './manualReport.js';
 
 /**
  * Dashboard-oriented API routes: system overview, drill-down, SSE stream.
  */
 export async function registerDashboardRoutes(app: FastifyInstance): Promise<void> {
   const db = getDb();
-  const eventSource = getDefaultEventSource(db);
+
 
   /** Load the dashboard config from app_config. */
-  async function loadDashboardConfig(): Promise<{
+  async function loadDashboardConfig(reservation?: Knex.Transaction): Promise<{
     score_display_window_days: number;
     reeval_window_days: number;
     reeval_max_events: number;
   }> {
     const DEFAULTS = { score_display_window_days: 7, reeval_window_days: 7, reeval_max_events: 500 };
     try {
-      const row = await db('app_config').where({ key: 'dashboard_config' }).first('value');
+      const query = (reservation ?? db)('app_config').where({ key: 'dashboard_config' });
+      if (reservation) query.forShare();
+      const row = await query.first('value');
       if (!row) return DEFAULTS;
       const raw = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
       if (raw && typeof raw === 'object') {
@@ -66,7 +48,8 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         };
       }
       return DEFAULTS;
-    } catch {
+    } catch (e) {
+      if (reservation) throw e;
       return DEFAULTS;
     }
   }
@@ -78,90 +61,16 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
     async (_request, reply) => {
       const systems = await db('monitored_systems').orderBy('name').select('*');
       const dashCfg = await loadDashboardConfig();
-      const sinceWindow = new Date(Date.now() - dashCfg.score_display_window_days * 24 * 60 * 60 * 1000).toISOString();
+      const end = Date.now();
+      const untilWindow = new Date(end).toISOString();
+      const sinceWindow = new Date(end - dashCfg.score_display_window_days * 24 * 60 * 60 * 1000).toISOString();
 
       // ── Bulk queries (reduce N+1 per-system loops) ──────────
 
-      // 1. Latest window per system (single query)
-      const latestWindows = await db.raw(`
-        SELECT DISTINCT ON (system_id) id, system_id, from_ts, to_ts
-        FROM windows
-        ORDER BY system_id, to_ts DESC
-      `);
-      const windowMap = new Map<string, any>();
-      for (const w of latestWindows.rows ?? []) windowMap.set(w.system_id, w);
-
-      // 2. Effective scores: pick the row with the highest effective_value per
-      //    (system, criterion) so meta_score and max_event_score come from
-      //    the same window, avoiding contradictory component values.
-      const allScoreResult = await db.raw(`
-        SELECT DISTINCT ON (eff.system_id, eff.criterion_id)
-          eff.system_id,
-          eff.criterion_id,
-          eff.effective_value,
-          eff.meta_score,
-          eff.max_event_score
-        FROM effective_scores eff
-        JOIN windows w ON eff.window_id = w.id
-        WHERE w.to_ts >= ?
-        ORDER BY eff.system_id, eff.criterion_id, eff.effective_value DESC
-      `, [sinceWindow]);
-      const allScoreRows = allScoreResult.rows ?? [];
-      const scoreMap = new Map<string, Record<string, { effective: number; meta: number; max_event: number }>>();
-      for (const row of allScoreRows) {
-        const criterion = CRITERIA.find((c) => c.id === row.criterion_id);
-        if (!criterion) continue;
-        let sysScores = scoreMap.get(row.system_id);
-        if (!sysScores) { sysScores = {}; scoreMap.set(row.system_id, sysScores); }
-        sysScores[criterion.slug] = {
-          effective: Number(row.effective_value) || 0,
-          meta: Number(row.meta_score) || 0,
-          max_event: Number(row.max_event_score) || 0,
-        };
-      }
-
-      // 2b. Fallback: for systems with no effective_scores (or all-zero scores), compute live MAX from event_scores
-      const systemsNeedingFallback = systems.filter((s: any) => {
-        const scores = scoreMap.get(s.id);
-        if (!scores) return true;
-        return Object.values(scores).every(
-          (v: any) => (v.effective ?? 0) === 0 && (v.max_event ?? 0) === 0
-        );
-      });
-      if (systemsNeedingFallback.length > 0) {
-        const fallbackIds = systemsNeedingFallback.map((s: any) => s.id);
-        const fallbackRows = await db.raw(
-          `
-            SELECT e.system_id, es.criterion_id, MAX(es.score) as max_score
-            FROM event_scores es
-            JOIN events e ON e.id::text = es.event_id
-            WHERE e.system_id = ANY(?)
-              AND e.timestamp >= ?
-              AND es.score_type = 'event'
-              AND e.acknowledged_at IS NULL
-            GROUP BY e.system_id, es.criterion_id
-          `,
-          [fallbackIds, sinceWindow],
-        );
-        for (const row of fallbackRows.rows ?? []) {
-          const criterion = CRITERIA.find((c: any) => c.id === row.criterion_id);
-          if (!criterion) continue;
-          let sysScores = scoreMap.get(row.system_id);
-          if (!sysScores) {
-            sysScores = {};
-            scoreMap.set(row.system_id, sysScores);
-          }
-          const maxScore = Number(row.max_score) || 0;
-          const existing = sysScores[criterion.slug];
-          if (!existing || (existing.effective === 0 && existing.max_event === 0)) {
-            sysScores[criterion.slug] = {
-              effective: maxScore,
-              meta: existing?.meta ?? 0,
-              max_event: maxScore,
-            };
-          }
-        }
-      }
+      // The card and /scores/systems use the same snapshot for coverage,
+      // event maxima, scheduled assessments and historical peaks.
+      const current = await systemScores(db, sinceWindow, untilWindow);
+      const windowMap = new Map(current.map(s => [s.system_id, s]));
 
       // 3. Source counts per system (single query)
       const sourceCounts = await db('log_sources')
@@ -171,18 +80,22 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
       for (const r of sourceCounts) sourceCountMap.set(r.system_id, r.cnt);
 
       // 4. Event counts (within score display window) per system
-      const pgEventCounts = await db('events')
-        .where('timestamp', '>=', sinceWindow)
-        .groupBy('system_id')
-        .select('system_id', db.raw('COUNT(id)::int as cnt'));
       const eventCountMap = new Map<string, number>();
-      for (const r of pgEventCounts) eventCountMap.set(r.system_id, r.cnt);
+      const localIds = systems.filter(s => s.event_source !== 'elasticsearch').map(s => s.id);
+      if (localIds.length) {
+        // Use the existing (system_id,timestamp) index. Include acknowledged
+        // events and late arrivals, but not events at or beyond this snapshot.
+        const counts = await db('events').whereIn('system_id', localIds)
+          .where('timestamp', '>=', sinceWindow).where('timestamp', '<', untilWindow)
+          .groupBy('system_id').select('system_id', db.raw('COUNT(*) AS cnt'));
+        for (const r of counts) eventCountMap.set(r.system_id, Number(r.cnt));
+      }
 
       // For ES-backed systems, query individually (rare, can't aggregate cross-backend)
       for (const system of systems) {
-        if (system.event_source === 'elasticsearch' && !eventCountMap.has(system.id)) {
+        if (system.event_source === 'elasticsearch') {
           const sysEventSource = getEventSource(system, db);
-          const cnt = await sysEventSource.countSystemEvents(system.id, sinceWindow);
+          const cnt = await sysEventSource.countEventsInTimeRange(system.id, sinceWindow, untilWindow);
           eventCountMap.set(system.id, cnt);
         }
       }
@@ -209,12 +122,20 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
           id: system.id,
           name: system.name,
           description: system.description,
+          event_source: system.event_source,
+          // The operator can read scores and run a report without access to
+          // the administrative AI configuration. Expose just the two periods.
+          score_display_window_days: dashCfg.score_display_window_days,
+          reeval_window_days: dashCfg.reeval_window_days,
           source_count: sourceCountMap.get(system.id) ?? 0,
           event_count: eventCountMap.get(system.id) ?? 0,
           latest_window: latestWindow
-            ? { id: latestWindow.id, from: latestWindow.from_ts, to: latestWindow.to_ts }
+            ? { id: latestWindow.window_id, from: latestWindow.window_from, to: latestWindow.window_to }
             : null,
-          scores: scoreMap.get(system.id) ?? {},
+          scores: latestWindow?.scores ?? {},
+          peak_scores: latestWindow?.peak_scores ?? {},
+          ...(latestWindow?.event_only ? {event_only:true} : {}),
+          score_status: latestWindow?.score_status ?? 'no_data',
           active_findings: findingMap.has(system.id) ? findingMap.get(system.id) : undefined,
           updated_at: system.updated_at,
         };
@@ -249,25 +170,37 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         return items.length > 0 ? items : undefined;
       };
 
-      // Load system to determine event source
-      const system = await db('monitored_systems').where({ id }).first();
-      const sysEventSource = system ? getEventSource(system, db) : eventSource;
-      // Validate event_ids — accept UUIDs (PostgreSQL) and alphanumeric IDs
-      // (Elasticsearch _id). Reject anything with SQL/NoSQL-significant chars.
-      const rawEventIds = parseFilter(request.query.event_ids);
-      const safeIdRegex = /^[0-9a-zA-Z_-]{1,128}$/;
-      const event_ids = rawEventIds?.filter((id) => safeIdRegex.test(id));
+      const system = await db('monitored_systems').whereRaw('id::text = ?', [id]).first();
+      if (!system) return reply.code(404).send({ error: 'System not found.' });
 
-      const events = await sysEventSource.getSystemEvents(id, {
-        from, to, limit,
+      // Never turn an invalid proof reference into an unfiltered recent-events request.
+      const external = system.event_source === 'elasticsearch';
+      const filter = request.query.event_ids;
+      let event_ids: string[] | undefined;
+      if (filter !== undefined) {
+        const ids = typeof filter === 'string' ? filter.split(',').map(s => s.trim()) : [];
+        const valid = external ? EXTERNAL_EVENT_ID : EVENT_UUID;
+        if (!ids.length || ids.length > 500 || ids.some(value => !valid.test(value))) {
+          return reply.code(400).send({ error: 'Invalid event_ids filter.' });
+        }
+        event_ids = [...new Set(external ? ids : ids.map(value => value.toLowerCase()))];
+      }
+      if (external && (!system.es_connection_id || !system.es_config?.index_pattern)) {
+        return reply.code(503).send({ error: 'Event source is not configured.' });
+      }
+      const events = await getEventSource(system, db).getSystemEvents(id, {
+        from, to, limit: event_ids ? Math.min(500, event_ids.length + 1) : limit,
         severity: parseFilter(request.query.severity),
         host: parseFilter(request.query.host),
         program: parseFilter(request.query.program),
         service: parseFilter(request.query.service),
         facility: parseFilter(request.query.facility),
-        event_ids: event_ids?.length ? event_ids : undefined,
+        event_ids,
       });
-      return reply.send(events);
+      if (event_ids && !await verifyEventSelection(db, system, event_ids, events)) {
+        return reply.code(409).send({ error: 'Ambiguous or mismatched event reference.' });
+      }
+      return reply.send(events.slice(0, limit));
     },
   );
 
@@ -281,10 +214,13 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
       let windowId = request.query.window_id;
 
       if (!windowId) {
-        // Get latest window for this system
+        // Same scheduled interval as the dashboard card.
         const latestWindow = await db('windows')
           .where({ system_id: id })
+          .whereNot('trigger', 'manual')
+          .where('to_ts', '<=', db.fn.now())
           .orderBy('to_ts', 'desc')
+          .orderBy('id', 'desc')
           .first();
         windowId = latestWindow?.id;
       }
@@ -293,7 +229,15 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         return reply.code(404).send({ error: 'No windows found for this system' });
       }
 
-      const meta = await db('meta_results').where({ window_id: windowId }).first();
+      const meta = await db('meta_results')
+        .join('windows', 'windows.id', 'meta_results.window_id')
+        .where({ 'windows.system_id': id, 'windows.id': windowId })
+        .first('meta_results.*', 'windows.trigger as window_trigger');
+      if (meta?.window_trigger === 'manual') {
+        const status = await reportStatus(db, reportOwner(request), id, meta.window_id);
+        if (status?.status !== 'done') return reply.code(404).send({ error: 'No meta result for this window' });
+      }
+      if (meta) delete meta.window_trigger;
       if (!meta) {
         return reply.code(404).send({ error: 'No meta result for this window' });
       }
@@ -309,6 +253,53 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         findings: safeJsonParse(meta.findings),
         key_event_ids: meta.key_event_ids ? safeJsonParse(meta.key_event_ids) : null,
       });
+    },
+  );
+
+  // Load on explicit request only. The server chooses the IDs and both
+  // interval boundaries. An empty or invalid reference never widens a query.
+  app.get<{ Params:{id:string}; Querystring:{window_id?:string} }>(
+    '/api/v1/systems/:id/meta/evidence',
+    { preHandler:requireAuth(PERMISSIONS.EVENTS_VIEW) },
+    async (request,reply) => {
+      if (!request.grantedPermissions?.has(PERMISSIONS.DASHBOARD_VIEW)) {
+        return reply.code(403).send({error:'Insufficient permissions'});
+      }
+      const {id}=request.params;
+      const windowId=request.query.window_id;
+      const uuid=EVENT_UUID;
+      if (!uuid.test(id) || typeof windowId!=='string' || !uuid.test(windowId)) {
+        return reply.code(400).send({error:'Invalid system or window'});
+      }
+      const report=await db('windows as w')
+        .join('meta_results as m','m.window_id','w.id')
+        .join('monitored_systems as s','s.id','w.system_id')
+        .where({'w.id':windowId,'w.system_id':id,'s.event_source':'postgresql'})
+        .first('w.trigger','m.key_event_ids',db.raw('w.from_ts::text as lo, w.to_ts::text as hi'));
+      if (!report || (report.trigger==='manual' &&
+          (await reportStatus(db,reportOwner(request),id,windowId))?.status!=='done')) {
+        return reply.code(404).send({error:'Report unavailable'});
+      }
+      reply.header('Cache-Control','private, no-store');
+      const refs:unknown=report.key_event_ids;
+      if (refs!=null && (!Array.isArray(refs) || refs.length>26 ||
+          refs.some(v=>typeof v!=='string'||!uuid.test(v)))) {
+        return reply.code(409).send({error:'Invalid report references'});
+      }
+      const ids=Array.isArray(refs) ? [...new Set<string>(refs.map(v=>v.toLowerCase()))] : [];
+      const rows=ids.length ? await db('events')
+        .where({system_id:id}).whereIn('id',ids)
+        .where('timestamp','>=',report.lo).where('timestamp','<',report.hi)
+        .orderBy(['timestamp','id']).limit(27)
+        .select('id','system_id','host','program','severity',
+          db.raw(`to_char(timestamp AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') as at_utc`),
+          db.raw('left(message,4097) as message')) : [];
+      // Partition keys can allow the same UUID at different timestamps.
+      const events=rows.length>26 ? [] : rows.filter(r=>rows.filter(x=>x.id===r.id).length===1)
+        .map(({at_utc,message,...row})=>({
+          ...row,timestamp:at_utc,message:message.length>4096 ? message.slice(0,4096)+'…' : message,
+        }));
+      return reply.send({system_id:id,window_id:windowId,total:ids.length,events});
     },
   );
 
@@ -371,13 +362,14 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
       }
 
       const now = new Date().toISOString();
-      await db('findings')
-        .where({ id: findingId })
+      const [updated] = await db('findings')
+        .where({ id: findingId, status: 'open' })
         .update({
           status: 'acknowledged',
           acknowledged_at: now,
           acknowledged_by: request.currentUser?.username ?? request.apiKey?.name ?? 'system',
-        });
+        }).returning('*');
+      if (!updated) return reply.code(409).send({ error: 'Finding is no longer open.' });
 
       await writeAuditLog(db, {
         actor_name: getActorName(request),
@@ -390,8 +382,6 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         session_id: request.currentSession?.id,
       });
 
-      const updated = await db('findings').where({ id: findingId }).first();
-      if (!updated) return reply.code(404).send({ error: 'Finding not found after update' });
       const parseJson = (val: unknown) => {
         if (typeof val !== 'string') return val;
         try { return JSON.parse(val); } catch { return val; }
@@ -419,13 +409,14 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         return reply.code(400).send({ error: 'Only acknowledged findings can be reopened' });
       }
 
-      await db('findings')
-        .where({ id: findingId })
+      const [updated] = await db('findings')
+        .where({ id: findingId, status: 'acknowledged' })
         .update({
           status: 'open',
           acknowledged_at: null,
           acknowledged_by: null,
-        });
+        }).returning('*');
+      if (!updated) return reply.code(409).send({ error: 'Finding is no longer acknowledged.' });
 
       await writeAuditLog(db, {
         actor_name: getActorName(request),
@@ -438,8 +429,6 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         session_id: request.currentSession?.id,
       });
 
-      const updated = await db('findings').where({ id: findingId }).first();
-      if (!updated) return reply.code(404).send({ error: 'Finding not found after update' });
       const parseJson = (val: unknown) => {
         if (typeof val !== 'string') return val;
         try { return JSON.parse(val); } catch { return val; }
@@ -489,8 +478,9 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
           const since = new Date(Date.now() - 30_000).toISOString();
 
           const recentMeta = await db('meta_results')
-            .where('created_at', '>=', since)
+            .where('meta_results.created_at', '>=', since)
             .join('windows', 'meta_results.window_id', 'windows.id')
+            .whereNot('windows.trigger', 'manual')
             .select('windows.system_id', 'meta_results.window_id', 'meta_results.meta_scores', 'meta_results.summary');
 
           // Re-check after async DB query (client may have disconnected during query)
@@ -537,249 +527,73 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
   // ── Recalculate effective scores for a system ──────────────
   app.post<{ Params: { systemId: string } }>(
     '/api/v1/systems/:systemId/recalculate-scores',
-    { preHandler: requireAuth(PERMISSIONS.DASHBOARD_VIEW) },
+    { preHandler: requireAuth(PERMISSIONS.EVENTS_ACKNOWLEDGE) },
     async (request, reply) => {
       const { systemId } = request.params;
       const system = await db('monitored_systems').where({ id: systemId }).first();
       if (!system) return reply.code(404).send({ error: 'System not found.' });
 
-      queueEffectiveScoreRecalc(db, systemId, { skipNormalBehavior: false });
+      const outcome = await queueEffectiveScoreRecalc(db, system.id, undefined, { inspectSkipped: true });
 
       await writeAuditLog(db, {
         actor_name: getActorName(request),
         action: 'recalculate_scores',
         resource_type: 'system',
         resource_id: systemId,
+        details: outcome,
         ip: request.ip,
         user_id: request.currentUser?.id,
         session_id: request.currentSession?.id,
       });
 
-      return reply.send({ ok: true, recalc_status: 'queued' });
+      if (!outcome.ok) return reply.code(503).send({ error: 'Score recalculation failed. Please retry.' });
+      return reply.send({ ...outcome, recalc_status: 'done' });
     },
   );
 
-  // ── Re-evaluate meta-analysis for a system ─────────────────
-  // Creates a fresh window and runs a full meta-analysis (LLM call).
-  // Normal-behavior events are automatically excluded by metaAnalyzeWindow.
-  // Acknowledged events are always excluded during re-evaluate so the fresh
-  // summary does not reference events the user has already acknowledged.
-  app.post<{ Params: { systemId: string } }>(
+  // A manual report is isolated from scheduled findings and alert history.
+  app.post<{ Params: { systemId: string }; Body: {request_id?: unknown; expected_days?: unknown} | undefined }>(
     '/api/v1/systems/:systemId/re-evaluate',
     { preHandler: requireAuth(PERMISSIONS.EVENTS_ACKNOWLEDGE) },
     async (request, reply) => {
       const { systemId } = request.params;
-
-      const system = await db('monitored_systems').where({ id: systemId }).first();
-      if (!system) return reply.code(404).send({ error: 'System not found' });
-
-      // Resolve AI config and verify it's usable
-      const aiCfg = await resolveAiConfig(db);
-      if (!aiCfg.apiKey) {
-        return reply.code(400).send({ error: 'AI is not configured — set an API key in Settings.' });
+      const requestId = request.body?.request_id;
+      if (requestId !== undefined && !validRequestId(requestId)) {
+        return reply.code(400).send({error:'Invalid report request ID.'});
       }
+      const expected = request.body?.expected_days;
+      if (expected !== undefined && (typeof expected !== 'number' || !Number.isFinite(expected) || expected < 1 || expected > 90)) {
+        return reply.code(400).send({error:'Invalid report period.'});
+      }
+      const ai = await resolveAiConfig(db);
+      if (!ai.apiKey) return reply.code(400).send({ error: 'AI is not configured.' });
+      const job = await reserveReport(db, request, systemId, loadDashboardConfig, requestId, expected);
+      if (job.kind === 'period_changed') return reply.code(409).send({
+        error: 'The report period changed. Refresh the system and confirm the new period before starting a report.',
+      });
+      if (job.kind === 'missing') return reply.code(404).send({ error: 'System not found.' });
+      if (job.kind === 'busy') return reply.code(409).send({ error: 'A report is already running for this system.' });
+      if (job.kind === 'existing') return reply.send({ status: 'processing', jobId: job.id });
 
       const llm = new OpenAiAdapter();
-      llm.updateConfig({
-        apiKey: aiCfg.apiKey,
-        model: aiCfg.model,
-        baseUrl: aiCfg.baseUrl,
-        reasoningEffort: aiCfg.reasoningEffort,
-      });
-
-      // Load dashboard config to get re-eval parameters
-      const dashCfgReeval = await loadDashboardConfig();
-      const reevalWindowDays = dashCfgReeval.reeval_window_days;
-      const reevalMaxEvents = dashCfgReeval.reeval_max_events;
-
-      // Create a window covering reeval_window_days back from now
-      const to_ts = new Date().toISOString();
-      const from_ts = new Date(Date.now() - reevalWindowDays * 24 * 60 * 60 * 1000).toISOString();
-
-      const sysEventSource = getEventSource(system, db);
-      const eventCount = await sysEventSource.countEventsInTimeRange(systemId, from_ts, to_ts);
-      if (eventCount === 0) {
-        return reply.code(200).send({
-          status: 'done' as const,
-          message: `No events in the last ${reevalWindowDays} day(s) to analyze.`,
-          window_id: null,
-          event_count: 0,
+      llm.updateConfig({ apiKey: ai.apiKey, model: ai.model, baseUrl: ai.baseUrl, reasoningEffort: ai.reasoningEffort });
+      setImmediate(() => {
+        void completeReport(db, llm, job, job.maxEvents).catch(() => {
+          logger.error('Manual report completion could not be recorded', {window: job.window.id});
         });
-      }
-
-      // Load pipeline config for SQL normalization setting
-      let normalizeSql = false;
-      try {
-        const pipeRow = await db('app_config').where({ key: 'pipeline_config' }).first('value');
-        if (pipeRow?.value) {
-          const pipeParsed = typeof pipeRow.value === 'string' ? JSON.parse(pipeRow.value) : pipeRow.value;
-          normalizeSql = !!pipeParsed?.normalize_sql_statements;
-        }
-      } catch { /* use default */ }
-
-      const jobId = uuidv4();
-      cleanupReEvalJobs();
-      reEvalJobs.set(jobId, { status: 'processing', startedAt: Date.now() });
-
-      // Capture request properties before reply.send() — after response is
-      // sent, the Fastify request object may be partially recycled.
-      const actorName = getActorName(request);
-      const requestIp = request.ip;
-      const userId = request.currentUser?.id;
-      const sessionId = request.currentSession?.id;
-      const systemName = system.name;
-
-      // Fire background work
-      setImmediate(async () => {
-        try {
-          const t0 = Date.now();
-
-          try {
-            const scoringResult = await runPerEventScoringJob(db, llm, {
-              systemId,
-              normalizeSql,
-            });
-            logger.warn(
-              `[${localTimestamp()}] Re-evaluate [${systemName}]: scoring done in ${Date.now() - t0}ms ` +
-              `(scored=${scoringResult.scored}, templates=${scoringResult.templates})`,
-            );
-            if (scoringResult.llmPaused) {
-              reEvalJobs.set(jobId, {
-                status: 'error',
-                error:
-                  'The AI provider is paused because the account has no remaining credits or the API key was rejected. Restore the balance or update the key, then retry.',
-                startedAt: Date.now(),
-              });
-              return;
-            }
-          } catch (err: any) {
-            const classified = isLlmRequestError(err) ? err : classifyLlmException(err);
-            if (classified.kind === 'quota' || classified.kind === 'auth') {
-              reEvalJobs.set(jobId, {
-                status: 'error',
-                error: classified.userMessage,
-                startedAt: Date.now(),
-              });
-              logger.warn(`[${localTimestamp()}] Re-evaluate aborted (${classified.kind}): ${classified.message}`);
-              return;
-            }
-            logger.warn(`[${localTimestamp()}] Pre-reeval per-event scoring failed: ${err.message}`);
-          }
-
-          const t1 = Date.now();
-          const windowId = uuidv4();
-          await db('windows').insert({
-            id: windowId,
-            system_id: systemId,
-            from_ts,
-            to_ts,
-            trigger: 'manual',
-          });
-
-          await metaAnalyzeWindow(db, llm, windowId, {
-            excludeAcknowledged: true,
-            resetContext: true,
-            maxEvents: reevalMaxEvents,
-          });
-          logger.warn(`[${localTimestamp()}] Re-evaluate [${systemName}]: meta-analysis done in ${Date.now() - t1}ms`);
-
-          const t2 = Date.now();
-          try {
-            await db('effective_scores')
-              .whereIn('window_id', function () {
-                this.select('id').from('windows')
-                  .where('system_id', systemId)
-                  .whereNot('id', windowId);
-              })
-              .where('system_id', systemId)
-              .update({
-                meta_score: 0,
-                effective_value: db.raw(`? * max_event_score`, [1 - DEFAULT_W_META]),
-              });
-          } catch (err: any) {
-            logger.warn(`[${localTimestamp()}] Zeroing old meta_scores failed: ${err.message}`);
-          }
-
-          queueEffectiveScoreRecalc(db, systemId, { skipNormalBehavior: false });
-          logger.warn(
-            `[${localTimestamp()}] Re-evaluate [${systemName}]: recalc queued in ${Date.now() - t2}ms ` +
-            `(total=${Date.now() - t0}ms)`,
-          );
-
-          const newScores: Record<string, { effective: number; meta: number; max_event: number }> = {};
-          const effRows = await db('effective_scores').where({ window_id: windowId, system_id: systemId });
-          for (const row of effRows) {
-            const criterion = CRITERIA.find((c) => c.id === row.criterion_id);
-            if (criterion) {
-              newScores[criterion.slug] = {
-                effective: Number(row.effective_value) || 0,
-                meta: Number(row.meta_score) || 0,
-                max_event: Number(row.max_event_score) || 0,
-              };
-            }
-          }
-
-          await writeAuditLog(db, {
-            actor_name: actorName,
-            action: 'system_re_evaluate',
-            resource_type: 'monitored_system',
-            resource_id: systemId,
-            details: { window_id: windowId, event_count: eventCount },
-            ip: requestIp,
-            user_id: userId,
-            session_id: sessionId,
-          });
-
-          reEvalJobs.set(jobId, {
-            status: 'done',
-            startedAt: reEvalJobs.get(jobId)!.startedAt,
-            result: {
-              message: `Re-evaluation complete. Analyzed ${eventCount} events.`,
-              window_id: windowId,
-              event_count: eventCount,
-              scores: newScores,
-            },
-          });
-        } catch (err: any) {
-          const classified = isLlmRequestError(err) ? err : null;
-          logger.error(`[${localTimestamp()}] Re-evaluate background job failed: ${err.message}`);
-          reEvalJobs.set(jobId, {
-            status: 'error',
-            startedAt: reEvalJobs.get(jobId)!.startedAt,
-            error: classified?.userMessage || err.message || 'Re-evaluation failed.',
-          });
-        }
       });
-
-      return reply.send({
-        jobId,
-        status: 'processing',
-        message: `Re-evaluation started for "${system.name}". Analyzing ${eventCount} events...`,
-        event_count: eventCount,
-      });
+      return reply.send({ status: 'processing', jobId: job.window.id });
     },
   );
 
-  // ── Poll re-evaluate job status ─────────────────────────────
   app.get<{ Params: { systemId: string; jobId: string } }>(
     '/api/v1/systems/:systemId/re-evaluate-status/:jobId',
     { preHandler: requireAuth(PERMISSIONS.EVENTS_ACKNOWLEDGE) },
     async (request, reply) => {
-      cleanupReEvalJobs();
-      const job = reEvalJobs.get(request.params.jobId);
-      if (!job) {
-        return reply.code(404).send({ error: 'Job not found or expired.' });
-      }
-      if (job.status === 'done') {
-        return reply.send({ status: 'done', ...job.result });
-      }
-      if (job.status === 'error') {
-        return reply.send({ status: 'error', error: job.error });
-      }
-      return reply.send({
-        status: 'processing',
-        elapsed_seconds: Math.round((Date.now() - job.startedAt) / 1000),
-      });
+      const { systemId, jobId } = request.params;
+      const status = await reportStatus(db, reportOwner(request), systemId, jobId);
+      if (!status) return reply.code(404).send({ error: 'Job not found or expired.' });
+      return reply.send(status);
     },
   );
 }

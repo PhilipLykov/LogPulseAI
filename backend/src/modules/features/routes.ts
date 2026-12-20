@@ -1,4 +1,6 @@
+import { NORMAL_SKIP, NORMAL_SKIP_FORMAT } from '../pipeline/normalSkip.js';
 import type { FastifyInstance } from 'fastify';
+import { createHash } from 'node:crypto';
 import { createReadStream, statSync } from 'node:fs';
 import { getDb } from '../../db/index.js';
 import { requireAuth } from '../../middleware/auth.js';
@@ -6,9 +8,17 @@ import { PERMISSIONS } from '../../middleware/permissions.js';
 import { localTimestamp } from '../../config/index.js';
 import { generateComplianceExport, type ExportParams } from './exportCompliance.js';
 import { askQuestion } from './rag.js';
+import { RagRangeError } from './ragContext.js';
 import { resolveAiConfig, resolveCustomPrompts, resolveCriterionGuidelines, invalidateAiConfigCache, invalidateCriterionGuidelinesCache } from '../llm/aiConfig.js';
 import { DEFAULT_SCORE_SYSTEM_PROMPT, DEFAULT_META_SYSTEM_PROMPT, DEFAULT_RAG_SYSTEM_PROMPT, DEFAULT_CRITERION_GUIDELINES, buildScoringPrompt } from '../llm/adapter.js';
 import { getLlmHealth, resumeLlmProvider } from '../llm/llmCircuit.js';
+import { MODEL_PRICING } from '../llm/pricing.js';
+import { queueStatus } from '../pipeline/analysisQueue.js';
+import { readQueueDiagnostics } from '../pipeline/queueDiagnostics.js';
+import { activateModelProfile, MODEL_PROFILES, ProfileError, RECOMMENDED_PROFILE } from '../llm/modelProfiles.js';
+import { resolveTaskModels } from '../llm/aiConfig.js';
+import { queueEffectiveScoreRecalc } from '../events/recalcQueue.js';
+import { PRECISION_BOUNDARY_KEY, PROBE_BOUNDARY_KEY } from '../ingest/deliveryPrecision.js';
 import {
   REASONING_EFFORT_OPTIONS,
   isReasoningEffortSetting,
@@ -29,6 +39,7 @@ import {
 import { PRIVACY_FILTER_DEFAULTS, invalidatePrivacyFilterCache } from '../llm/llmPrivacyFilter.js';
 import { writeAuditLog, getActorName } from '../../middleware/audit.js';
 import { getDefaultEventSource } from '../../services/eventSourceFactory.js';
+import { AmbiguousEventOwner } from '../../services/localEventDeletion.js';
 
 /**
  * Phase 7 feature routes: compliance export, RAG query, app config,
@@ -92,14 +103,16 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
       try {
         const result = await askQuestion(db, question, { systemId: system_id, from, to });
 
-        // Persist Q&A to rag_history
+        // Return the same identity as GET /ask/history. Two identical
+        // questions are different submissions, even with clock skew.
+        let receipt: { history_id: string; created_at: Date } | undefined;
         try {
           let systemName: string | null = null;
           if (system_id) {
             const sys = await db('monitored_systems').where({ id: system_id }).first('name');
             systemName = sys?.name ?? null;
           }
-          await db('rag_history').insert({
+          const [saved] = await db('rag_history').insert({
             question: question.replace(/[\x00-\x1f]/g, '').slice(0, 500),
             answer: result.answer,
             system_id: system_id || null,
@@ -107,14 +120,16 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
             from_filter: from || null,
             to_filter: to || null,
             context_used: result.context_used,
-          });
-        } catch (saveErr: any) {
-          // Non-critical — log but don't fail the response
-          app.log.warn(`[${localTimestamp()}] Failed to save RAG history: ${saveErr.message}`);
+          }).returning(['id','created_at']);
+          if (saved) receipt = { history_id: saved.id, created_at: saved.created_at };
+        } catch {
+          // Keep an already paid answer. DB errors can include the query text.
+          app.log.warn(`[${localTimestamp()}] Failed to save RAG history`);
         }
 
-        return reply.send(result);
+        return reply.send({ ...result, ...receipt });
       } catch (err: any) {
+        if (err instanceof RagRangeError) return reply.code(400).send({ error: err.message });
         // askQuestion already sanitizes the error message for the client
         return reply.code(500).send({ error: err.message ?? 'Internal error processing question.' });
       }
@@ -195,14 +210,22 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     },
   );
 
+  // Internal markers coordinate readers, workers and alert evaluation.
+  // Never treat their live generations as editable user preferences.
+  const internalSetting = (key: string) => key === NORMAL_SKIP_FORMAT ||
+    /^(?:ack-recalc|ack-refresh|ack-revision|alert-followup):/.test(key);
+
   // ── App config (get/set) ───────────────────────────────────
   app.get(
     '/api/v1/config',
     { preHandler: requireAuth(PERMISSIONS.AI_CONFIG_VIEW) },
     async (_req, reply) => {
-      const rows = await db('app_config').select('*');
+      // The provider settings endpoint returns only a hint for the key.
+      // Keep the raw credential out of the general settings response too.
+      const rows = await db('app_config').whereNot('key', 'openai_api_key').select('*');
       const config: Record<string, unknown> = {};
       for (const row of rows) {
+        if (internalSetting(row.key)) continue;
         if (typeof row.value === 'string') {
           try { config[row.key] = JSON.parse(row.value); } catch { config[row.key] = row.value; }
         } else {
@@ -219,7 +242,19 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     async (request, reply) => {
       const { key, value } = request.body ?? {} as any;
 
-      if (!key || value === undefined) {
+      if (key === 'pipeline_config' || key === 'openai_api_key' || key === 'llm_provider_health') {
+        return reply.code(400).send({ error: 'Use the pipeline or provider settings endpoint for this change.' });
+      }
+      if (typeof key === 'string' && internalSetting(key)) {
+        return reply.code(400).send({error:'This internal setting is managed by the server.'});
+      }
+      if (key === PRECISION_BOUNDARY_KEY || key === PROBE_BOUNDARY_KEY) {
+        return reply.code(400).send({ error: 'The ingest cutover time is managed by the server.' });
+      }
+      if (key === 'privacy_config') {
+        return reply.code(400).send({ error: 'Use the privacy settings endpoint for this change.' });
+      }
+      if (typeof key !== 'string' || !key || value === undefined) {
         return reply.code(400).send({ error: '"key" and "value" are required.' });
       }
 
@@ -272,6 +307,9 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
 
       return reply.send({
         model: cfg.model,
+        model_profiles: MODEL_PROFILES,
+        model_pricing: MODEL_PRICING,
+        recommended_profile: RECOMMENDED_PROFILE,
         base_url: cfg.baseUrl,
         reasoning_effort: cfg.reasoningEffort,
         reasoning_effort_applied: shouldApplyReasoningEffort(cfg.model, cfg.reasoningEffort),
@@ -281,6 +319,24 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
         api_key_source: apiKeySource,
         provider_health: health,
       });
+    },
+  );
+
+  app.post(
+    '/api/v1/ai-config/profile',
+    { preHandler: requireAuth(PERMISSIONS.AI_CONFIG_MANAGE) },
+    async (request, reply) => {
+      try {
+        await activateModelProfile(db, (request.body as {profile?: unknown})?.profile, {
+          actor: getActorName(request), user_id: request.currentUser?.id,
+          session_id: request.currentSession?.id, ip: request.ip,
+        });
+        invalidateAiConfigCache();
+        return reply.send({ ok: true });
+      } catch (error) {
+        if (error instanceof ProfileError) return reply.code(error.status).send({error: error.message});
+        return reply.code(500).send({error: 'Could not save the model profile. Reload settings and retry.'});
+      }
     },
   );
 
@@ -401,6 +457,9 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
 
       return reply.send({
         model: cfg.model,
+        model_profiles: MODEL_PROFILES,
+        model_pricing: MODEL_PRICING,
+        recommended_profile: RECOMMENDED_PROFILE,
         base_url: cfg.baseUrl,
         reasoning_effort: cfg.reasoningEffort,
         reasoning_effort_applied: shouldApplyReasoningEffort(cfg.model, cfg.reasoningEffort),
@@ -414,7 +473,7 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
 
   /**
    * POST /api/v1/ai-config/resume-provider — clear a quota/auth pause,
-   * drop cached template scores, and reopen poisoned zero-score events/windows.
+   * preserving valid caches after the one-time repair of legacy zero scores.
    */
   app.post(
     '/api/v1/ai-config/resume-provider',
@@ -1181,11 +1240,34 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     window_minutes: 5,
     scoring_chunk_size: 5000,
     effective_score_meta_weight: 0.7,
+    effective_score_mode: 'blend',
     multiline_reassembly: true,
     max_future_drift_seconds: 300,
     max_event_message_length: 8192,
     normalize_sql_statements: false,
   };
+
+  // Stable order and defaults, including the legacy chunk size understood by
+  // the scheduler. Queue progress and diagnostics change independently.
+  const pipelineKeys = Object.keys(PIPELINE_CONFIG_DEFAULTS);
+  function pipelineState(value: unknown) {
+    const raw = typeof value === 'string' ? JSON.parse(value) : value;
+    const stored: Record<string, unknown> = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+    const config = { ...PIPELINE_CONFIG_DEFAULTS, ...stored };
+    if (stored.scoring_limit_per_run && !stored.scoring_chunk_size) {
+      config.scoring_chunk_size = Math.max(1000, Number(stored.scoring_limit_per_run) || 5000);
+    }
+    // Only normalize numbers that their consumers also coerce. Ingest, for
+    // example, intentionally treats a string size limit as an absent limit.
+    for (const key of ['pipeline_min_interval_minutes', 'pipeline_max_interval_minutes',
+      'window_minutes', 'scoring_chunk_size', 'effective_score_meta_weight']) {
+      const v = config[key];
+      if (typeof v === 'string' && v.trim() && Number.isFinite(Number(v))) config[key] = Number(v);
+    }
+    const canonical = Object.fromEntries(pipelineKeys.map(key => [key, config[key]]));
+    const version = createHash('sha256').update(JSON.stringify(canonical)).digest('hex');
+    return { stored, config, version };
+  }
 
   /** GET /api/v1/pipeline-config — return current pipeline config with defaults. */
   app.get(
@@ -1194,13 +1276,18 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     async (_req, reply) => {
       try {
         const row = await db('app_config').where({ key: 'pipeline_config' }).first('value');
-        let parsed: Record<string, unknown> = {};
-        if (row) {
-          const raw = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
-          if (raw && typeof raw === 'object') parsed = raw as Record<string, unknown>;
-        }
-        const config = { ...PIPELINE_CONFIG_DEFAULTS, ...parsed };
-        return reply.send({ config, defaults: PIPELINE_CONFIG_DEFAULTS });
+        const { config, version } = pipelineState(row?.value);
+        const forced = process.env.LOGPULSE_SCORE_MODE;
+        const queue = await queueStatus(db);
+        const diagnostics = await readQueueDiagnostics(db).catch(() => {
+          app.log.warn('Pipeline progress snapshot unavailable');
+          return null;
+        });
+        return reply.send({
+          config, config_version: version, defaults: PIPELINE_CONFIG_DEFAULTS,
+          queue: { ...queue, diagnostics },
+          forced_mode: forced === 'blend' || forced === 'guarded' ? forced : null,
+        });
       } catch (err: any) {
         app.log.error(`[${localTimestamp()}] Failed to fetch pipeline config: ${err.message}`);
         return reply.code(500).send({ error: 'Failed to fetch config.' });
@@ -1220,35 +1307,43 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
         if (!Number.isFinite(v) || v < 1 || v > 60) {
           return reply.code(400).send({ error: 'pipeline_min_interval_minutes must be 1–60.' });
         }
+        body.pipeline_min_interval_minutes = v;
       }
       if (body.pipeline_max_interval_minutes !== undefined) {
         const v = Number(body.pipeline_max_interval_minutes);
         if (!Number.isFinite(v) || v < 5 || v > 1440) {
           return reply.code(400).send({ error: 'pipeline_max_interval_minutes must be 5–1440.' });
         }
+        body.pipeline_max_interval_minutes = v;
       }
       if (body.window_minutes !== undefined) {
         const v = Number(body.window_minutes);
-        if (!Number.isFinite(v) || v < 1 || v > 60) {
+        if (!Number.isInteger(v) || v < 1 || v > 60) {
           return reply.code(400).send({ error: 'window_minutes must be 1–60.' });
         }
-      }
-      if (body.scoring_chunk_size !== undefined) {
-        const v = Number(body.scoring_chunk_size);
-        if (!Number.isFinite(v) || v < 500 || v > 100000) {
-          return reply.code(400).send({ error: 'scoring_chunk_size must be 500–100000.' });
-        }
+        body.window_minutes = v;
       }
       // Backward compat: accept old key and map to new
       if (body.scoring_limit_per_run !== undefined && body.scoring_chunk_size === undefined) {
         body.scoring_chunk_size = Math.max(1000, Number(body.scoring_limit_per_run) || 5000);
         delete body.scoring_limit_per_run;
       }
+      if (body.scoring_chunk_size !== undefined) {
+        const v = Number(body.scoring_chunk_size);
+        if (!Number.isInteger(v) || v < 500 || v > 100000) {
+          return reply.code(400).send({ error: 'scoring_chunk_size must be 500–100000.' });
+        }
+        body.scoring_chunk_size = v;
+      }
+      if (body.effective_score_mode !== undefined && !['blend', 'guarded'].includes(body.effective_score_mode)) {
+        return reply.code(400).send({ error: 'effective_score_mode must be blend or guarded.' });
+      }
       if (body.effective_score_meta_weight !== undefined) {
         const v = Number(body.effective_score_meta_weight);
-        if (!Number.isFinite(v) || v < 0 || v > 1) {
-          return reply.code(400).send({ error: 'effective_score_meta_weight must be 0.0–1.0.' });
+        if (!Number.isFinite(v) || v <= 0.5 || v > 1) {
+          return reply.code(400).send({ error: 'effective_score_meta_weight must be greater than 0.5 and at most 1.' });
         }
+        body.effective_score_meta_weight = v;
       }
       if (body.multiline_reassembly !== undefined) {
         if (typeof body.multiline_reassembly !== 'boolean') {
@@ -1276,31 +1371,41 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
       }
 
       try {
-        const existing = await db('app_config').where({ key: 'pipeline_config' }).first('value');
-        let current: Record<string, unknown> = { ...PIPELINE_CONFIG_DEFAULTS };
-        if (existing) {
-          const raw = typeof existing.value === 'string' ? JSON.parse(existing.value) : existing.value;
-          if (raw && typeof raw === 'object') current = { ...current, ...(raw as Record<string, unknown>) };
-        }
-
-        const allowedKeys = Object.keys(PIPELINE_CONFIG_DEFAULTS);
-        for (const key of allowedKeys) {
-          if (body[key] !== undefined) {
-            current[key] = body[key];
+        const result = await db.transaction(async trx => {
+          const key = 'pipeline_config';
+          const conflict = { status: 409, error: 'Pipeline settings changed. Reload before saving.' } as const;
+          // FOR UPDATE protects an existing row but cannot lock an absent one.
+          // If another writer inserts first, re-read its committed settings and
+          // compare the original token again before merging a legacy partial PUT.
+          for (let attempt = 0; attempt < 2; attempt++) {
+            const row = await trx('app_config').where({ key }).forUpdate().first('value');
+            const { config, stored, version } = pipelineState(row?.value);
+            if (body.config_version !== undefined && body.config_version !== version) return conflict;
+            const changed = pipelineKeys.filter(k => body[k] !== undefined && body[k] !== config[k]);
+            const patch = Object.fromEntries(changed.map(k => [k, body[k]]));
+            const next = { ...config, ...patch };
+            if (Number(next.pipeline_max_interval_minutes) < Number(next.pipeline_min_interval_minutes)) {
+              return { status: 400, error: 'pipeline_max_interval_minutes must be >= pipeline_min_interval_minutes.' } as const;
+            }
+            if (changed.length) {
+              const value = JSON.stringify({ ...stored, ...patch });
+              if (row) {
+                await trx('app_config').where({ key }).update({ value });
+              } else {
+                const inserted = await trx('app_config').insert({ key, value }).onConflict('key').ignore().returning('key');
+                if (!inserted.length) continue;
+              }
+            }
+            const forced = process.env.LOGPULSE_SCORE_MODE;
+            const scoreChanged = changed.includes('effective_score_meta_weight') ||
+              (changed.includes('effective_score_mode') && forced !== 'blend' && forced !== 'guarded');
+            return { status: 200, config: next, changed: changed.length > 0, scoreChanged } as const;
           }
-        }
-
-        // Cross-validate min/max after merging with existing config
-        const mergedMin = Number(current.pipeline_min_interval_minutes) || 15;
-        const mergedMax = Number(current.pipeline_max_interval_minutes) || 120;
-        if (mergedMax < mergedMin) {
-          return reply.code(400).send({ error: 'pipeline_max_interval_minutes must be >= pipeline_min_interval_minutes.' });
-        }
-
-        await db.raw(`
-          INSERT INTO app_config (key, value) VALUES ('pipeline_config', ?::jsonb)
-          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-        `, [JSON.stringify(current)]);
+          return conflict;
+        });
+        if (result.status !== 200) return reply.code(result.status).send({ error: result.error });
+        const response = { config: result.config, defaults: PIPELINE_CONFIG_DEFAULTS };
+        if (!result.changed) return reply.send(response);
 
         await writeAuditLog(db, {
           actor_name: getActorName(request),
@@ -1311,9 +1416,10 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
           session_id: request.currentSession?.id,
         });
 
+        if (result.scoreChanged) queueEffectiveScoreRecalc(db, null);
         app.log.info(`[${localTimestamp()}] Pipeline config updated`);
 
-        return reply.send({ config: current, defaults: PIPELINE_CONFIG_DEFAULTS });
+        return reply.send(response);
       } catch (err: any) {
         app.log.error(`[${localTimestamp()}] Failed to update pipeline config: ${err.message}`);
         return reply.code(500).send({ error: 'Failed to update config.' });
@@ -1339,6 +1445,7 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     async (_req, reply) => {
       try {
         const row = await db('app_config').where({ key: 'task_model_config' }).first('value');
+        if (!row) return reply.send({ config: await resolveTaskModels(db), defaults: TASK_MODEL_DEFAULTS });
         let parsed: Record<string, unknown> = {};
         if (row) {
           const raw = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
@@ -1464,7 +1571,7 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
             SELECT
               pg_size_pretty(pg_database_size(current_database())) as db_size,
               (SELECT count(*) FROM events) as total_events,
-              (SELECT count(*) FROM event_scores) as total_event_scores,
+              (SELECT count(*) FROM event_scores WHERE score_type <> '${NORMAL_SKIP}') as total_event_scores,
               (SELECT count(*) FROM findings) as total_findings,
               (SELECT count(*) FROM message_templates) as total_templates
           `);
@@ -1834,11 +1941,16 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     async (request, reply) => {
       const body = (request.body as any) ?? {};
 
+      for (const [key, value] of Object.entries(PRIVACY_FILTER_DEFAULTS)) {
+        if (typeof value === 'boolean' && body[key] !== undefined && typeof body[key] !== 'boolean') {
+          return reply.code(400).send({ error: key + ' must be a boolean.' });
+        }
+      }
       // Validate rag_history_retention_days
       if (body.rag_history_retention_days !== undefined) {
-        const v = Number(body.rag_history_retention_days);
-        if (!Number.isFinite(v) || v < 0 || v > 3650) {
-          return reply.code(400).send({ error: 'rag_history_retention_days must be 0–3650.' });
+        const v = body.rag_history_retention_days;
+        if (!Number.isSafeInteger(v) || v < 0 || v > 3650) {
+          return reply.code(400).send({ error: 'rag_history_retention_days must be an integer from 0 to 3650.' });
         }
       }
 
@@ -1869,26 +1981,18 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
       }
 
       try {
-        // Load existing config, merge with new values
-        const existing = await db('app_config').where({ key: 'privacy_config' }).first('value');
-        let current: Record<string, unknown> = { ...PRIVACY_FILTER_DEFAULTS };
-        if (existing) {
-          const raw = typeof existing.value === 'string' ? JSON.parse(existing.value) : existing.value;
-          if (raw && typeof raw === 'object') current = { ...current, ...(raw as Record<string, unknown>) };
-        }
-
-        // Only merge known keys
-        const allowedKeys = Object.keys(PRIVACY_FILTER_DEFAULTS);
-        for (const key of allowedKeys) {
-          if (body[key] !== undefined) {
-            current[key] = body[key];
-          }
-        }
-
-        await db.raw(`
+        // Merge just the fields actually sent. A concurrent partial edit must
+        // not re-enable an old retention period after an operator disabled it.
+        const patch = Object.fromEntries(Object.keys(PRIVACY_FILTER_DEFAULTS)
+          .filter(key => body[key] !== undefined).map(key => [key, body[key]]));
+        const { rows } = await db.raw(`
           INSERT INTO app_config (key, value) VALUES ('privacy_config', ?::jsonb)
-          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-        `, [JSON.stringify(current)]);
+          ON CONFLICT (key) DO UPDATE SET value = app_config.value || ?::jsonb
+          WHERE jsonb_typeof(app_config.value) = 'object'
+          RETURNING value
+        `, [JSON.stringify({ ...PRIVACY_FILTER_DEFAULTS, ...patch }), JSON.stringify(patch)]);
+        if (!rows[0]) return reply.code(409).send({ error: 'Invalid stored privacy settings.' });
+        const current = { ...PRIVACY_FILTER_DEFAULTS, ...rows[0].value };
 
         // Invalidate cache so pipeline picks up changes
         invalidatePrivacyFilterCache();
@@ -1972,17 +2076,22 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
         });
       }
 
-      // Validate dates if provided
-      if (from && isNaN(Date.parse(from))) {
-        return reply.code(400).send({ error: '"from" must be a valid ISO date string.' });
+      // A malformed optional filter must never silently broaden a deletion.
+      for (const value of [from, to]) {
+        if (value !== undefined && (typeof value !== 'string' ||
+            !/^\d{4}-\d\d-\d\d(?:T\d\d:\d\d(?::\d\d(?:\.\d{1,6})?)?(?:Z|[+-]\d\d:\d\d))?$/.test(value) ||
+            !Number.isFinite(Date.parse(value)) ||
+            !Number.isFinite(Date.parse(value.slice(0, 10))) ||
+            new Date(value.slice(0, 10)).toISOString().slice(0, 10) !== value.slice(0, 10) ||
+            value.slice(11, 13) === '24')) {
+          return reply.code(400).send({ error: 'Use ISO dates with a timezone or YYYY-MM-DD.' });
+        }
       }
-      if (to && isNaN(Date.parse(to))) {
-        return reply.code(400).send({ error: '"to" must be a valid ISO date string.' });
+      if (from && to && Date.parse(from) > Date.parse(to)) {
+        return reply.code(400).send({ error: '"from" must not be after "to".' });
       }
-
-      // Validate system_id if provided
       const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-      if (system_id && !UUID_RE.test(system_id)) {
+      if (system_id !== undefined && (typeof system_id !== 'string' || !UUID_RE.test(system_id))) {
         return reply.code(400).send({ error: 'system_id must be a valid UUID.' });
       }
 
@@ -1995,27 +2104,7 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
           return reply.send({ deleted_events: 0, deleted_scores: 0, message: 'No events matched the specified criteria.' });
         }
 
-        // Also clean up stale aggregated data (windows -> meta_results, effective_scores,
-        // findings all CASCADE) so the dashboard doesn't show old scores for deleted events.
-        let windowsDeleted = 0;
-        try {
-          let windowQuery = db('windows');
-          if (from) windowQuery = windowQuery.where('from_ts', '>=', from);
-          if (to) windowQuery = windowQuery.where('to_ts', '<=', to);
-          if (system_id) windowQuery = windowQuery.where({ system_id });
-
-          const windowIds = await windowQuery.pluck('id');
-
-          if (windowIds.length > 0) {
-            for (let i = 0; i < windowIds.length; i += 500) {
-              const chunk = windowIds.slice(i, i + 500);
-              const deleted = await db('windows').whereIn('id', chunk).del();
-              windowsDeleted += deleted;
-            }
-          }
-        } catch (cleanupErr: any) {
-          app.log.warn(`[${localTimestamp()}] Bulk delete: stale data cleanup warning: ${cleanupErr.message}`);
-        }
+        const windowsDeleted = result.deleted_windows ?? 0;
 
         app.log.info(
           `[${localTimestamp()}] Bulk event deletion: ${result.deleted_events} events, ${result.deleted_scores} scores, ` +
@@ -2039,8 +2128,14 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
           message: `Successfully deleted ${result.deleted_events} events, ${result.deleted_scores} scores, and ${windowsDeleted} analysis windows.`,
         });
       } catch (err: any) {
-        app.log.error(`[${localTimestamp()}] Bulk event deletion failed: ${err.message}`);
-        return reply.code(500).send({ error: `Deletion failed: ${err.message}` });
+        if (err instanceof AmbiguousEventOwner) {
+          return reply.code(409).send({ error: err.message, code: err.code });
+        }
+        if (err.code === '40001' || err.code === '40P01') {
+          return reply.code(409).send({ error: 'The selection changed. Review the period before trying again.' });
+        }
+        app.log.error(`[${localTimestamp()}] Bulk event deletion failed: ${err.code ?? 'database error'}`);
+        return reply.code(500).send({ error: 'Deletion failed. Check the server log.' });
       }
     },
   );

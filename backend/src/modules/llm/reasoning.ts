@@ -7,6 +7,8 @@
  * is omitted unless the model identifier looks like a reasoning model.
  */
 
+import { toUSVString } from 'node:util';
+
 export const REASONING_EFFORT_VALUES = [
   'auto',
   'none',
@@ -29,7 +31,7 @@ export const REASONING_EFFORT_OPTIONS: Array<{
   hint: string;
 }> = [
   { value: 'auto', label: 'Provider default', hint: 'Omit the parameter; the model uses its own default.' },
-  { value: 'none', label: 'None', hint: 'No extra reasoning. Fastest. GPT-5.1 and newer.' },
+  { value: 'none', label: 'None', hint: 'Disable extra reasoning where supported, including Luna and Terra.' },
   { value: 'minimal', label: 'Minimal', hint: 'Very little reasoning. Original GPT-5 family.' },
   { value: 'low', label: 'Low', hint: 'Light reasoning. Lower cost and latency.' },
   { value: 'medium', label: 'Medium', hint: 'Balanced quality and cost. Typical default on reasoning models.' },
@@ -73,7 +75,11 @@ export function shouldApplyReasoningEffort(
   model: string,
   setting: ReasoningEffortSetting,
 ): boolean {
-  return setting !== 'auto' && isReasoningModel(model);
+  if (setting === 'auto' || !isReasoningModel(model)) return false;
+  const name = model.trim().toLowerCase().replace(/^.*\//, '').replace(/-(latest|\d{4}-\d{2}-\d{2})$/, '');
+  if (setting === 'minimal' && /^gpt-6(?:[.-]|$)/.test(name)) return false;
+  if (setting === 'none' && ['gpt-6.2-sol', 'gpt-6.2-astra', 'gpt-6.3-astra'].includes(name)) return false;
+  return true;
 }
 
 /**
@@ -112,7 +118,9 @@ export interface ChatCompletionBodyOpts {
 export function buildChatCompletionBody(opts: ChatCompletionBodyOpts): Record<string, unknown> {
   const body: Record<string, unknown> = {
     model: opts.model,
-    messages: opts.messages,
+    // JSON.stringify escapes a lone UTF-16 surrogate, but strict JSON readers
+    // may reject that escape. Repair only unpaired code units on every path.
+    messages: opts.messages.map(m => ({ ...m, content: toUSVString(m.content) })),
   };
   const reasoning = isReasoningModel(opts.model);
 

@@ -1,13 +1,18 @@
 import type { Knex } from 'knex';
+import { startVectorWorker } from '../features/vectorStore.js';
 import { localTimestamp } from '../../config/index.js';
 import { logger } from '../../config/logger.js';
 import { type LlmAdapter, OpenAiAdapter } from '../llm/adapter.js';
 import { resolveAiConfig } from '../llm/aiConfig.js';
-import { recalcEffectiveScores } from '../events/recalcScores.js';
+import { localPageStats } from './localPageStats.js';
 import { runPerEventScoringJob } from './scoringJob.js';
-import { createWindows, getUnanalyzedWindows } from './windowing.js';
-import { metaAnalyzeWindow, WindowNotReadyError } from './metaAnalyze.js';
-import { evaluateAlerts } from '../alerting/evaluator.js';
+import { scoringRetries } from './scoringRetries.js';
+import { createWindows } from './windowing.js';
+import { refreshReopenedScores } from '../events/recalcQueue.js';
+import { nextAnalysisWake, withPipelineLeader } from './analysisQueue.js';
+import { runWindowWorkers } from './windowWorkers.js';
+import { metaAnalyzeWindow } from './metaAnalyze.js';
+import { evaluateAlerts, drainAlertOutbox } from '../alerting/evaluator.js';
 import { runGroupingEngine } from '../discovery/groupingEngine.js';
 import { getLlmHealth, isLlmPaused } from '../llm/llmCircuit.js';
 
@@ -61,112 +66,161 @@ async function syncAdapterConfig(db: Knex, llm: OpenAiAdapter): Promise<void> {
   });
 }
 
-/**
- * Pipeline orchestrator: runs the full scoring pipeline periodically.
- *
- * 1. Per-event scoring (dedup + LLM)
- * 2. Create windows
- * 3. Meta-analyze each new window
- * 4. Evaluate alerts only for windows that were successfully meta-analyzed
- *
- * Call this on a schedule (e.g. every 5 minutes) or after ingest.
- */
-export async function runPipeline(
+interface PipelineResult {
+  scored: number;
+  windows: number;
+  analyzed: number;
+  retryMs?: number;
+  batchWakeAt?: number;
+}
+
+async function workWindows(db: Knex, llm: LlmAdapter, weight: number) {
+  return runWindowWorkers(db, {
+    paused: async () => isLlmPaused(await getLlmHealth(db)),
+    analyze: async job => { await metaAnalyzeWindow(db, llm, job.window_id, { wMeta: weight, historical: job.historical }); },
+    alert: async job => { await evaluateAlerts(db, job.window_id); },
+  });
+}
+
+/** A scheduled paid failure already has a local delay. Do not charge that
+ * delay to healthy senders, or sleep until the next window when time is up. */
+export function pipelineRetryMs(
+  backlog: { ready: boolean; next_due: Date | string | null },
+  active: boolean,
+  workerRejected: boolean,
+  scoring: { errors: number; deferredErrors?: number; morePending?: boolean } | undefined,
+  nextTemplateAt: string | null,
+  now = Date.now(),
+): number | undefined {
+  if (workerRejected || (scoring?.errors ?? 0) > (scoring?.deferredErrors ?? 0)) return 30_000;
+  if (backlog.ready || scoring?.morePending) return active ? 5_000 : 30_000;
+  const due = [backlog.next_due, nextTemplateAt]
+    .map(t => t == null ? NaN : new Date(t).getTime()).filter(Number.isFinite);
+  if (due.length) return Math.max(5_000, Math.min(60_000, Math.min(...due) - now));
+}
+
+const SCAN_INTERVAL_MS = 60_000;
+const LOCAL_MARGIN_MS = 15_000;
+type PipelineOptions = { windowMinutes?: number; wMeta?: number; chunkSize?: number };
+interface ScheduledPass {
+  workersStartedAt?: number;
+  missedScanAt?: number;
+  localMs: number;
+  batchLive: boolean;
+  stopped: () => boolean;
+}
+
+function timeForLocalPage(scanStartedAt: number) {
+  // Never wrap a stale scan into a fresh interval. SQL can take longer than
+  // the interval and the next scanner callback might already be queued.
+  const age = Date.now() - scanStartedAt;
+  return age >= 0 && age <= SCAN_INTERVAL_MS - LOCAL_MARGIN_MS;
+}
+
+async function localPage(db: Knex, llm: LlmAdapter, cfg: Awaited<ReturnType<typeof loadPipelineConfig>>) {
+  return runPerEventScoringJob(db, llm, {
+    localOnly: true, chunkSize: Math.min(cfg.scoring_chunk_size, 2000),
+    normalizeSql: cfg.normalize_sql_statements,
+  });
+}
+
+export function runPipeline(db: Knex, llm: LlmAdapter, options?: PipelineOptions): Promise<PipelineResult> {
+  return runPass(db, llm, options);
+}
+
+let lastHousekeeping = 0;
+async function runPass(
   db: Knex,
   llm: LlmAdapter,
-  options?: { windowMinutes?: number; wMeta?: number; chunkSize?: number },
-): Promise<{ scored: number; windows: number; analyzed: number }> {
-  const start = Date.now();
-  logger.debug(`[${localTimestamp()}] Pipeline run started.`);
-
-  try {
-    // Load pipeline config from DB (runtime-configurable via UI)
-    const pipeCfg = await loadPipelineConfig(db);
-
-    // 1. Per-event scoring — processes ALL unscored events in a loop
-    const scoringResult = await runPerEventScoringJob(db, llm, {
-      chunkSize: options?.chunkSize ?? pipeCfg.scoring_chunk_size,
-      normalizeSql: pipeCfg.normalize_sql_statements,
-    });
-
-    if (scoringResult.llmPaused) {
-      const health = await getLlmHealth(db);
-      logger.warn(
-        `[${localTimestamp()}] Pipeline: skipping windowing and meta-analysis while LLM is paused` +
-        `${health.pause_until ? ` until ${health.pause_until}` : ''}.`,
-      );
-      return { scored: scoringResult.scored, windows: 0, analyzed: 0 };
+  options?: PipelineOptions,
+  pass?: ScheduledPass,
+): Promise<PipelineResult> {
+  const empty = { scored: 0, windows: 0, analyzed: 0 };
+  const result = await withPipelineLeader(db, async () => {
+    const cfg = await loadPipelineConfig(db);
+    const windows = await createWindows(db, { windowMinutes: options?.windowMinutes ?? cfg.window_minutes });
+    // Preserve this deadline if a slow sibling runs past it. A snapshot
+    // taken only at the end would no longer include an already due retry.
+    const wakeBefore = scoringRetries(db).snapshot().next_at;
+    // Independent progress: a long per-event batch cannot hold up completed windows.
+    // One producer and a bounded window dispatcher share the existing pool.
+    if (pass) pass.workersStartedAt = Date.now();
+    const [events, summaries] = await Promise.allSettled([
+      runPerEventScoringJob(db, llm, {
+        chunkSize: options?.chunkSize ?? cfg.scoring_chunk_size,
+        normalizeSql: cfg.normalize_sql_statements, maxChunks: 1, passMs: 90_000, prioritizeLive: true,
+        batchLive: pass?.batchLive,
+      }),
+      workWindows(db, llm, options?.wMeta ?? cfg.effective_score_meta_weight),
+    ]);
+    if (events.status === 'rejected') logger.error('Per-event processing failed', events.reason);
+    if (summaries.status === 'rejected') logger.error('Window processing failed', summaries.reason);
+    const scoring = events.status === 'fulfilled' ? events.value : undefined;
+    const analyzed = summaries.status === 'fulfilled' ? summaries.value : 0;
+    // Window analysis commits its own effective scores after all inputs are
+    // ready. Never rescan the entire dashboard period on a scheduler tick.
+    // Recalculation for explicit configuration and ACK changes is separate.
+    if (Date.now() - lastHousekeeping >= 15 * 60_000) {
+      lastHousekeeping = Date.now();
+      try { await runGroupingEngine(db); }
+      catch (err) { logger.warn('Discovery grouping failed', err); }
     }
-
-    // 1b. Propagate new event scores into existing effective_scores
-    if (scoringResult.scored > 0) {
+    const backlog = await nextAnalysisWake(db);
+    const active = (scoring?.scored ?? 0) > 0 || analyzed > 0;
+    // Do not interpret a rejected worker as an idle queue. A failure needs
+    // a bounded retry even when there are no closed windows yet.
+    const wakeAfter = scoringRetries(db).snapshot().next_at;
+    let retryMs = pipelineRetryMs(backlog, active,
+      events.status === 'rejected' || summaries.status === 'rejected', scoring,
+      wakeBefore && (!wakeAfter || wakeBefore < wakeAfter) ? wakeBefore : wakeAfter);
+    let batchWakeAt = scoring?.batchWakeAt;
+    if (batchWakeAt !== undefined && retryMs !== undefined && scoring?.errors === 0 &&
+        summaries.status === 'fulfilled' && !wakeBefore && !wakeAfter) {
+      retryMs = Math.min(retryMs, Math.max(2_000, batchWakeAt - Date.now()));
+    }
+    // The minute scanner cannot run a local page during this pass. Catch up
+    // once under the same leader, only when about to enter ordinary idle.
+    // localOnly rechecks provider pause/probe state before reading any events.
+    if (pass?.missedScanAt !== undefined && !pass.stopped() && retryMs === undefined &&
+        scoring?.errors === 0 && !scoring.llmPaused && timeForLocalPage(pass.missedScanAt)) {
+      const began = performance.now();
       try {
-        await recalcEffectiveScores(db, null);
-      } catch (err) {
-        logger.warn(`[${localTimestamp()}] Pipeline: recalcEffectiveScores failed:`, err);
-      }
-    }
-
-    // 2. Create windows
-    const windows = await createWindows(db, {
-      windowMinutes: options?.windowMinutes ?? pipeCfg.window_minutes,
-    });
-
-    const pending = await getUnanalyzedWindows(db, { lookbackHours: 168, limit: 40 });
-    const byId = new Map<string, { id: string; system_id: string; from_ts: string; to_ts: string }>();
-    for (const w of [...windows, ...pending]) {
-      byId.set(w.id, w);
-    }
-    const toAnalyze = [...byId.values()];
-
-    // 3. Meta-analyze each new or previously unfinished window
-    const analyzedWindows: typeof windows = [];
-    for (const w of toAnalyze) {
-      try {
-        await metaAnalyzeWindow(db, llm, w.id, {
-          wMeta: options?.wMeta ?? pipeCfg.effective_score_meta_weight,
-        });
-        analyzedWindows.push(w);
-      } catch (err) {
-        if (err instanceof WindowNotReadyError) {
-          logger.info(`[${localTimestamp()}] Meta-analyze deferred for window ${w.id}: ${err.message}`);
-          continue;
+        const page = await localPage(db, llm, cfg);
+        if (page.batchWakeAt !== undefined) {
+          batchWakeAt = Math.min(batchWakeAt ?? Infinity, page.batchWakeAt);
         }
-        logger.error(`[${localTimestamp()}] Meta-analyze failed for window ${w.id}:`, err);
-      }
-      const healthAfter = await getLlmHealth(db);
-      if (isLlmPaused(healthAfter)) {
-        logger.warn(`[${localTimestamp()}] Pipeline: LLM paused during meta-analysis, stopping further windows this run.`);
-        break;
-      }
+      } catch (err) { logger.error('Local event scoring failed', err); }
+      pass.localMs = Math.floor(performance.now() - began);
     }
+    return { scored: scoring?.scored ?? 0, windows: windows.length, analyzed, retryMs,
+      ...(batchWakeAt !== undefined ? { batchWakeAt } : {}) };
+  });
+  return result ?? { ...empty, retryMs: 30_000 };
+}
 
-    // 4. Evaluate alerting rules ONLY for successfully analyzed windows
-    for (const w of analyzedWindows) {
-      try {
-        await evaluateAlerts(db, w.id);
-      } catch (err) {
-        logger.error(`[${localTimestamp()}] Alert evaluation failed for window ${w.id}:`, err);
-      }
-    }
-
-    // 5. Run discovery grouping engine (non-critical, checks enabled internally)
+/** Scanning persists closed intervals with or without a configured provider.
+ * Only the scheduler decides whether a normal idle timer should wake up. */
+export function startWindowScanner(db: Knex, afterScan?: (startedAt: number) => Promise<void>): { stop: () => void } {
+  let stopped = false;
+  let busy = false;
+  async function scan() {
+    if (stopped || busy) return;
+    busy = true;
+    const startedAt = Date.now();
     try {
-      await runGroupingEngine(db);
+      const cfg = await loadPipelineConfig(db);
+      if (!stopped) await createWindows(db, { windowMinutes: cfg.window_minutes, stopped: () => stopped });
+      if (!stopped && afterScan) await afterScan(startedAt);
     } catch (err) {
-      logger.warn(`[${localTimestamp()}] Discovery grouping engine failed:`, err);
+      logger.error('Scheduled window scan failed', err);
+    } finally {
+      busy = false;
     }
-
-    const elapsed = Date.now() - start;
-    logger.debug(
-      `[${localTimestamp()}] Pipeline run complete in ${elapsed}ms. Scored=${scoringResult.scored}, Windows=${windows.length}, Analyzed=${analyzedWindows.length}`,
-    );
-
-    return { scored: scoringResult.scored, windows: windows.length, analyzed: analyzedWindows.length };
-  } catch (err) {
-    logger.error(`[${localTimestamp()}] Pipeline run failed:`, err);
-    return { scored: 0, windows: 0, analyzed: 0 };
   }
+  const timer = setInterval(scan, SCAN_INTERVAL_MS);
+  timer.unref();
+  void scan();
+  return { stop() { stopped = true; clearInterval(timer); } };
 }
 
 /**
@@ -184,8 +238,146 @@ export function startPipelineScheduler(
   let stopped = false;
   let currentTimer: ReturnType<typeof setTimeout> | null = null;
   let currentIntervalMs = 15 * 60_000; // will be overwritten on first config load
+  // A closed window may arrive seconds after an idle tick has chosen to
+  // sleep for two hours. Only advance a regular timer, never a provider
+  // pause, an error retry or a scheduled drain. Recheck after the SQL await.
+  let idleTimer: ReturnType<typeof setTimeout> | null = null;
+  let idleUntil = 0;
+  let localRun: Promise<void> | undefined;
+  let refreshing = false;
+  let warm = false;
+  let blocked: 'config' | 'pause' | undefined;
+  let pass: ScheduledPass | undefined;
+  let midpointTimer: ReturnType<typeof setTimeout> | undefined;
+  const scanner = startWindowScanner(db, async startedAt => {
+    // A quiet minute can still contain many cache hits. Use at most one
+    // more local page, anchored to the scan rather than its SQL completion.
+    // When a scan runs late, leave the remaining time for regular work.
+    if (midpointTimer) clearTimeout(midpointTimer);
+    midpointTimer = undefined;
+    const untilHalf = startedAt + SCAN_INTERVAL_MS / 2 - Date.now();
+    if (!stopped && untilHalf >= LOCAL_MARGIN_MS && untilHalf <= SCAN_INTERVAL_MS / 2) {
+      const timer = setTimeout(async function midpoint() {
+        if (midpointTimer !== timer || stopped) return;
+        midpointTimer = undefined;
+        try { await scoreDuringIdle(startedAt, true); }
+        catch (err) { logger.error('Midpoint local scan failed', err); }
+      }, untilHalf);
+      midpointTimer = timer;
+      timer.unref();
+    }
+    if (!stopped && !refreshing) {
+      refreshing = true;
+      void refreshReopenedScores(db)
+        .catch(err => logger.error('Deferred event score refresh failed', err))
+        .finally(() => { refreshing = false; });
+    }
+    // Earlier scans (including startup) are already covered by the regular
+    // event read. Remember only the latest scan skipped by these workers.
+    if (pass?.workersStartedAt !== undefined && startedAt >= pass.workersStartedAt) {
+      pass.missedScanAt = startedAt;
+    }
+    // A provider can be resumed on another replica. Only recheck timers
+    // parked specifically for a missing key or a provider pause. A failure,
+    // paid retry or in-flight tick must keep its own deadline.
+    if (blocked && currentTimer && !running && !stopped) {
+      const pending = currentTimer;
+      const why = blocked;
+      const unchanged = () => !stopped && !running && currentTimer === pending && blocked === why;
+      if (why === 'config') {
+        const cfg = await resolveAiConfig(db);
+        if (!unchanged()) return;
+        llm.updateConfig({ apiKey: cfg.apiKey, model: cfg.model, baseUrl: cfg.baseUrl,
+          reasoningEffort: cfg.reasoningEffort });
+        if (!llm.isConfigured()) return;
+      }
+      const health = await getLlmHealth(db);
+      if (!unchanged() || isLlmPaused(health)) return;
+      // A read failure returns default health. Require positive evidence of
+      // recovery before advancing a pause timer, even if a window is ready.
+      if (why === 'pause' && (health.state !== 'ok' || !health.recovered_at)) return;
+      clearTimeout(pending);
+      blocked = undefined;
+      scheduleIn(2_000);
+      return;
+    }
+    await scoreDuringIdle(startedAt, false);
+  });
+
+  async function scoreDuringIdle(startedAt: number, between: boolean) {
+    const expected = idleTimer;
+    if (!expected || stopped || running || currentTimer !== expected) return;
+    if (between && (!warm || localRun || idleUntil - Date.now() < LOCAL_MARGIN_MS || !timeForLocalPage(startedAt))) return;
+    const readyWindow = () => db('analysis_jobs').whereRaw('NOT held AND available_at <= now()')
+      .first('window_id');
+    const ready = await readyWindow();
+    const sameIdleTimer = () => !stopped && !running && currentTimer === expected && idleTimer === expected;
+    if (!sameIdleTimer()) return;
+    if (!ready) {
+      // Windows are sparse even with a busy sender. Spend the gap on one
+      // local PG page. Only real misses may advance the next regular tick.
+      let due: number | undefined;
+      const eligible = () => sameIdleTimer() && timeForLocalPage(startedAt) && idleUntil - Date.now() >= LOCAL_MARGIN_MS;
+      if (localRun || !eligible()) return;
+      localRun = withPipelineLeader(db, async () => {
+        if (!eligible()) return;
+        const cfg = await loadPipelineConfig(db);
+        if (!eligible()) return;
+        // A different leader can enqueue a ready window between our
+        // first read and acquiring leadership. The optional pass yields.
+        if (between && (await readyWindow() || !eligible())) return;
+        if (!between) {
+          due = (await localPage(db, llm, cfg)).batchWakeAt;
+          return;
+        }
+        const start = performance.now();
+        localPageStats.midpoint_passes++;
+        try {
+          const page = await localPage(db, llm, cfg);
+          localPageStats.midpoint_scored += page.scored;
+          if (page.errors) localPageStats.midpoint_errors++;
+          due = page.batchWakeAt;
+        } catch (err) {
+          localPageStats.midpoint_errors++;
+          throw err;
+        } finally {
+          const elapsed = Math.round(performance.now() - start);
+          localPageStats.midpoint_elapsed_ms += elapsed;
+          localPageStats.midpoint_longest_ms = Math.max(localPageStats.midpoint_longest_ms, elapsed);
+        }
+      }).catch(err => logger.error('Local event scoring failed', err));
+      try { await localRun; } finally { localRun = undefined; }
+      // The regular timer or stop() may have won while SQL held the lock.
+      if (!sameIdleTimer() || due === undefined) return;
+      const delay = Math.max(2_000, due - Date.now());
+      if (Date.now() + delay >= idleUntil) return;
+      clearTimeout(expected);
+      if (between) localPageStats.midpoint_wakes++;
+      setIdleTimer(delay);
+      return;
+    }
+    // Only the minute scanner is allowed to wake the scheduler for windows.
+    if (between) return;
+    clearTimeout(expected);
+    idleTimer = null;
+    scheduleIn(2_000);
+  }
+
+  // Notification retries must also run during API quota pauses and empty ticks.
+  let draining = false;
+  const deliveryTimer = setInterval(async () => {
+    if (stopped || draining) return;
+    draining = true;
+    try { await drainAlertOutbox(db); }
+    catch (err) { logger.error('Alert delivery tick failed', err); }
+    finally { draining = false; }
+  }, 10_000);
+  deliveryTimer.unref();
+  const stopVectors = startVectorWorker(db);
 
   async function tick() {
+    idleTimer = null;
+    blocked = undefined;
     if (stopped) return;
     if (running) {
       logger.warn(`[${localTimestamp()}] Pipeline: previous run still in progress, skipping.`);
@@ -194,10 +386,14 @@ export function startPipelineScheduler(
     }
     running = true;
     try {
+      // A delayed DB call may outlive the timer margin. Wait for our own
+      // leader release instead of treating a local pass as another server.
+      if (localRun) await localRun;
+      if (stopped) return;
       await syncAdapterConfig(db, llm);
 
       if (!llm.isConfigured()) {
-        void scheduleNext(false);
+        void scheduleNext(false, false);
         return;
       }
 
@@ -212,11 +408,14 @@ export function startPipelineScheduler(
           `${health.reason ? ` (${health.reason})` : ''} until ${health.pause_until}. ` +
           `Retrying in ${Math.round(delay / 1000)}s.`,
         );
+        blocked = 'pause';
+        warm = false;
         void scheduleIn(delay);
         return;
       }
 
-      const result = await runPipeline(db, llm);
+      pass = { localMs: 0, stopped: () => stopped, batchLive: warm };
+      const result = await runPass(db, llm, undefined, pass);
       const healthAfter = await getLlmHealth(db);
       if (isLlmPaused(healthAfter)) {
         const until = healthAfter.pause_until ? Date.parse(healthAfter.pause_until) : NaN;
@@ -226,15 +425,23 @@ export function startPipelineScheduler(
         logger.warn(
           `[${localTimestamp()}] Pipeline: LLM paused during this run; retrying in ${Math.round(delay / 1000)}s.`,
         );
+        blocked = 'pause';
+        warm = false;
         void scheduleIn(delay);
         return;
       }
+      warm = true;
+      if (result.retryMs !== undefined) {
+        scheduleIn(result.retryMs);
+        return;
+      }
       const hadActivity = result.scored > 0 || result.analyzed > 0;
-      void scheduleNext(hadActivity);
+      void scheduleNext(hadActivity, true, pass.localMs, result.batchWakeAt);
     } catch (err) {
       logger.error(`[${localTimestamp()}] Pipeline tick error:`, err);
-      void scheduleNext(false);
+      scheduleIn(60_000);
     } finally {
+      pass = undefined;
       running = false;
     }
   }
@@ -244,7 +451,17 @@ export function startPipelineScheduler(
     currentTimer = setTimeout(tick, ms);
   }
 
-  async function scheduleNext(hadActivity: boolean) {
+  function setIdleTimer(delay: number, canWake = true) {
+    currentTimer = setTimeout(tick, delay);
+    idleUntil = Date.now() + delay;
+    idleTimer = canWake ? currentTimer : null;
+    if (!canWake) {
+      blocked = 'config';
+      warm = false;
+    }
+  }
+
+  async function scheduleNext(hadActivity: boolean, canWake = true, localMs = 0, batchWakeAt?: number) {
     if (stopped) return;
 
     let minMs = 15 * 60_000;
@@ -270,7 +487,10 @@ export function startPipelineScheduler(
       );
     }
 
-    currentTimer = setTimeout(tick, currentIntervalMs);
+    // Keep adaptive backoff independent of the temporary live deadline.
+    const remaining = Math.max(0, currentIntervalMs - localMs);
+    setIdleTimer(batchWakeAt === undefined ? remaining :
+      Math.min(remaining, Math.max(2_000, batchWakeAt - Date.now())), canWake);
   }
 
   // Kick-off: load config to set initial interval, then schedule first tick
@@ -284,12 +504,16 @@ export function startPipelineScheduler(
       `[${localTimestamp()}] Pipeline scheduler started (adaptive ${Math.round(currentIntervalMs / 1000)}s–` +
       `reads min/max from DB).`,
     );
-    currentTimer = setTimeout(tick, currentIntervalMs);
+    if (!stopped) scheduleIn(2000);
   })();
 
   return {
     stop: () => {
       stopped = true;
+      scanner.stop();
+      if (midpointTimer) clearTimeout(midpointTimer);
+      stopVectors();
+      clearInterval(deliveryTimer);
       if (currentTimer) clearTimeout(currentTimer);
       logger.info(`[${localTimestamp()}] Pipeline scheduler stopped.`);
     },

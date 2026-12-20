@@ -5,3 +5,10 @@ dist/
 .DS_Store
 *.sqlite
 *.sqlite3
+
+# Local replay measurements and anonymized fragments stay outside Git.
+/backend/bench/criterion6.json
+/backend/bench/eventFragments.json
+/backend/bench/windows.json.gz
+/backend/bench/usage-week.json
+bootstrap-secrets.txt

@@ -10,13 +10,53 @@ import {
 import { TracePanel } from './TracePanel';
 import { MultiSelect } from './MultiSelect';
 import { EuDateInput } from './EuDateInput';
-import { euToIso } from '../utils/dateTime';
+import { euToIso, isoToEu } from '../utils/dateTime';
 
 interface Props {
   onAuthError: () => void;
 }
 
 const PAGE_SIZE = 100;
+
+type Filters = {
+  q: string; q_mode: 'fulltext' | 'contains'; system_id: string;
+  severity: string[]; host: string[]; source_ip: string[]; program: string[];
+  from: string; to: string;
+};
+const EMPTY: Filters = {
+  q: '', q_mode: 'fulltext', system_id: '', severity: [], host: [],
+  source_ip: [], program: [], from: '', to: '',
+};
+type Sort = { sort_by: string; sort_dir: 'asc' | 'desc' };
+const DEFAULT_SORT: Sort = { sort_by: 'timestamp', sort_dir: 'desc' };
+type Results = SearchEventsResponse & { filters: Filters; sort: Sort; countedAt?: string };
+
+function searchParams(filters: Filters): SearchEventsParams | string {
+  const q = filters.q.trim();
+  if (filters.q_mode === 'contains' && Array.from(q).length < 3) {
+    return 'Enter at least 3 characters for a Contains search.';
+  }
+  const params: SearchEventsParams = {};
+  if (q) { params.q = q; params.q_mode = filters.q_mode; }
+  if (filters.system_id) params.system_id = filters.system_id;
+  for (const key of ['severity', 'host', 'source_ip', 'program'] as const) {
+    if (filters[key].length) params[key] = filters[key].join(',');
+  }
+  for (const key of ['from', 'to'] as const) {
+    const value = filters[key].trim();
+    if (!value) continue;
+    const iso = euToIso(value);
+    // Date constructors can silently turn 31 February into a day in March.
+    if (!iso || isoToEu(iso) !== value) {
+      return `Enter a valid ${key === 'from' ? 'From' : 'To'} date in DD-MM-YYYY HH:MM format.`;
+    }
+    params[key] = iso;
+  }
+  if (params.from && params.to && params.from > params.to) {
+    return 'From cannot be later than To.';
+  }
+  return params;
+}
 
 // ── EU date format helpers ────────────────────────────────────
 
@@ -95,31 +135,19 @@ export function EventExplorerView({ onAuthError }: Props) {
   // ── Facets (for filter dropdowns) ────────────────────────
   const [facets, setFacets] = useState<EventFacets | null>(null);
 
-  // ── Search state (defaults: today's date range) ──────────
-  const [query, setQuery] = useState('');
-  const [searchMode, setSearchMode] = useState<'fulltext' | 'contains'>('fulltext');
-  const [systemFilter, setSystemFilter] = useState('');
-  const [severityFilter, setSeverityFilter] = useState<string[]>([]);
-  const [hostFilter, setHostFilter] = useState<string[]>([]);
-  const [sourceIpFilter, setSourceIpFilter] = useState<string[]>([]);
-  const [programFilter, setProgramFilter] = useState<string[]>([]);
-  const [fromDate, setFromDate] = useState('');
-  const [toDate, setToDate] = useState('');
-  const [sortBy, setSortBy] = useState('timestamp');
-  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
-  const [page, setPage] = useState(1);
-  const [pageInput, setPageInput] = useState('');
-
-  // ── Results ──────────────────────────────────────────────
-  const [result, setResult] = useState<SearchEventsResponse | null>(null);
-  const [loading, setLoading] = useState(false);
+  // Edits stay separate from the filters that produced the visible page.
+  const [draft, setDraft] = useState(EMPTY);
+  const [result, setResult] = useState<Results | null>(null);
+  const [loading, setLoading] = useState<'search' | 'count' | null>(null);
   const [error, setError] = useState('');
+  const [pageInput, setPageInput] = useState<string | null>(null);
   const [expandedRow, setExpandedRow] = useState<string | null>(null);
   const [filtersExpanded, setFiltersExpanded] = useState(false);
-  const [hasSearched, setHasSearched] = useState(false);
-
-  // ── Filter-click trigger (triggers re-search after state updates) ─
-  const [filterTrigger, setFilterTrigger] = useState(0);
+  const edit = (patch: Partial<Filters>) => {
+    setDraft(prev => ({ ...prev, ...patch }));
+    setError('');
+    setPageInput(null);
+  };
 
   // ── Trace panel ──────────────────────────────────────────
   const [traceValue, setTraceValue] = useState<string | null>(null);
@@ -148,125 +176,90 @@ export function EventExplorerView({ onAuthError }: Props) {
   };
 
   const searchInputRef = useRef<HTMLInputElement>(null);
-  const initialLoadDone = useRef(false);
-  const latestSearchReqId = useRef(0);
-
-  /** The current search term for highlighting (kept in sync after search completes). */
-  const [activeHighlight, setActiveHighlight] = useState('');
-
-  // Load facets on mount
-  useEffect(() => {
-    fetchEventFacets()
-      .then(setFacets)
-      .catch((err) => {
-        if (err.message?.includes('Authentication')) onAuthError();
+  const active = useRef<{ key: string; controller: AbortController } | null>(null);
+  const doSearch = useCallback(async (filters: Filters, options: {
+    page?: number; sort?: Sort; count?: boolean; previous?: Results;
+  } = {}) => {
+    const { page = 1, sort = DEFAULT_SORT, count = false, previous } = options;
+    const params = searchParams(filters);
+    if (typeof params === 'string') {
+      active.current?.controller.abort();
+      active.current = null;
+      setLoading(null);
+      setError(params);
+      return;
+    }
+    // Preserve the server's 30-day boundary across count, sort and page requests.
+    if (previous?.applied_from) params.from = previous.applied_from;
+    if (previous?.received_through) params.received_through = previous.received_through;
+    const request = { ...params, ...sort, page, limit: PAGE_SIZE, include_total: count };
+    const key = JSON.stringify([request, filters, !!previous]);
+    if (active.current?.key === key) return;
+    active.current?.controller.abort();
+    const controller = new AbortController();
+    active.current = { key, controller };
+    setLoading(count ? 'count' : 'search');
+    setError('');
+    setPageInput(null);
+    if (!previous) setResult(null);
+    try {
+      const data = await searchEvents(request, controller.signal);
+      if (controller.signal.aborted) return;
+      // A requested count belongs to this search only. Never re-count on every
+      // page. Discard the snapshot if the new page contradicts it.
+      const known = previous?.total;
+      const end = (data.page - 1) * data.limit + data.events.length;
+      const consistent = known != null && (data.has_more ? known > end : known === end);
+      setResult({
+        ...data, filters, sort,
+        total: data.total ?? (consistent ? known : null),
+        countedAt: data.total != null ? new Date().toLocaleTimeString() : previous?.countedAt,
+        applied_from: data.applied_from ?? previous?.applied_from,
       });
+      setExpandedRow(null);
+    } catch (err: unknown) {
+      if (controller.signal.aborted) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('Authentication')) onAuthError();
+      else setError(msg);
+    } finally {
+      if (!controller.signal.aborted) {
+        active.current = null;
+        setLoading(null);
+      }
+    }
   }, [onAuthError]);
 
-  // Focus search on mount
   useEffect(() => {
+    let mounted = true;
     searchInputRef.current?.focus();
-  }, []);
+    // Cancel React's development preflight before it can issue duplicate reads.
+    queueMicrotask(() => {
+      if (!mounted) return;
+      fetchEventFacets().then(data => { if (mounted) setFacets(data); }).catch(err => {
+        if (mounted && err.message?.includes('Authentication')) onAuthError();
+      });
+      void doSearch(EMPTY);
+    });
+    return () => {
+      mounted = false;
+      active.current?.controller.abort();
+      active.current = null;
+    };
+  }, [doSearch, onAuthError]);
 
-  const doSearch = useCallback(
-    async (pageOverride?: number) => {
-      const reqId = ++latestSearchReqId.current;
-      setLoading(true);
-      setError('');
-      setExpandedRow(null);
-      const targetPage = pageOverride ?? page;
-
-      const params: SearchEventsParams = {
-        page: targetPage,
-        limit: PAGE_SIZE,
-        sort_by: sortBy,
-        sort_dir: sortDir,
-      };
-      if (query.trim()) {
-        params.q = query.trim();
-        params.q_mode = searchMode;
-      }
-      if (systemFilter) params.system_id = systemFilter;
-      if (severityFilter.length > 0) params.severity = severityFilter.join(',');
-      if (hostFilter.length > 0) params.host = hostFilter.join(',');
-      if (sourceIpFilter.length > 0) params.source_ip = sourceIpFilter.join(',');
-      if (programFilter.length > 0) params.program = programFilter.join(',');
-      const isoFrom = euToIso(fromDate);
-      const isoTo = euToIso(toDate);
-      if (isoFrom) params.from = isoFrom;
-      if (isoTo) params.to = isoTo;
-
-      try {
-        const data = await searchEvents(params);
-        if (reqId !== latestSearchReqId.current) return;
-        setResult(data);
-        setPage(targetPage);
-        setHasSearched(true);
-        // Update highlight term based on "contains" mode (full-text tokenizes differently)
-        setActiveHighlight(searchMode === 'contains' ? query.trim() : '');
-      } catch (err: unknown) {
-        if (reqId !== latestSearchReqId.current) return;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (msg.includes('Authentication')) {
-          onAuthError();
-        } else {
-          setError(msg);
-        }
-      } finally {
-        if (reqId === latestSearchReqId.current) {
-          setLoading(false);
-        }
-      }
-    },
-    [query, searchMode, systemFilter, severityFilter, hostFilter, sourceIpFilter, programFilter, fromDate, toDate, sortBy, sortDir, page, onAuthError],
-  );
-
-  // ── Auto-load today's events on mount ─────────────────────
-  useEffect(() => {
-    if (!initialLoadDone.current) {
-      initialLoadDone.current = true;
-      doSearch(1);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
-  const handleSearch = () => {
-    setPage(1);
-    doSearch(1);
-  };
-
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter') handleSearch();
-  };
-
+  const changed = !!result && JSON.stringify(result.filters) !== JSON.stringify(draft);
+  const locked = !!loading || changed;
+  const sort = result?.sort ?? DEFAULT_SORT;
+  const handleSearch = () => { void doSearch(draft, { sort }); };
   const handleSort = (column: string) => {
-    if (sortBy === column) {
-      setSortDir((d) => (d === 'desc' ? 'asc' : 'desc'));
-    } else {
-      setSortBy(column);
-      setSortDir('desc');
-    }
+    if (!result || locked) return;
+    const sort_dir = sort.sort_by === column && sort.sort_dir === 'desc' ? 'asc' : 'desc';
+    void doSearch(result.filters, { sort: { sort_by: column, sort_dir }, previous: result });
   };
-
-  // When sort changes, auto re-search if we already have results
-  useEffect(() => {
-    if (hasSearched) {
-      doSearch(1);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sortBy, sortDir]);
-
-  // When a filter is clicked (from table values), re-search after state batches
-  useEffect(() => {
-    if (filterTrigger > 0 && hasSearched) {
-      doSearch(1);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [filterTrigger]);
-
-  const handlePageChange = (newPage: number) => {
-    setPageInput('');
-    doSearch(newPage);
+  const handlePageChange = (page: number) => {
+    if (!result || locked || page === result.page || !Number.isInteger(page) || page < 1) return;
+    void doSearch(result.filters, { page, sort, previous: result });
   };
 
   const toggleRow = (id: string) => {
@@ -274,14 +267,13 @@ export function EventExplorerView({ onAuthError }: Props) {
   };
 
   const handleClickFilter = (field: 'host' | 'source_ip' | 'program' | 'severity', value: string) => {
-    const addToFilter = (prev: string[], v: string) =>
-      prev.includes(v) ? prev : [...prev, v];
-    if (field === 'host') setHostFilter((prev) => addToFilter(prev, value));
-    else if (field === 'source_ip') setSourceIpFilter((prev) => addToFilter(prev, value));
-    else if (field === 'program') setProgramFilter((prev) => addToFilter(prev, value));
-    else if (field === 'severity') setSeverityFilter((prev) => addToFilter(prev, value));
+    if (!result || locked) return;
+    const values = result.filters[field];
+    if (values.includes(value)) return;
+    const next = { ...result.filters, [field]: [...values, value] };
+    setDraft(next);
     setFiltersExpanded(true);
-    setFilterTrigger((t) => t + 1);
+    void doSearch(next, { sort });
   };
 
   const handleTrace = (event: LogEvent) => {
@@ -300,30 +292,27 @@ export function EventExplorerView({ onAuthError }: Props) {
   };
 
   const clearFilters = () => {
-    setQuery('');
-    setSystemFilter('');
-    setSeverityFilter([]);
-    setHostFilter([]);
-    setSourceIpFilter([]);
-    setProgramFilter([]);
-    setFromDate('');
-    setToDate('');
-    setSortBy('timestamp');
-    setSortDir('desc');
-    setPage(1);
-    setActiveHighlight('');
+    setDraft(EMPTY);
+    setPageInput(null);
+    setExpandedRow(null);
+    setTraceValue(null);
+    setResult(null);
+    setError('');
+    void doSearch(EMPTY);
   };
 
   const sortIndicator = (col: string) => {
-    if (sortBy !== col) return ' \u21C5';
-    return sortDir === 'desc' ? ' \u2193' : ' \u2191';
+    if (sort.sort_by !== col) return ' \u21C5';
+    return sort.sort_dir === 'desc' ? ' \u2193' : ' \u2191';
   };
 
-  const totalPages = result ? Math.ceil(result.total / result.limit) : 0;
-
-  const hasActiveFilters = query.trim() !== '' || systemFilter !== '' || severityFilter.length > 0 ||
-    hostFilter.length > 0 || sourceIpFilter.length > 0 || programFilter.length > 0 ||
-    fromDate !== '' || toDate !== '';
+  const page = result?.page ?? 1;
+  const totalPages = result?.total != null ? Math.ceil(result.total / result.limit) : null;
+  const start = result ? (page - 1) * result.limit + 1 : 1;
+  const jump = Number(pageInput);
+  const canJump = totalPages != null && Number.isInteger(jump) && jump >= 1 && jump <= totalPages && jump !== page;
+  const activeHighlight = result?.filters.q_mode === 'contains' ? result.filters.q.trim() : '';
+  const hasActiveFilters = result && JSON.stringify(result.filters) !== JSON.stringify(EMPTY);
 
   /** Render message with optional keyword highlighting. */
   const renderMessage = (text: string) => {
@@ -340,23 +329,24 @@ export function EventExplorerView({ onAuthError }: Props) {
             ref={searchInputRef}
             type="text"
             className="ee-search-input"
-            placeholder={searchMode === 'fulltext' ? 'Search events (smart)...' : 'Search for exact text...'}
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            onKeyDown={handleKeyDown}
+            placeholder={draft.q_mode === 'fulltext' ? 'Search events (smart)...' : 'Text to find (3+ characters)'}
+            value={draft.q}
+            onChange={(e) => edit({ q: e.target.value })}
+            onKeyDown={e => { if (e.key === 'Enter' && !e.nativeEvent.isComposing) handleSearch(); }}
             aria-label="Search events"
           />
           <select
             className="ee-mode-select"
-            value={searchMode}
-            onChange={(e) => setSearchMode(e.target.value as 'fulltext' | 'contains')}
+            aria-label="Search mode"
+            value={draft.q_mode}
+            onChange={(e) => edit({ q_mode: e.target.value as Filters['q_mode'] })}
             title="Search mode"
           >
             <option value="fulltext" title="Uses PostgreSQL full-text search with stemming and ranking">Smart search</option>
-            <option value="contains" title="Finds events containing the exact text (case-insensitive)">Exact match</option>
+            <option value="contains" title="Finds events containing the exact text (case-insensitive)">Contains</option>
           </select>
-          <button className="btn btn-accent" onClick={handleSearch} disabled={loading}>
-            {loading ? '...' : 'Search'}
+          <button className="btn btn-accent" onClick={handleSearch}>
+            Search
           </button>
         </div>
         <div className="ee-search-actions">
@@ -376,8 +366,8 @@ export function EventExplorerView({ onAuthError }: Props) {
       {filtersExpanded && (
         <div className="ee-filter-row">
           <div className="ee-filter-group">
-            <label>System</label>
-            <select value={systemFilter} onChange={(e) => setSystemFilter(e.target.value)}>
+            <label htmlFor="ee-system">System</label>
+            <select id="ee-system" value={draft.system_id} onChange={(e) => edit({ system_id: e.target.value })}>
               <option value="">All systems</option>
               {facets?.systems.map((s) => (
                 <option key={s.id} value={s.id}>{s.name}</option>
@@ -387,52 +377,100 @@ export function EventExplorerView({ onAuthError }: Props) {
           <div className="ee-filter-group">
             <label>Severity</label>
             <MultiSelect
-              value={severityFilter}
+              value={draft.severity}
               options={facets?.severities ?? []}
-              onChange={setSeverityFilter}
+              onChange={values => edit({ severity: values })}
               placeholder="All"
             />
           </div>
           <div className="ee-filter-group">
             <label>Host</label>
             <MultiSelect
-              value={hostFilter}
+              value={draft.host}
               options={facets?.hosts ?? []}
-              onChange={setHostFilter}
+              onChange={values => edit({ host: values })}
               placeholder="All"
             />
           </div>
           <div className="ee-filter-group">
             <label>Source IP</label>
             <MultiSelect
-              value={sourceIpFilter}
+              value={draft.source_ip}
               options={facets?.source_ips ?? []}
-              onChange={setSourceIpFilter}
+              onChange={values => edit({ source_ip: values })}
               placeholder="All"
             />
           </div>
           <div className="ee-filter-group">
             <label>Program</label>
             <MultiSelect
-              value={programFilter}
+              value={draft.program}
               options={facets?.programs ?? []}
-              onChange={setProgramFilter}
+              onChange={values => edit({ program: values })}
               placeholder="All"
             />
           </div>
           <div className="ee-filter-group">
-            <label>From</label>
-            <EuDateInput value={fromDate} onChange={setFromDate} />
+            <label style={{ display: 'grid', gap: 4 }}>From
+              <EuDateInput value={draft.from} onChange={value => edit({ from: value })} />
+            </label>
           </div>
           <div className="ee-filter-group">
-            <label>To</label>
-            <EuDateInput value={toDate} onChange={setToDate} />
+            <label style={{ display: 'grid', gap: 4 }}>To
+              <EuDateInput value={draft.to} onChange={value => edit({ to: value })} />
+            </label>
           </div>
         </div>
       )}
 
       {/* ── Error ────────────────────────────────────────── */}
       {error && <div className="error-msg" role="alert">{error}</div>}
+
+      {changed && result && (
+        <div className="ee-results-info" role="status" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <span>Filters changed. Search to apply them to the results below.</span>
+          <button className="btn btn-sm btn-outline" onClick={() => edit(result.filters)}>Undo changes</button>
+        </div>
+      )}
+
+      {result && (
+        <div className="ee-results-info" style={{ flexWrap: 'wrap', gap: 8 }}>
+          <div className="ee-total-count" aria-live="polite">
+            {result.events.length > 0 && (
+              <>Showing <strong>{start.toLocaleString()}–{(start + result.events.length - 1).toLocaleString()}</strong>{' '}</>
+            )}
+            {result.total !== null && (
+              <>{result.events.length ? 'of ' : 'Total '}<strong>{result.total.toLocaleString()}</strong>{' '}</>
+            )}
+            {result.events.length > 0 || result.total !== null
+              ? <>event{(result.total ?? result.events.length) !== 1 ? 's' : ''}</>
+              : 'No matches on this page'}
+            {result.total !== null && result.countedAt && <span className="ee-showing"> · Counted at {result.countedAt}</span>}
+            {result.received_through && (
+              <span className="ee-showing" title="Search again to include new arrivals."> · Received through {formatEuDate(result.received_through)}</span>
+            )}
+            {hasActiveFilters && <span className="ee-filtered-badge">Filtered</span>}
+            {result.applied_from ? (
+              <span className="ee-showing"> · From {formatEuDate(result.applied_from)} (30-day default)</span>
+            ) : (
+              <span className="ee-showing">
+                {result.filters.from && ` · From ${result.filters.from}`}
+                {result.filters.to && ` · To ${result.filters.to}`}
+                {!result.filters.from && !result.filters.to && (
+                  result.filters.q_mode === 'contains' ? ' · Server default period' : ' · All time'
+                )}
+              </span>
+            )}
+          </div>
+          {result.total === null && (result.has_more || page > 1) && (
+            <button type="button" className="btn btn-sm btn-outline" disabled={locked}
+              title="Count all matching events to enable page numbers. This can take longer."
+              onClick={() => void doSearch(result.filters, { page, sort, count: true, previous: result })}>
+              {loading === 'count' ? 'Counting…' : 'Get exact count'}
+            </button>
+          )}
+        </div>
+      )}
 
       {/* ── Results table ────────────────────────────────── */}
       {result && result.events.length > 0 && (
@@ -670,73 +708,38 @@ export function EventExplorerView({ onAuthError }: Props) {
       {loading && (
         <div className="loading" aria-live="polite">
           <div className="spinner" />
-          Searching events...
+          {loading === 'count' ? 'Counting all matching events…' : 'Searching events…'}
         </div>
       )}
 
-      {/* ── Footer: total count + pagination ─────────────── */}
-      {result && (
+      {/* ── Navigation uses the successful search, never edited controls. ── */}
+      {result && (page > 1 || result.has_more) && (
         <div className="ee-footer">
-          <div className="ee-total-count">
-            Total: <strong>{result.total.toLocaleString()}</strong> event{result.total !== 1 ? 's' : ''}
-            {hasActiveFilters && <span className="ee-filtered-badge">(filtered)</span>}
-            {result.events.length > 0 && (
-              <span className="ee-showing">
-                {' '}(showing {((result.page - 1) * result.limit) + 1}{'\u2013'}{Math.min(result.page * result.limit, result.total)})
-              </span>
-            )}
-            <span className="ee-date-range">
-              {fromDate || toDate
-                ? ` \u2014 ${fromDate ? `from ${fromDate}` : ''}${fromDate && toDate ? ' ' : ''}${toDate ? `to ${toDate}` : ''}`
-                : ' \u2014 (all time)'}
-            </span>
-          </div>
-          {totalPages > 1 && (
-            <div className="ee-pagination">
-              <button
-                className="btn btn-sm btn-outline"
-                disabled={page <= 1}
-                onClick={() => handlePageChange(page - 1)}
-              >
-                Previous
-              </button>
-              <span className="ee-page-display">
-                Page{' '}
-                <input
-                  type="number"
-                  className="ee-page-input"
-                  min={1}
-                  max={totalPages}
-                  value={pageInput || page}
-                  onChange={(e) => setPageInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter') {
-                      const num = parseInt(pageInput, 10);
-                      if (num >= 1 && num <= totalPages) {
-                        handlePageChange(num);
-                      }
-                      setPageInput('');
-                    }
-                  }}
-                  onBlur={() => {
-                    const num = parseInt(pageInput, 10);
-                    if (num >= 1 && num <= totalPages && num !== page) {
-                      handlePageChange(num);
-                    }
-                    setPageInput('');
-                  }}
-                />
-                {' '}of {totalPages}
-              </span>
-              <button
-                className="btn btn-sm btn-outline"
-                disabled={!result.has_more}
-                onClick={() => handlePageChange(page + 1)}
-              >
-                Next
-              </button>
-            </div>
-          )}
+          <nav className="ee-pagination" aria-label="Event pages" style={{ flexWrap: 'wrap', gap: 8 }}>
+            <button type="button" className="btn btn-sm btn-outline" disabled={locked || page <= 1}
+              onClick={() => handlePageChange(page - 1)}>
+              Previous
+            </button>
+            {totalPages != null && totalPages >= page ? (
+              <form className="ee-page-display" onSubmit={e => {
+                e.preventDefault();
+                if (canJump) handlePageChange(jump);
+              }}>
+                <label>
+                  Page{' '}
+                  <input type="number" className="ee-page-input" aria-label="Page number"
+                    min={1} max={totalPages} disabled={locked} value={pageInput ?? page}
+                    onChange={e => setPageInput(e.target.value)} />
+                </label>{' '}
+                of {totalPages.toLocaleString()}{' '}
+                <button className="btn btn-sm btn-outline" type="submit" disabled={locked || !canJump}>Go</button>
+              </form>
+            ) : <span className="ee-page-display">Page {page.toLocaleString()}</span>}
+            <button type="button" className="btn btn-sm btn-outline" disabled={locked || !result.has_more}
+              onClick={() => handlePageChange(page + 1)}>
+              Next
+            </button>
+          </nav>
         </div>
       )}
 

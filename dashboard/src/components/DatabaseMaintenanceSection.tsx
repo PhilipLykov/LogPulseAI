@@ -163,7 +163,7 @@ export function DatabaseMaintenanceSection({ onAuthError }: DatabaseMaintenanceS
   };
 
   const handleRunNow = async () => {
-    if (!confirm('Run database maintenance now? This will delete events older than the retention period, run VACUUM ANALYZE and REINDEX. This may take a few minutes for large databases.')) {
+    if (!confirm('Run database maintenance now? This deletes events past their retention period and runs VACUUM ANALYZE. Large databases may take several minutes.')) {
       return;
     }
     setRunning(true);
@@ -286,7 +286,7 @@ export function DatabaseMaintenanceSection({ onAuthError }: DatabaseMaintenanceS
     <div className="db-maintenance-section">
       <h3 className="section-title">Database Maintenance</h3>
       <p className="section-desc">
-        Configure data retention, automatic cleanup (VACUUM, REINDEX), and view maintenance history.
+        Configure retention and automatic cleanup, then review maintenance history.
         The maintenance job runs automatically at the configured interval.
       </p>
 
@@ -403,7 +403,7 @@ export function DatabaseMaintenanceSection({ onAuthError }: DatabaseMaintenanceS
               onChange={(e) => setIntervalHours(e.target.value)}
             />
             <span className="field-hint">
-              How often the maintenance job runs (retention cleanup, VACUUM, REINDEX).
+              How often to remove expired data and run VACUUM ANALYZE.
             </span>
           </div>
         </div>
@@ -416,7 +416,7 @@ export function DatabaseMaintenanceSection({ onAuthError }: DatabaseMaintenanceS
             className="btn btn-danger"
             onClick={handleRunNow}
             disabled={running}
-            title="Run maintenance job immediately (retention cleanup, VACUUM ANALYZE, REINDEX)"
+            title="Remove expired data and run VACUUM ANALYZE now"
           >
             {running ? 'Running…' : 'Run Maintenance Now'}
           </button>
@@ -435,7 +435,7 @@ export function DatabaseMaintenanceSection({ onAuthError }: DatabaseMaintenanceS
             <div><strong>Events Deleted:</strong> {runResult.events_deleted.toLocaleString()}</div>
             <div><strong>Scores Deleted:</strong> {runResult.event_scores_deleted.toLocaleString()}</div>
             <div><strong>VACUUM:</strong> {runResult.vacuum_ran ? 'Yes' : 'No'}</div>
-            <div><strong>REINDEX:</strong> {runResult.reindex_ran ? 'Yes' : 'No'}</div>
+            {runResult.reindex_ran && <div>Indexes rebuilt</div>}
           </div>
           {runResult.systems_cleaned.length > 0 && (
             <div className="db-run-systems">

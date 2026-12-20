@@ -2,7 +2,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { Knex } from 'knex';
 import { logger } from '../../config/logger.js';
 import { localTimestamp } from '../../config/index.js';
-import { generateComplianceExport } from '../features/exportCompliance.js';
+import { complianceDigest, generateComplianceExport } from '../features/exportCompliance.js';
 import { sendNotification, type AlertPayload } from './channels.js';
 
 type ReportType = 'json' | 'csv' | 'summary';
@@ -92,20 +92,26 @@ export function computeNextRunAt(schedule: string, from: Date = new Date()): Dat
 }
 
 function parseFilters(raw: unknown): ParsedFilters {
-  let f: any = raw;
+  // No filter is a valid all-systems report. Never turn a broken scope into
+  // an all-systems delivery, including when reading older JSON strings.
+  let f: any = raw ?? {};
   if (typeof f === 'string') {
-    try { f = JSON.parse(f); } catch { f = {}; }
+    try { f = JSON.parse(f); } catch { throw new Error('Invalid scheduled report filters'); }
   }
-  if (!f || typeof f !== 'object' || Array.isArray(f)) f = {};
+  if (!f || typeof f !== 'object' || Array.isArray(f)) {
+    throw new Error('Invalid scheduled report filters');
+  }
+  if (f.system_ids != null && (!Array.isArray(f.system_ids) ||
+      f.system_ids.some((id: unknown) => typeof id !== 'string' || !id.trim()))) {
+    throw new Error('Invalid scheduled report system_ids');
+  }
 
   const lookbackRaw = Number(f.lookback_hours);
   const lookback = Number.isFinite(lookbackRaw)
     ? Math.min(Math.max(Math.floor(lookbackRaw), MIN_LOOKBACK_HOURS), MAX_LOOKBACK_HOURS)
     : DEFAULT_LOOKBACK_HOURS;
 
-  const systemIds = Array.isArray(f.system_ids)
-    ? f.system_ids.filter((x: unknown) => typeof x === 'string' && x.length > 0).slice(0, 200)
-    : undefined;
+  const systemIds = f.system_ids?.slice(0, 200);
 
   return {
     lookback_hours: lookback,
@@ -146,12 +152,12 @@ async function runReportRow(db: Knex, row: ScheduledReportRow): Promise<void> {
   const fromIso = new Date(now.getTime() - filters.lookback_hours * 60 * 60 * 1000).toISOString();
   const toIso = nowIso;
 
-  const { data } = await generateComplianceExport(db, {
+  const params = {
     type: reportType,
     system_ids: filters.system_ids,
     from: fromIso,
     to: toIso,
-  });
+  };
 
   if (row.channel_id) {
     const channel = await db('notification_channels').where({ id: row.channel_id, enabled: true }).first();
@@ -160,13 +166,17 @@ async function runReportRow(db: Knex, row: ScheduledReportRow): Promise<void> {
       if (typeof channelConfig === 'string') {
         try { channelConfig = JSON.parse(channelConfig); } catch { channelConfig = {}; }
       }
-      const payload = buildReportPayload(row.name, row.report_type, data, fromIso, toIso);
+      const payload: AlertPayload = channel.type === 'telegram' ? {
+        title: `Report · ${row.name}`,
+        body: `${filters.lookback_hours}h to ${toIso.slice(0,16).replace('T',' ')} UTC · ${await complianceDigest(db, params)}`,
+        severity: 'info', variant: 'firing',
+      } : buildReportPayload(row.name, row.report_type, (await generateComplianceExport(db, params)).data, fromIso, toIso);
       await sendNotification(channel.type, { type: channel.type, ...(channelConfig as object) }, payload);
     } else {
-      logger.warn(
-        `[${localTimestamp()}] Scheduled report "${row.name}" (${row.id}) has missing/disabled channel; report generated but not sent.`,
-      );
+      throw new Error('Scheduled report channel is missing or disabled.');
     }
+  } else {
+    await generateComplianceExport(db, params);
   }
 
   const nextRun = computeNextRunAt(row.schedule, now).toISOString();

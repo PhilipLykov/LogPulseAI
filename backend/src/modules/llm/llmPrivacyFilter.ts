@@ -24,8 +24,7 @@
  */
 
 import type { Knex } from 'knex';
-import { localTimestamp } from '../../config/index.js';
-import { logger } from '../../config/logger.js';
+import { configCache } from './aiConfig.js';
 
 // ── Types ──────────────────────────────────────────────────────
 
@@ -84,6 +83,11 @@ export const PRIVACY_FILTER_DEFAULTS: PrivacyFilterConfig = {
 
 // ── Built-in Patterns ──────────────────────────────────────────
 
+// Match the key prefix forward and retain it via $1. Avoid scanning back over
+// an entire whitespace run at every position in a long log line.
+// Quoted values may include escaped quotes. A JSON scalar ends before the next key.
+const fieldValue = String.raw`(?:"(?:\\[\s\S]|[^"\\])*"?|'(?:\\[\s\S]|[^'\\])*'?|(?<="\s*:\s*)(?:null|false|true|-?\d+(?:\.\d+)?(?:e[+-]?\d+)?)(?=\s*[,}])|\S+)`;
+
 const PATTERN_MAP: Record<string, { regex: RegExp; placeholder: string }> = {
   filter_ipv4: {
     regex: /\b(?:(?:25[0-5]|2[0-4]\d|[01]?\d\d?)\.){3}(?:25[0-5]|2[0-4]\d|[01]?\d\d?)(?:\/\d{1,2})?\b/g,
@@ -118,61 +122,94 @@ const PATTERN_MAP: Record<string, { regex: RegExp; placeholder: string }> = {
     placeholder: '<CARD>',
   },
   filter_passwords: {
-    // Matches password/secret/passwd/pwd/passphrase followed by = or : and a value (quoted or unquoted)
-    regex: /(?<=(?:password|passwd|pwd|secret|pass_?phrase)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|\S+)/gi,
-    placeholder: '<PASSWORD>',
+    // Include quoted JSON keys. Escaped quotes are data inside the value.
+    regex: new RegExp(String.raw`((?:password|passwd|pwd|secret|pass_?phrase)["']?\s*[=:]\s*)` + fieldValue, 'gi'),
+    placeholder: '$1<PASSWORD>',
   },
   filter_api_keys: {
     // Matches api_key/api-key/access_key/secret_key/auth_token/bearer followed by = or : and a value
-    regex: /(?<=(?:api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?token|bearer)\s*[=:\s]\s*)(?:"[^"]*"|'[^']*'|\S+)/gi,
-    placeholder: '<API_KEY>',
+    regex: new RegExp(String.raw`((?:api[_-]?key|access[_-]?key|secret[_-]?key|auth[_-]?token|bearer)(?:["']?\s*[=:]\s*|\s+))(?![=:\s])` + fieldValue, 'gi'),
+    placeholder: '$1<API_KEY>',
   },
   filter_usernames: {
     // Matches user/username/login/uid/account followed by = or : and a value
-    regex: /(?<=(?:user(?:name)?|login|uid|account)\s*[=:]\s*)(?:"[^"]*"|'[^']*'|\S+)/gi,
-    placeholder: '<USERNAME>',
+    regex: new RegExp(String.raw`((?:user(?:name)?|login|uid|account)["']?\s*[=:]\s*)` + fieldValue, 'gi'),
+    placeholder: '$1<USERNAME>',
   },
 };
 
 // ── Config Cache ───────────────────────────────────────────────
 
-let _cachedConfig: PrivacyFilterConfig | null = null;
-let _cacheTime = 0;
-const CACHE_TTL_MS = 60_000; // 1 minute
+// A successful empty lookup keeps the installation defaults. A read error,
+// malformed setting or overtaken snapshot must not disable the user's policy.
+const privacy = configCache<PrivacyFilterConfig>(async db => {
+  try {
+    const row = await db('app_config').where({ key: 'privacy_config' }).first('value');
+    const raw = !row ? {} : typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw Error();
+    const current: PrivacyFilterConfig = { ...PRIVACY_FILTER_DEFAULTS, ...raw };
+    for (const [key,value] of Object.entries(PRIVACY_FILTER_DEFAULTS)) {
+      if (typeof value === 'boolean' && typeof raw[key] !== 'undefined' && typeof raw[key] !== 'boolean') throw Error();
+    }
+    if (!Array.isArray(current.custom_patterns)) throw Error();
+    for (const cp of current.custom_patterns) {
+      if (!cp || typeof cp.pattern !== 'string' || !cp.pattern ||
+        (cp.replacement !== undefined && typeof cp.replacement !== 'string')) throw Error();
+      new RegExp(cp.pattern,'gi');
+    }
+    return current;
+  } catch {
+    // Config values and query errors can contain sensitive literals.
+    throw new Error('Privacy settings unavailable or invalid. Analysis deferred.');
+  }
+}, 60_000);
 
 export function invalidatePrivacyFilterCache(): void {
-  _cachedConfig = null;
-  _cacheTime = 0;
+  privacy.clear();
 }
 
 export async function loadPrivacyFilterConfig(db: Knex): Promise<PrivacyFilterConfig> {
-  if (_cachedConfig && Date.now() - _cacheTime < CACHE_TTL_MS) {
-    return _cachedConfig;
-  }
-
-  try {
-    const row = await db('app_config').where({ key: 'privacy_config' }).first('value');
-    let parsed: Record<string, unknown> = {};
-    if (row) {
-      const raw = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
-      if (raw && typeof raw === 'object') parsed = raw as Record<string, unknown>;
-    }
-    _cachedConfig = { ...PRIVACY_FILTER_DEFAULTS, ...parsed } as PrivacyFilterConfig;
-
-    // Ensure custom_patterns is always an array
-    if (!Array.isArray(_cachedConfig.custom_patterns)) {
-      _cachedConfig.custom_patterns = [];
-    }
-
-    _cacheTime = Date.now();
-    return _cachedConfig;
-  } catch (err) {
-    logger.error(`[${localTimestamp()}] Failed to load privacy filter config:`, err);
-    return { ...PRIVACY_FILTER_DEFAULTS };
-  }
+  return privacy.resolve(db);
 }
 
 // ── Filter Function ────────────────────────────────────────────
+
+// Mosquitto logs both clients and bridges with (pN, cN, kN, u'username').
+// Require the tuple. An isolated u'...' is also common in unrelated code.
+const brokerLogin = /\(p\d{1,3},[ \t]*c[01],[ \t]*k\d{1,5},[ \t]*u'/i;
+
+export function hasBrokerLogin(text: string, config: PrivacyFilterConfig): boolean {
+  return config.llm_filter_enabled && config.filter_usernames && brokerLogin.test(text);
+}
+
+function maskBrokerLogins(text: string): string {
+  // Usernames may include spaces, quotes and even the terminator. Bound the
+  // reverse search to this record, not the rest of a possibly large batch.
+  // A prefix truncated by discovery may have no closing delimiter.
+  const parts: string[] = [];
+  let start = 0;
+  const finish = (end: number) => {
+    const rest = text.slice(start,end);
+    const lineBreak = rest.search(/[\r\n]/);
+    const line = lineBreak < 0 ? rest : rest.slice(0,lineBreak);
+    let close = line.lastIndexOf("').");
+    if (close < 0 && lineBreak >= 0) close = rest.lastIndexOf("').");
+    parts.push('<USERNAME>');
+    // Do not release a tail such as "').suffix" from a clipped name.
+    // Preserve separate records and evidence following an actual boundary.
+    if (close >= 0 && (close + 3 === rest.length || /[\s;,]/.test(rest[close+3]))) {
+      parts.push(rest.slice(close));
+    }
+  };
+  for (const marker of text.matchAll(new RegExp(brokerLogin.source, 'gi'))) {
+    if (start) finish(marker.index!);
+    else parts.push(text.slice(0,marker.index));
+    parts.push(marker[0]);
+    start = marker.index! + marker[0].length;
+  }
+  finish(text.length);
+  return parts.join('');
+}
 
 /**
  * Apply privacy filter to a single text string.
@@ -181,6 +218,23 @@ export async function loadPrivacyFilterConfig(db: Knex): Promise<PrivacyFilterCo
 export function filterText(text: string, config: PrivacyFilterConfig): string {
   if (!config.llm_filter_enabled || !text) return text;
 
+  if (!hasBrokerLogin(text, config)) return applyPatterns(text, config);
+  // Mask before another filter rewrites punctuation inside a quoted name.
+  const filtered = applyPatterns(maskBrokerLogins(text), config);
+  if (config.custom_patterns.length) {
+    // An existing rule may use the unmasked name to hide other fields, e.g.
+    // the MQTT client. If the two orders disagree on a custom match, suppress
+    // the field rather than silently disclosing what the old rule removed.
+    const previous = applyPatterns(text,config,false);
+    const custom = applyCustom(previous,config);
+    if (custom !== previous && (!hasBrokerLogin(custom,config) || maskBrokerLogins(custom) !== filtered)) {
+      return '<FILTERED>';
+    }
+  }
+  return filtered;
+}
+
+function applyPatterns(text:string, config:PrivacyFilterConfig, custom = true): string {
   let result = text;
 
   // Apply built-in patterns
@@ -192,7 +246,11 @@ export function filterText(text: string, config: PrivacyFilterConfig): string {
     }
   }
 
-  // Apply custom patterns
+  return custom ? applyCustom(result,config) : result;
+}
+
+function applyCustom(text:string,config:PrivacyFilterConfig): string {
+  let result = text;
   for (const cp of config.custom_patterns) {
     if (!cp.pattern) continue;
     try {

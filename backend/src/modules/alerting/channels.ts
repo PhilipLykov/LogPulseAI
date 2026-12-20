@@ -18,6 +18,7 @@ export interface AlertPayload {
   link?: string;
   system_name?: string;
   criterion?: string;
+  observation?: { score: number; threshold: number; windowEnd: string; storageFull: boolean };
 }
 
 export interface ChannelConfig {
@@ -27,7 +28,7 @@ export interface ChannelConfig {
 
 // ── Webhook ──────────────────────────────────────────────────
 
-async function sendWebhook(config: ChannelConfig, payload: AlertPayload): Promise<void> {
+async function sendWebhook(config: ChannelConfig, payload: AlertPayload, deliveryId?: string): Promise<void> {
   const url = config.url as string;
   if (!url) throw new Error('Webhook URL not configured');
 
@@ -35,7 +36,8 @@ async function sendWebhook(config: ChannelConfig, payload: AlertPayload): Promis
 
   const res = await fetch(url, {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
+    signal: AbortSignal.timeout(10_000),
+    headers: { 'Content-Type': 'application/json', ...(deliveryId ? { 'Idempotency-Key': deliveryId } : {}) },
     body: JSON.stringify(payload),
     redirect: 'error', // SSRF: prevent redirects to internal IPs
   });
@@ -74,6 +76,7 @@ async function sendPushover(config: ChannelConfig, payload: AlertPayload): Promi
 
   const res = await fetch('https://api.pushover.net/1/messages.json', {
     method: 'POST',
+    signal: AbortSignal.timeout(10_000),
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
     redirect: 'error', // Prevent redirects
@@ -136,6 +139,7 @@ async function sendNtfy(config: ChannelConfig, payload: AlertPayload): Promise<v
 
   const res = await fetch(`${baseUrl}/${encodeURIComponent(topic)}`, {
     method: 'POST',
+    signal: AbortSignal.timeout(10_000),
     headers,
     body: payload.body,
     redirect: 'error', // SSRF: prevent redirects to internal IPs
@@ -162,6 +166,7 @@ async function sendGotify(config: ChannelConfig, payload: AlertPayload): Promise
   // Use X-Gotify-Key header instead of query parameter (avoids token in logs)
   const res = await fetch(`${baseUrl}/message`, {
     method: 'POST',
+    signal: AbortSignal.timeout(10_000),
     headers: {
       'Content-Type': 'application/json',
       'X-Gotify-Key': token,
@@ -194,84 +199,83 @@ async function sendTelegram(config: ChannelConfig, payload: AlertPayload): Promi
 
   const text = formatTelegramMessage(payload);
 
-  const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      chat_id: chatId,
-      text,
-      parse_mode: 'MarkdownV2',
-      disable_web_page_preview: true,
-    }),
-    redirect: 'error', // Prevent redirects
-  });
-
-  if (!res.ok) {
-    throw new Error(`Telegram ${res.status}: ${await res.text()}`);
+  try {
+    const res = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST',
+      signal: AbortSignal.timeout(10_000),
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, link_preview_options: { is_disabled: true } }),
+      redirect: 'error',
+    });
+    const reply = await res.json().catch(() => null) as {
+      ok?: boolean; result?: { message_id?: number }; parameters?: { retry_after?: number };
+    } | null;
+    if (!res.ok || reply?.ok !== true || !Number.isSafeInteger(reply.result?.message_id)) {
+      throw new TelegramDeliveryError(res.status, reply?.parameters?.retry_after);
+    }
+  } catch (err) {
+    // Fetch and provider errors can include the token-bearing URL or chat details.
+    if (err instanceof TelegramDeliveryError) throw err;
+    throw new TelegramDeliveryError();
   }
 }
 
-/**
- * Build a rich Telegram message with emojis, structured layout, and separators.
- * Uses MarkdownV2 formatting — all special chars must be escaped.
- */
-function formatTelegramMessage(payload: AlertPayload): string {
-  const esc = escapeMarkdown;
-  const lines: string[] = [];
-
-  if (payload.variant === 'resolved') {
-    // ── Resolved alert ──
-    lines.push(`\u2705 *RESOLVED*`);
-    lines.push(`\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`);
-    if (payload.system_name) {
-      lines.push(`\uD83D\uDDA5 *System:* ${esc(payload.system_name)}`);
-    }
-    if (payload.criterion) {
-      lines.push(`\uD83D\uDCCA *Criterion:* ${esc(payload.criterion)}`);
-    }
-    lines.push('');
-    lines.push(esc(payload.body));
-    lines.push('');
-    lines.push(`\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`);
-    lines.push(`\u23F0 ${esc(localTimestamp())}`);
-  } else {
-    // ── Firing alert ──
-    const severityIcon = SEVERITY_ICONS[payload.severity] ?? '\u26A0\uFE0F';
-    const severityLabel = payload.severity.toUpperCase();
-
-    lines.push(`${severityIcon} *${esc(severityLabel)} ALERT*`);
-    lines.push(`\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`);
-
-    if (payload.system_name) {
-      lines.push(`\uD83D\uDDA5 *System:* ${esc(payload.system_name)}`);
-    }
-    if (payload.criterion) {
-      lines.push(`\uD83D\uDCCA *Criterion:* ${esc(payload.criterion)}`);
-    }
-    lines.push(`\uD83D\uDEA8 *Severity:* ${esc(severityLabel)}`);
-
-    lines.push('');
-    lines.push(`\uD83D\uDCDD ${esc(payload.body)}`);
-
-    lines.push('');
-    lines.push(`\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500`);
-    lines.push(`\u23F0 ${esc(localTimestamp())}  \\|  _LogPulse AI_`);
+export class TelegramDeliveryError extends Error {
+  readonly retryAfter: number;
+  constructor(status?: number, seconds?: number) {
+    super(status ? `Telegram did not confirm delivery (HTTP ${status})` : 'Telegram transport failure');
+    this.retryAfter = typeof seconds === 'number' && Number.isSafeInteger(seconds) && seconds > 0
+      ? Math.min(86400, seconds) : 0;
   }
+}
 
+export function deliveryDelay(attempt: number, err: unknown): number {
+  const backoff = Math.min(900, 10 * 2 ** Math.min(7, Math.max(0, attempt - 1)));
+  return err instanceof TelegramDeliveryError ? Math.max(backoff, err.retryAfter) : backoff;
+}
+
+function oneLine(s: string, max: number): string {
+  const chars = Array.from(s.replace(/[\s\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]+/gu, ' ').trim());
+  return chars.length <= max ? chars.join('') : chars.slice(0, max - 1).join('') + '…';
+}
+
+// Equality opens an alert. For a strict drop, show enough digits to keep
+// the values distinct. Beyond six decimals omit the score, not the threshold.
+export function alertPercentages(score: number, threshold: number, style: 'body' | 'telegram') {
+  const format = (percent: number) =>
+    (style === 'body' && Number.isInteger(percent) ? percent.toFixed(1) : String(percent)) + '%';
+  for (let digits = style === 'body' ? 1 : 2; digits <= 6; digits++) {
+    const value = Number((100 * score).toFixed(digits));
+    const limit = Number((100 * threshold).toFixed(digits));
+    if (score >= threshold || value < limit) return { score: format(value), threshold: format(limit) };
+  }
+  // Keep 0.29 readable as 29%, without implying a tiny positive limit is zero.
+  const limit = 100 * threshold;
+  return { score: '', threshold: format(Number(limit.toFixed(6)) || limit) };
+}
+
+// No markup, separators or repeated titles. Use the observed window time on retries.
+export function formatTelegramMessage(payload: AlertPayload): string {
+  const info = payload.observation;
+  if (!info) return [oneLine(payload.title, 96), oneLine(payload.body, 220)].filter(Boolean).join('\n');
+  const firing = payload.variant === 'firing';
+  const time = new Date(info.windowEnd);
+  const stamp = Number.isFinite(time.getTime()) ? ' · ' + time.toISOString().slice(0, 16).replace('T',' ') + ' UTC' : '';
+  const pct = alertPercentages(info.score, info.threshold, 'telegram');
+  const state = firing ? oneLine(payload.severity, 18).toUpperCase() : 'BELOW THRESHOLD';
+  const name = oneLine(payload.system_name || 'LogPulse', 64);
+  const criterion = oneLine(payload.criterion || 'Score', 48);
+  const lines = [
+    `${state} · ${name}`,
+    `${criterion}${pct.score ? ' ' + pct.score : ''} · threshold ${pct.threshold}${stamp}`,
+  ];
+  if (firing && info.storageFull) lines.push('Repeated storage-full reports (errno 28) in this window. Check sender space and quotas.');
   return lines.join('\n');
 }
 
-const SEVERITY_ICONS: Record<string, string> = {
-  critical: '\uD83D\uDD34',  // red circle
-  high:     '\uD83D\uDFE0',  // orange circle
-  medium:   '\uD83D\uDFE1',  // yellow circle
-  low:      '\uD83D\uDFE2',  // green circle
-  info:     '\uD83D\uDD35',  // blue circle
-};
-
 // ── Dispatcher ───────────────────────────────────────────────
 
-const ADAPTERS: Record<string, (config: ChannelConfig, payload: AlertPayload) => Promise<void>> = {
+const ADAPTERS: Record<string, (config: ChannelConfig, payload: AlertPayload, deliveryId?: string) => Promise<void>> = {
   webhook: sendWebhook,
   pushover: sendPushover,
   ntfy: sendNtfy,
@@ -283,21 +287,16 @@ export async function sendNotification(
   channelType: string,
   config: ChannelConfig,
   payload: AlertPayload,
+  deliveryId?: string,
 ): Promise<void> {
   const adapter = ADAPTERS[channelType];
   if (!adapter) throw new Error(`Unknown channel type: ${channelType}`);
 
   try {
-    await adapter(config, payload);
+    await adapter(config, payload, deliveryId);
     logger.debug(`[${localTimestamp()}] Notification sent via ${channelType}: "${payload.title}" (${payload.variant})`);
   } catch (err) {
     logger.error(`[${localTimestamp()}] Notification failed via ${channelType}:`, err);
     throw err;
   }
-}
-
-// ── Helpers ──────────────────────────────────────────────────
-
-function escapeMarkdown(text: string): string {
-  return text.replace(/([_*\[\]()~`>#+\-=|{}.!\\])/g, '\\$1');
 }

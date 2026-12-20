@@ -1,5 +1,6 @@
-import { useState, useRef, useEffect, useCallback } from 'react';
+import { useState, useRef, useEffect } from 'react';
 import { type EsConnection, fetchEsConnections, detectTimezone, type TimezoneDetectionResult } from '../api';
+import { SystemSettingsDialog } from './SystemSettingsDialog';
 
 interface SystemFormProps {
   title: string;
@@ -9,12 +10,16 @@ interface SystemFormProps {
   initialRetentionDays?: number | null;
   initialTzOffsetMinutes?: number | null;
   initialTzName?: string | null;
+  hasLocalSources?: boolean;
   initialEventSource?: 'postgresql' | 'elasticsearch';
   initialEsConnectionId?: string | null;
   initialEsConfig?: Record<string, unknown> | null;
   onSave: (data: SystemFormData) => void;
   onCancel: () => void;
   saving: boolean;
+  saveError?: string;
+  sourceConflict?: string;
+  conflicted?: boolean;
 }
 
 export interface SystemFormData {
@@ -143,12 +148,13 @@ export function SystemForm({
   initialRetentionDays = null,
   initialTzOffsetMinutes = null,
   initialTzName = null,
+  hasLocalSources = false,
   initialEventSource = 'postgresql',
   initialEsConnectionId = null,
   initialEsConfig = null,
   onSave,
   onCancel,
-  saving,
+  saving, saveError, sourceConflict, conflicted,
 }: SystemFormProps) {
   const initialEs = initialEsConfig as EsConfigDraft | null;
   const [name, setName] = useState(initialName);
@@ -168,56 +174,50 @@ export function SystemForm({
   const [tzName, setTzName] = useState<string>(initialTzName ?? '');
   const [nameError, setNameError] = useState('');
   const nameRef = useRef<HTMLInputElement>(null);
-  const mouseDownOnOverlay = useRef(false);
 
   // Event source state
+  const keepLocal = hasLocalSources && initialEventSource === 'postgresql';
   const [eventSource, setEventSource] = useState<'postgresql' | 'elasticsearch'>(initialEventSource);
+  const switching = !!systemId && eventSource !== initialEventSource;
+  const blockedSwitch = switching && !!sourceConflict;
+  const originalSource = initialEventSource === 'postgresql' ? 'PostgreSQL' : 'Elasticsearch';
+  const formError = nameError || (!sourceConflict && saveError);
+  const switchAlert = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (blockedSwitch) switchAlert.current?.focus();
+  }, [blockedSwitch]);
   const [esConnectionId, setEsConnectionId] = useState<string | null>(initialEsConnectionId);
   const [indexPattern, setIndexPattern] = useState<string>(initialEs?.index_pattern ?? '');
   const [timestampField, setTimestampField] = useState<string>(initialEs?.timestamp_field ?? '@timestamp');
   const [messageField, setMessageField] = useState<string>(initialEs?.message_field ?? 'message');
 
   // ES connections list
-  const [esConnections, setEsConnections] = useState<EsConnection[]>([]);
-  const [esLoading, setEsLoading] = useState(false);
+  const [esCatalog, setEsCatalog] = useState<EsConnection[] | 'failed' | null>(null);
+  const esLoading = esCatalog === null;
+  const esConnections = Array.isArray(esCatalog) ? esCatalog : [];
+  // Existing systems can be edited by operators without catalog access.
+  const keepSavedConnection = esCatalog === 'failed' && !!initialEsConnectionId && esConnectionId === initialEsConnectionId;
+  const selectedConnection = keepSavedConnection || esConnections.some(c => c.id === esConnectionId) ? esConnectionId : null;
 
   // Auto-timezone detection
   const [tzDetecting, setTzDetecting] = useState(false);
   const [tzDetection, setTzDetection] = useState<TimezoneDetectionResult | null>(null);
 
+  // Switching to PostgreSQL invalidates an in-flight catalog, even when
+  // Elasticsearch is selected again before that response arrives.
   useEffect(() => {
-    nameRef.current?.focus();
-  }, []);
-
-  const loadEsConnections = useCallback(async () => {
-    setEsLoading(true);
-    try {
-      const list = await fetchEsConnections();
-      setEsConnections(list);
-    } catch {
-      // Ignore in form; validation and submit will still guard missing connection.
-    } finally {
-      setEsLoading(false);
-    }
-  }, []);
-
-  // Load ES connections when Elasticsearch is selected
-  useEffect(() => {
-    if (eventSource !== 'elasticsearch') return;
-    void loadEsConnections();
-  }, [eventSource, loadEsConnections]);
-
-  // Close on Escape
-  useEffect(() => {
-    const handleKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') onCancel();
-    };
-    window.addEventListener('keydown', handleKey);
-    return () => window.removeEventListener('keydown', handleKey);
-  }, [onCancel]);
+    if (eventSource !== 'elasticsearch' || !esLoading) return;
+    let active = true;
+    fetchEsConnections().then(
+      list => { if (active) setEsCatalog(Array.isArray(list) ? list : 'failed'); },
+      () => { if (active) setEsCatalog('failed'); },
+    );
+    return () => { active = false; };
+  }, [eventSource, esLoading]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    if (saving || conflicted || blockedSwitch) return;
     const trimmed = name.trim();
     if (!trimmed) {
       setNameError('System name is required.');
@@ -229,14 +229,24 @@ export function SystemForm({
     let finalRetention: number | null = null;
     if (retentionMode === 'custom') {
       const rd = Number(retentionDays);
-      if (Number.isFinite(rd) && rd >= 0) {
-        finalRetention = rd;
+      if (!/^\d+$/.test(retentionDays.trim()) || rd > 3650) {
+        setNameError('Enter a whole number of days from 0 to 3650. Zero keeps data forever.');
+        return;
       }
+      finalRetention = rd;
     }
 
     let esConfig: Record<string, unknown> | null = null;
     if (eventSource === 'elasticsearch') {
-      esConfig = {
+      if (!selectedConnection || !indexPattern.trim()) {
+        setNameError('Select an Elasticsearch connection and enter an index pattern.');
+        return;
+      }
+      // Opening a form must not materialize defaults in a stored mapping.
+      const unchanged = initialEsConfig && indexPattern === initialEs?.index_pattern &&
+        timestampField === (initialEs?.timestamp_field ?? '@timestamp') &&
+        messageField === (initialEs?.message_field ?? 'message');
+      esConfig = unchanged ? initialEsConfig : {
         ...(initialEsConfig && typeof initialEsConfig === 'object' ? initialEsConfig : {}),
         index_pattern: indexPattern.trim(),
         timestamp_field: timestampField.trim() || '@timestamp',
@@ -246,6 +256,10 @@ export function SystemForm({
 
     let finalTzOffset: number | null = null;
     let finalTzName: string | null = null;
+    if ((tzMode === 'iana' && !tzName) || (tzMode === 'offset' && !tzOffset)) {
+      setNameError('Select a time zone or offset, or choose None.');
+      return;
+    }
     if (tzMode === 'iana' && tzName) {
       finalTzName = tzName;
       finalTzOffset = null;
@@ -261,23 +275,13 @@ export function SystemForm({
       tz_offset_minutes: finalTzOffset,
       tz_name: finalTzName,
       event_source: eventSource,
-      es_connection_id: eventSource === 'elasticsearch' ? esConnectionId : null,
+      es_connection_id: eventSource === 'elasticsearch' ? selectedConnection : null,
       es_config: esConfig,
     });
   };
 
   return (
-    <div
-      className="modal-overlay"
-      onMouseDown={(e) => { mouseDownOnOverlay.current = e.target === e.currentTarget; }}
-      onClick={(e) => { if (e.target === e.currentTarget && mouseDownOnOverlay.current) onCancel(); }}
-      role="dialog"
-      aria-modal="true"
-      aria-label={title}
-    >
-      <div className="modal-content" onClick={(e) => e.stopPropagation()}>
-        <h3 className="modal-title">{title}</h3>
-        <form onSubmit={handleSubmit}>
+    <SystemSettingsDialog title={title} saving={saving} onCancel={onCancel} onSubmit={handleSubmit}>
           <div className="form-group">
             <label htmlFor="system-name">Name *</label>
             <input
@@ -295,7 +299,7 @@ export function SystemForm({
               aria-invalid={!!nameError}
               aria-describedby={nameError ? 'system-name-error' : undefined}
             />
-            {nameError && <span id="system-name-error" className="field-error">{nameError}</span>}
+            {formError && <span id="system-name-error" className="field-error" role="alert">{formError}</span>}
           </div>
 
           <div className="form-group">
@@ -304,9 +308,14 @@ export function SystemForm({
               id="system-description"
               value={description}
               onChange={(e) => setDescription(e.target.value)}
-              placeholder="Optional description of what this system is"
+              placeholder="Primary database for checkout. Nightly backups slow reads. Failed writes stop all orders."
+              aria-describedby="system-description-help"
               rows={3}
             />
+            <span id="system-description-help" className="field-hint">
+              Describe the system’s role, dependencies, normal exceptions and impact of failure.
+              New AI requests may include this text. Keep secrets out.
+            </span>
           </div>
 
           {/* ── Event Source ── */}
@@ -326,17 +335,37 @@ export function SystemForm({
                 <input
                   type="radio"
                   name="event-source"
+                  disabled={keepLocal}
+                  aria-describedby={keepLocal ? 'system-local-sources' : undefined}
                   checked={eventSource === 'elasticsearch'}
-                  onChange={() => setEventSource('elasticsearch')}
+                  onChange={() => { setEsCatalog(null); setEventSource('elasticsearch'); }}
                 />
                 Elasticsearch (external)
               </label>
             </div>
             <span className="field-hint" style={{ fontSize: '0.78rem', color: 'var(--text-muted)', marginTop: '4px', display: 'block' }}>
-              {eventSource === 'postgresql'
+              {keepLocal ? (
+                <span id="system-local-sources">This system receives local logs. Create a separate system for Elasticsearch.</span>
+              ) : eventSource === 'postgresql'
                 ? 'Events are received via the ingest API and stored in PostgreSQL.'
                 : 'Events are read directly from an Elasticsearch cluster. AI analysis results are stored locally.'}
             </span>
+            {switching && !blockedSwitch && (
+              <span className="field-hint">Only systems without history can change event source.</span>
+            )}
+            {blockedSwitch && (
+              <div ref={switchAlert} tabIndex={-1} role="alert" className="field-error">
+                {sourceConflict}
+                <p>
+                  Keep {originalSource} to save your other edits here.
+                  For {eventSource === 'elasticsearch' ? 'Elasticsearch' : 'PostgreSQL'}, choose
+                  {' '}<strong>+ Add</strong> under <strong>Monitored Systems</strong>.
+                </p>
+                <button type="button" className="btn btn-sm btn-outline" onClick={() => setEventSource(initialEventSource)}>
+                  Keep {originalSource}
+                </button>
+              </div>
+            )}
           </div>
 
           {/* ── Elasticsearch Configuration ── */}
@@ -346,6 +375,12 @@ export function SystemForm({
                 <label htmlFor="es-connection">Elasticsearch Connection *</label>
                 {esLoading ? (
                   <span className="text-sm">Loading connections...</span>
+                ) : esCatalog === 'failed' ? (
+                  <div className="field-error" role="alert">
+                    Could not load Elasticsearch connections.{' '}
+                    {keepSavedConnection && <>Saving keeps the existing connection ({initialEsConnectionId}).{' '}</>}
+                    <button type="button" className="btn btn-xs btn-outline" onClick={() => setEsCatalog(null)}>Retry</button>
+                  </div>
                 ) : esConnections.length === 0 ? (
                   <span className="text-sm" style={{ color: 'var(--danger, #e74c3c)' }}>
                     No Elasticsearch connections configured. Add one in the Elasticsearch tab first.
@@ -354,7 +389,7 @@ export function SystemForm({
                   <select
                     id="es-connection"
                     className="form-input"
-                    value={esConnectionId ?? ''}
+                    value={selectedConnection ?? ''}
                     onChange={e => setEsConnectionId(e.target.value || null)}
                   >
                     <option value="">-- Select connection --</option>
@@ -479,6 +514,7 @@ export function SystemForm({
                 onChange={(e) => setTzName(e.target.value)}
                 style={{ maxWidth: '360px', marginTop: '8px' }}
               >
+                {tzName && !IANA_TIMEZONES.some(tz => tz.value === tzName) && <option value={tzName}>{tzName}</option>}
                 {IANA_TIMEZONES.map((tz) => (
                   <option key={tz.value} value={tz.value}>{tz.label}</option>
                 ))}
@@ -493,6 +529,7 @@ export function SystemForm({
                 onChange={(e) => setTzOffset(e.target.value)}
                 style={{ maxWidth: '320px', marginTop: '8px' }}
               >
+                {tzOffset && !TZ_OFFSETS.some(tz => tz.value === tzOffset) && <option value={tzOffset}>{tzOffset} minutes</option>}
                 {TZ_OFFSETS.map((tz) => (
                   <option key={tz.value} value={tz.value}>{tz.label}</option>
                 ))}
@@ -590,12 +627,10 @@ export function SystemForm({
             <button type="button" className="btn btn-outline" onClick={onCancel} disabled={saving}>
               Cancel
             </button>
-            <button type="submit" className="btn" disabled={saving || !name.trim()}>
+            <button type="submit" className="btn" disabled={saving || conflicted || blockedSwitch || !name.trim() || (eventSource === 'elasticsearch' && esLoading)}>
               {saving ? 'Saving...' : 'Save'}
             </button>
           </div>
-        </form>
-      </div>
-    </div>
+    </SystemSettingsDialog>
   );
 }

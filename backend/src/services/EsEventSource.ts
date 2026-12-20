@@ -11,6 +11,8 @@
 
 import type { Client } from '@elastic/elasticsearch';
 import type { Knex } from 'knex';
+import { externalProof, NORMAL_SKIP, rememberOrigin, skipMatch, supportsExternalId } from '../modules/pipeline/normalSkip.js';
+import { expireEvents } from '../modules/maintenance/retention.js';
 import { logger } from '../config/logger.js';
 import { getDb } from '../db/index.js';
 import { getEsClient } from './esClient.js';
@@ -27,6 +29,7 @@ import type {
   BulkDeleteResult,
 } from './EventSource.js';
 import type { EsSystemConfig } from '../types/index.js';
+import { changeStoredAck, type AckCount } from './PgEventSource.js';
 
 // ── Constants ────────────────────────────────────────────────────
 
@@ -118,6 +121,7 @@ export class EsEventSource implements EventSource {
       span_id: this.extractField(source, 'span_id'),
       raw: source,
     };
+    rememberOrigin(event,this.connectionId,hit._index);
     return event;
   }
 
@@ -442,11 +446,11 @@ export class EsEventSource implements EventSource {
   async getUnscoredEvents(
     systemId: string | undefined,
     limit: number,
+    _liveFrom?: string,
+    deferredTemplates?: readonly string[],
   ): Promise<LogEvent[]> {
-    // For ES, "unscored" means events that don't have:
-    //   1. A scored_at timestamp in es_event_metadata, OR
-    //   2. A corresponding row in event_scores (legacy fallback).
-    // We first get recent events from ES, then filter against PG metadata.
+    if (systemId !== undefined && systemId !== this.systemId) throw new Error('Scoring system mismatch');
+    if (!Number.isInteger(limit) || limit <= 0) return [];
     const client = await this.getClient();
     const base = this.baseQuery();
     const filter: any[] = [];
@@ -455,15 +459,6 @@ export class EsEventSource implements EventSource {
     // 7-day lookback matches PG getUnscoredEvents and the dashboard score window
     const since = new Date(Date.now() - 7 * 24 * 60 * 60 * 1000).toISOString();
     filter.push({ range: { [this.esField('timestamp')]: { gte: since } } });
-
-    // Fetch metadata for this system: events that are acknowledged OR already scored
-    const metaRows = await this.db('es_event_metadata')
-      .where({ system_id: this.systemId })
-      .where(function (this: any) {
-        this.whereNotNull('acknowledged_at').orWhereNotNull('scored_at');
-      })
-      .select('es_event_id');
-    const excludeSet = new Set(metaRows.map((r: any) => r.es_event_id));
 
     // Fetch a larger batch and filter locally
     const fetchSize = Math.min(limit * 3, 1000);
@@ -475,31 +470,29 @@ export class EsEventSource implements EventSource {
       _source: true,
     });
 
-    const hits = (result.hits?.hits ?? []);
-    const candidateEvents = hits.map((h: any) => this.hitToLogEvent(h));
-
-    // For events not in metadata, also check event_scores as a fallback
-    // (handles events scored before migration 026 that don't have scored_at)
-    const candidateIds = candidateEvents
-      .filter((e) => !excludeSet.has(e.id))
-      .map((e) => e.id);
-    const scoredRows = candidateIds.length > 0
-      ? await this.db('event_scores')
-          .whereIn('event_id', candidateIds)
-          .distinct('event_id')
-          .pluck('event_id')
-      : [];
-    const scoredSet = new Set(scoredRows);
-
-    const unscored: LogEvent[] = [];
-    for (const evt of candidateEvents) {
-      if (excludeSet.has(evt.id)) continue;
-      if (scoredSet.has(evt.id)) continue;
-      unscored.push(evt);
-      if (unscored.length >= limit) break;
+    // Look up only this system's IDs on the current ES page. Keep the hit
+    // order and any duplicate IDs for the pipeline's ownership checks.
+    const hits = (result.hits?.hits ?? []).filter(hit => typeof hit._id === 'string' && hit._id.length > 0);
+    const candidates: LogEvent[] = [], unsupported: LogEvent[] = [];
+    for (const hit of hits) {
+      (supportsExternalId(hit._id) ? candidates : unsupported).push(this.hitToLogEvent(hit));
     }
+    // Surface invalid keys to the worker for error accounting but never
+    // include them in the database request or crowd out valid neighbours.
+    await this.enrichWithMetadata(candidates);
+    const deferred = new Set(deferredTemplates);
+    const pending = candidates.filter(event => event.acknowledged_at == null && event.scored_at == null &&
+      (event.template_id == null || !deferred.has(event.template_id)));
+    if (!pending.length) return unsupported.slice(0, limit);
 
-    return unscored;
+    // Older scores may predate scored_at or the metadata row itself.
+    const scoredRows = await this.db('event_scores')
+      .whereIn('event_id', pending.map(event => event.id))
+      .whereNot('score_type', NORMAL_SKIP)
+      .distinct('event_id')
+      .pluck('event_id');
+    const scoredSet = new Set(scoredRows);
+    return pending.filter(event => !scoredSet.has(event.id)).concat(unsupported).slice(0, limit);
   }
 
   async getEventsInTimeRange(
@@ -536,8 +529,10 @@ export class EsEventSource implements EventSource {
       events = events.filter((e) => !ackSet.has(e.id));
     }
 
-    // Enrich with template_id from metadata
-    await this.enrichWithMetadata(events);
+    // A truncated or coerced ID could inherit the wrong assessment.
+    if (events.some(e => !supportsExternalId(e.id))) throw new Error('Unsupported ES assessment identity');
+    // Preserve the distinction between reported zeroes and proven exclusions.
+    await this.enrichWithMetadata(events, true);
 
     return events;
   }
@@ -564,164 +559,71 @@ export class EsEventSource implements EventSource {
   // ── Acknowledgment ─────────────────────────────────────────
 
   async acknowledgeEvents(filters: AckFilters): Promise<number> {
-    // For ES, acknowledgment is stored in es_event_metadata (PG).
-    // We first query ES for matching event IDs, then upsert metadata.
-    const client = await this.getClient();
-    const base = this.baseQuery();
-    const esFilter: any[] = [];
-    if ((base.query as any)?.bool?.must) esFilter.push(...(base.query as any).bool.must);
-
-    const tsField = this.esField('timestamp');
-    const range: Record<string, string> = {};
-    if (filters.from) range.gte = filters.from;
-    range.lte = filters.to;
-    esFilter.push({ range: { [tsField]: range } });
-
-    // Use scroll to batch through potentially large result sets
-    const BATCH_SIZE = 5000;
-    let totalAcked = 0;
-    const ackTs = new Date().toISOString();
-
-    // Get total count
-    const countResult = await client.count({
-      index: base.index,
-      query: { bool: { filter: esFilter } },
-    });
-
-    if (countResult.count === 0) return 0;
-
-    // Use search_after for efficient pagination
-    let searchAfter: any[] | undefined;
-    let hasMore = true;
-
-    while (hasMore) {
-      const searchOpts: any = {
-        index: base.index,
-        query: { bool: { filter: esFilter } },
-        sort: [{ [tsField]: { order: 'asc' as const, unmapped_type: 'date' } }, { _id: 'asc' as const }],
-        size: BATCH_SIZE,
-        _source: false,
-      };
-      if (searchAfter) {
-        searchOpts.search_after = searchAfter;
-      }
-
-      const result = await client.search(searchOpts);
-      const hits = result.hits?.hits ?? [];
-      if (hits.length === 0) { hasMore = false; break; }
-
-      // Upsert acknowledgment metadata in PG
-      const eventIds = hits.map((h: any) => h._id);
-      for (let i = 0; i < eventIds.length; i += 500) {
-        const chunk = eventIds.slice(i, i + 500);
-        const values = chunk.map((eid: string) => ({
-          system_id: this.systemId,
-          es_event_id: eid,
-          acknowledged_at: ackTs,
-        }));
-
-        // Use upsert (ON CONFLICT DO UPDATE)
-        await this.db.raw(
-          `INSERT INTO es_event_metadata (system_id, es_event_id, acknowledged_at)
-           VALUES ${values.map(() => '(?, ?, ?)').join(', ')}
-           ON CONFLICT (system_id, es_event_id) DO UPDATE SET acknowledged_at = EXCLUDED.acknowledged_at`,
-          values.flatMap((v: any) => [v.system_id, v.es_event_id, v.acknowledged_at]),
-        );
-      }
-
-      totalAcked += eventIds.length;
-      searchAfter = hits[hits.length - 1].sort;
-      if (hits.length < BATCH_SIZE) hasMore = false;
-    }
-
-    return totalAcked;
+    return (await this.changeRangeAck(filters, false)).count;
   }
 
   async unacknowledgeEvents(filters: AckFilters): Promise<number> {
-    const client = await this.getClient();
-    const base = this.baseQuery();
-    const esFilter: any[] = [];
-    if ((base.query as any)?.bool?.must) esFilter.push(...(base.query as any).bool.must);
+    return (await this.changeRangeAck(filters, true)).count;
+  }
 
-    const tsField = this.esField('timestamp');
-    const range: Record<string, string> = {};
-    if (filters.from) range.gte = filters.from;
-    range.lte = filters.to;
-    esFilter.push({ range: { [tsField]: range } });
+  async changeRangeAck(filters: AckFilters, undo: boolean): Promise<AckCount> {
+    if (filters.system_id !== undefined && filters.system_id !== this.systemId) throw new Error('ACK system mismatch');
+    if (!this.connectionId || !this.config?.index_pattern) throw new Error('Missing Elasticsearch configuration');
+    return this.db.transaction(async trx => {
+      await this.stageRange(trx, filters);
+      // Scroll outside the owner lock. Revalidate the exact mapping before
+      // an ACK can create any local metadata, including for unseen documents.
+      const current = await trx('monitored_systems')
+        .where({ id: this.systemId, event_source: 'elasticsearch', es_connection_id: this.connectionId })
+        .whereRaw('es_config = ?::jsonb', [JSON.stringify(this.config)]).forKeyShare().first('id');
+      if (!current) throw new Error('Elasticsearch source changed during selection');
+      const result = await changeStoredAck(trx, { system_id: this.systemId, from: filters.from, to: filters.to }, undo, true);
+      await trx.raw('DROP TABLE pg_temp.ack_targets');
+      return result;
+    });
+  }
 
-    const BATCH_SIZE = 5000;
-    let totalUnacked = 0;
-    let searchAfter: any[] | undefined;
-    let hasMore = true;
-
-    while (hasMore) {
-      const searchOpts: any = {
-        index: base.index,
-        query: { bool: { filter: esFilter } },
-        sort: [{ [tsField]: { order: 'asc' as const, unmapped_type: 'date' } }, { _id: 'asc' as const }],
-        size: BATCH_SIZE,
-        _source: false,
-      };
-      if (searchAfter) searchOpts.search_after = searchAfter;
-
-      const result = await client.search(searchOpts);
-      const hits = result.hits?.hits ?? [];
-      if (hits.length === 0) { hasMore = false; break; }
-
-      const eventIds = hits.map((h: any) => h._id as string);
-
-      for (let i = 0; i < eventIds.length; i += 500) {
-        const chunk = eventIds.slice(i, i + 500);
-        const updated = await this.db('es_event_metadata')
-          .where({ system_id: this.systemId })
-          .whereIn('es_event_id', chunk)
-          .whereNotNull('acknowledged_at')
-          .update({ acknowledged_at: null, scored_at: null });
-        totalUnacked += updated;
+  // ES can include documents with no local metadata yet. Capture an ID-only
+  // snapshot with timestamps in a transaction-local table before changing ACKs.
+  // A failed page or duplicate ID across indices aborts the whole operation.
+  private async stageRange(trx: Knex.Transaction, scope: AckFilters): Promise<void> {
+    const client = await getEsClient(this.connectionId, trx);
+    const field = this.esField('timestamp');
+    const config = this.config;
+    const range = { range: { [field]: { ...(scope.from ? { gte: scope.from } : {}), lte: scope.to } } };
+    const filter = config.query_filter ? [config.query_filter, range] : [range];
+    await trx.raw('CREATE TEMP TABLE ack_targets(id text PRIMARY KEY, stamp timestamptz NOT NULL) ON COMMIT DROP');
+    let scrollId: string | undefined;
+    try {
+      let page = await client.search({
+        index: config.index_pattern, query: { bool: { filter } }, scroll: '2m',
+        size: 1000, sort: ['_doc'], _source: false, fields: [{ field, format: 'strict_date_optional_time_nanos' }],
+        allow_partial_search_results: false,
+      });
+      for (;;) {
+        scrollId = page._scroll_id ?? scrollId;
+        if (page.timed_out || page._shards.failed) throw new Error('Incomplete Elasticsearch snapshot');
+        const hits = page.hits.hits;
+        if (!hits.length) break;
+        if (!scrollId) throw new Error('Missing Elasticsearch scroll ID');
+        await trx('ack_targets').insert(hits.map(hit => {
+          const stamps = hit.fields?.[field];
+          if (!hit._id || !Array.isArray(stamps) || stamps.length !== 1) throw new Error('Ambiguous ES identifier or timestamp');
+          return { id: hit._id, stamp: stamps[0] };
+        }));
+        page = await client.scroll({ scroll_id: scrollId, scroll: '2m' });
       }
-
-      for (let i = 0; i < eventIds.length; i += 500) {
-        await this.db('event_scores')
-          .whereIn('event_id', eventIds.slice(i, i + 500))
-          .del();
-      }
-
-      searchAfter = hits[hits.length - 1].sort;
-      if (hits.length < BATCH_SIZE) hasMore = false;
+    } finally {
+      if (scrollId) await client.clearScroll({ scroll_id: scrollId }).catch(() => {});
     }
-
-    return totalUnacked;
   }
 
   // ── Maintenance & admin ────────────────────────────────────
 
-  async deleteOldEvents(_systemId: string, _cutoffIso: string): Promise<BulkDeleteResult> {
-    // Cannot delete events from a read-only ES cluster.
-    // We can only clean up local PG metadata and orphaned scores.
-    logger.debug(`[${localTimestamp()}] ES: deleteOldEvents is a no-op for Elasticsearch-backed systems (read-only). Cleaning PG metadata + scores only.`);
-
-    // Find old metadata IDs to also clean up their event_scores
-    const oldMetaIds = await this.db('es_event_metadata')
-      .where({ system_id: this.systemId })
-      .where('created_at', '<', _cutoffIso)
-      .pluck('es_event_id');
-
-    let deletedScores = 0;
-    // Delete associated event_scores in batches
-    for (let i = 0; i < oldMetaIds.length; i += 500) {
-      const chunk = oldMetaIds.slice(i, i + 500);
-      deletedScores += await this.db('event_scores').whereIn('event_id', chunk).del();
-    }
-
-    // Delete the metadata rows
-    const deletedMeta = await this.db('es_event_metadata')
-      .where({ system_id: this.systemId })
-      .where('created_at', '<', _cutoffIso)
-      .del();
-
-    logger.debug(`[${localTimestamp()}] ES: cleaned ${deletedMeta} metadata rows and ${deletedScores} event_scores rows`);
-
-    return { deleted_events: 0, deleted_scores: deletedScores };
+  async deleteOldEvents(systemId: string, cutoffIso: string): Promise<BulkDeleteResult> {
+    if (systemId !== this.systemId) throw new Error('Retention system mismatch');
+    // The ES cluster stays read-only. Only local metadata and unambiguous scores expire.
+    return expireEvents(this.db, 'elasticsearch', systemId, cutoffIso);
   }
 
   async bulkDeleteEvents(_filters: BulkDeleteFilters): Promise<BulkDeleteResult> {
@@ -740,38 +642,34 @@ export class EsEventSource implements EventSource {
     return typeof result.count === 'number' ? result.count : 0;
   }
 
-  async cascadeDeleteSystem(_systemId: string, trx: unknown): Promise<void> {
-    const t = trx as Knex.Transaction;
-    // Clean up PG-side metadata and scores for ES events
-    const metaIds = await t('es_event_metadata')
-      .where({ system_id: this.systemId })
-      .pluck('es_event_id');
-
-    if (metaIds.length > 0) {
-      for (let i = 0; i < metaIds.length; i += 500) {
-        await t('event_scores').whereIn('event_id', metaIds.slice(i, i + 500)).del();
-      }
-    }
-
-    await t('es_event_metadata').where({ system_id: this.systemId }).del();
-  }
-
   // ── Private helpers ────────────────────────────────────────
 
   /**
    * Enrich LogEvents with PG-side metadata (acknowledged_at, template_id).
    */
-  private async enrichWithMetadata(events: LogEvent[]): Promise<void> {
+  private async enrichWithMetadata(events: LogEvent[], verifySkips = false): Promise<void> {
     if (events.length === 0) return;
 
     const eventIds = events.map((e) => e.id);
-    const metaRows = await this.db('es_event_metadata')
-      .where({ system_id: this.systemId })
-      .whereIn('es_event_id', eventIds)
-      .select('es_event_id', 'acknowledged_at', 'template_id', 'scored_at');
+    const metaRows = verifySkips
+      ? (await this.db.raw(`SELECT e.es_event_id, e.acknowledged_at, e.template_id, e.scored_at,
+          -- Preserve the old external timestamp formats for unmarked data.
+          -- Only a marker requires an exact comparison against the ES hit.
+          (SELECT CASE WHEN e.event_timestamp IS NOT DISTINCT FROM v.stamp::timestamptz
+             THEN s.reason_codes->>3 ELSE 'mismatch' END
+           FROM event_scores s WHERE s.event_id=e.es_event_id AND ${skipMatch('e',true)} LIMIT 1) AS proof
+        FROM jsonb_to_recordset(?::jsonb) AS v(id text,stamp text)
+        JOIN es_event_metadata e ON e.es_event_id=v.id AND e.system_id=?`,
+        [JSON.stringify(events.map(({id,timestamp})=>({id,stamp:timestamp}))),this.systemId])).rows
+      : await this.db('es_event_metadata')
+        .where({ system_id: this.systemId })
+        .whereIn('es_event_id', eventIds)
+        .select('es_event_id', 'acknowledged_at', 'template_id', 'scored_at');
 
-    const metaMap = new Map<string, { acknowledged_at?: string | null; template_id?: string | null; scored_at?: string | null }>();
+    const metaMap = new Map<string, { acknowledged_at?: string | null; template_id?: string | null;
+      scored_at?: string | null; proof?: string | null }>();
     for (const row of metaRows) {
+      if (row.proof === 'mismatch') throw new Error('Inconsistent ES assessment identity');
       metaMap.set(row.es_event_id, row);
     }
 
@@ -781,6 +679,10 @@ export class EsEventSource implements EventSource {
         event.acknowledged_at = meta.acknowledged_at;
         event.template_id = meta.template_id;
         event.scored_at = meta.scored_at;
+        if (meta.proof != null) {
+          if (meta.proof !== externalProof(event)) throw new Error('Inconsistent ES assessment identity');
+          event.normal_skipped = true;
+        }
       }
     }
   }

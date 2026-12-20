@@ -1,8 +1,32 @@
 import type { getDb } from '../../db/index.js';
-import { CRITERIA } from '../../types/index.js';
+import type { AckScope } from '../../services/PgEventSource.js';
+import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
+import { hasNormalSkip } from '../pipeline/normalSkip.js';
+import { repeatedFailuresSQL } from '../pipeline/repeatedFailures.js';
+import { effectiveScoreSql, loadScorePolicy, PORT_SECURITY_EVIDENCE_SQL } from '../pipeline/systemScore.js';
 
-/** Default meta-weight for effective score blending (must match metaAnalyze). */
-export const DEFAULT_W_META = 0.7;
+export { DEFAULT_W_META } from '../pipeline/systemScore.js';
+
+export type AckRefresh = AckScope & { ackAt: string | null };
+type RecalcOptions = { range?: { lo: string; hi: string }; ack?: AckRefresh[]; onPending?: () => void; onSkipped?: () => void };
+
+// Probe only an incomplete, already published window. A group selects its
+// template or a singleton; a range includes both endpoints. PG port evidence
+// can also change a later window within 30 minutes. No external ES search.
+function affected(es: boolean, priorPort = false) {
+  const stamp = es ? 'e.event_timestamp' : 'e.timestamp';
+  const id = es ? 'e.es_event_id' : 'e.id::text';
+  return `EXISTS (
+    SELECT FROM ${es ? 'es_event_metadata' : 'events'} e, requests r
+    WHERE e.system_id=p.system_id AND ${stamp}<p.to_ts
+      AND ${stamp}>=${priorPort ? "least(p.from_ts,p.to_ts-interval '30 minutes')" : 'p.from_ts'}
+      ${priorPort ? "AND (e.timestamp>=p.from_ts OR e.message LIKE '%PORT_SECURITY-2-PSECURE_VIOLATION:%')" : ''}
+      AND e.acknowledged_at IS NOT DISTINCT FROM r."ackAt"
+      AND CASE WHEN r."groupKey" IS NULL THEN
+        (r."from" IS NULL OR ${stamp}>=r."from") AND ${stamp}<=r."to"
+      ELSE coalesce(e.template_id::text,${id})=r."groupKey" END
+  )`;
+}
 
 // ── Global mutex: prevents concurrent CTE+UPDATE deadlocks ──────────────
 // All callers (pipeline, ack/unack, re-evaluate, recalculate, mark-OK)
@@ -19,7 +43,7 @@ let _recalcMutex: Promise<void> = Promise.resolve();
 export async function recalcEffectiveScores(
   db: ReturnType<typeof getDb>,
   systemId: string | null,
-  options?: { skipNormalBehavior?: boolean },
+  options?: RecalcOptions,
 ): Promise<number> {
   const wait = _recalcMutex;
   let unlock!: () => void;
@@ -32,20 +56,12 @@ export async function recalcEffectiveScores(
   }
 }
 
-/**
- * Inner implementation (called under mutex).
- *
- * Uses a single SQL CTE+UPDATE instead of a nested loop over windows x criteria.
- * Supports both PG-backed and ES-backed systems. Normal-behavior filtering is
- * done in a pre-computed CTE so the expensive regex scan runs once.
- *
- * After the main CTE, a supplementary UPDATE ensures the latest window reflects
- * events that arrived after the window's to_ts (e.g., between pipeline runs).
- */
+/** Recompute materialized rows only. A provisional score has no meta result
+ * and belongs to the dashboard, never to a previous or unrelated interval. */
 async function _recalcImpl(
   db: ReturnType<typeof getDb>,
   systemId: string | null,
-  options?: { skipNormalBehavior?: boolean },
+  options?: RecalcOptions,
 ): Promise<number> {
   let windowDays = 7;
   try {
@@ -59,205 +75,129 @@ async function _recalcImpl(
 
   const since = new Date(Date.now() - windowDays * 86_400_000).toISOString();
 
-  const skip = options?.skipNormalBehavior ?? true;
-  const systemFilter = systemId ? 'AND eff.system_id = ?' : '';
-  const normalSystemFilter = systemId ? 'AND e.system_id = ?' : '';
-  const params: unknown[] = [];
-
-  // ── Build the SQL depending on whether we skip normal-behavior filtering ──
-  // When skipNormalBehavior is true (e.g., ack/unack) we omit the expensive
-  // normal_ids regex CTE because event_scores already reflect normal behavior
-  // filtering from the scoring pipeline.
-
-  let normalIdsCte = '';
-  let normalExclusion = '';
-  if (!skip) {
-    normalIdsCte = `
-      normal_ids AS (
-        SELECT DISTINCT e.id
-        FROM events e
-        JOIN normal_behavior_templates nbt ON nbt.enabled = true
-          AND (nbt.system_id IS NULL OR nbt.system_id = e.system_id)
-          AND e.message ~* nbt.pattern
-          AND (nbt.host_pattern IS NULL OR e.host ~* nbt.host_pattern)
-          AND (nbt.program_pattern IS NULL OR e.program ~* nbt.program_pattern)
-        WHERE e.timestamp >= ?
-          ${normalSystemFilter}
-      ),`;
-    normalExclusion = 'AND e.id NOT IN (SELECT id FROM normal_ids)';
-    params.push(since);
-    if (systemId) params.push(systemId);
-  }
-
-  // window_max CTE params
-  params.push(since);
+  const policy = await loadScorePolicy(db);
+  const params: Array<string> = [since];
   if (systemId) params.push(systemId);
+  // A port-security witness can also influence the following 30 minutes.
+  const bounds = options?.range
+    ? "AND w.to_ts > ?::timestamptz AND w.from_ts <= ?::timestamptz + interval '30 minutes'" : '';
+  if (options?.range) params.push(options.range.lo, options.range.hi);
+  // Remember late, unscored neighbours in the same snapshot that excluded
+  // the window. A second read could miss a score committed in between.
+  // Rotate the generation also on retry: new inputs may have arrived
+  // between the scheduler's inexpensive readiness probe and this statement.
+  const track = !!(options?.range || options?.ack);
+  if (options?.ack) params.push(JSON.stringify(options.ack));
+  // Only the dashboard asks about all incomplete windows. An ACK still
+  // tracks just the affected ones, even when the two requests share a run.
+  const inspect = !!options?.onSkipped;
+  const remember = track ? `
+    ${options?.ack ? `, requests AS MATERIALIZED (
+      SELECT * FROM jsonb_to_recordset(?::jsonb) AS r("groupKey" text,"from" timestamptz,"to" timestamptz,"ackAt" timestamptz)
+    )` : ''}
+    , saved AS (
+      INSERT INTO app_config AS a(key,value)
+      SELECT 'ack-recalc:'||p.system_id::text,
+             jsonb_build_object('lo',min(p.lo),'hi',max(p.hi),'generation',gen_random_uuid(),'due',now())
+      FROM per_window p WHERE p.lo IS NOT NULL
+        ${options?.ack ? `AND CASE WHEN p.event_source='elasticsearch'
+          THEN ${systemId ? affected(true) : 'false'} ELSE ${affected(false,policy.mode==='guarded')} END` : ''}
+      GROUP BY p.system_id ORDER BY p.system_id
+      ON CONFLICT (key) DO UPDATE SET value=excluded.value || jsonb_build_object(
+        'lo',greatest(now()-interval '7 days',least((a.value->>'lo')::timestamptz,(excluded.value->>'lo')::timestamptz)),
+        'hi',greatest((a.value->>'hi')::timestamptz,(excluded.value->>'hi')::timestamptz),
+        'due',coalesce((a.value->>'due')::timestamptz,now()))
+      RETURNING 1
+    )` : '';
+  // Mark OK preserves stored scores. Check rules on every refresh, including
+  // ACK and Undo. Zeroes cannot change a maximum or confirm a security hit.
+  const normalFilter = `
+    AND CASE WHEN e.scored_at IS NULL THEN true WHEN s.score > 0 THEN NOT ${hasNormalSkip('e')} ELSE false END
+    AND ${NOT_NORMAL_SQL}`;
 
-  // UPDATE blending: wMeta, 1-wMeta
-  params.push(DEFAULT_W_META, 1 - DEFAULT_W_META);
-
-  const result = await db.raw(`
-    WITH ${normalIdsCte}
-    window_max AS (
-      SELECT
-        eff.window_id,
-        eff.system_id,
-        eff.criterion_id,
-        eff.meta_score AS orig_meta,
-        COALESCE(sub.max_score, 0) AS new_max
-      FROM effective_scores eff
-      JOIN windows w ON eff.window_id = w.id
-      LEFT JOIN LATERAL (
-        SELECT MAX(combined.score) AS max_score
+  // Scan each interval once for all criteria. No per-criterion rescan, no
+  // period-wide fallback, no writes when both values are unchanged.
+  return db.transaction(async trx => {
+    // Bound waits on DDL or concurrent maintenance. A SQL error aborts the
+    // whole recalculation, and the queue can continue with the next batch.
+    await trx.raw("SET LOCAL lock_timeout = '5s'");
+    await trx.raw("SET LOCAL statement_timeout = '90s'");
+    const result = await trx.raw(`
+    WITH scoped AS (
+      SELECT w.id, w.system_id, w.from_ts, w.to_ts, ms.event_source
+      FROM windows w JOIN monitored_systems ms ON ms.id = w.system_id
+      WHERE w.to_ts >= ? AND w.to_ts <= NOW() AND w.trigger <> 'manual' ${systemId ? 'AND w.system_id = ?' : ''}
+        ${bounds}
+        AND EXISTS (SELECT 1 FROM effective_scores e WHERE e.window_id = w.id AND e.system_id = w.system_id)
+    -- PG can inline a single-use CTE and put the evidence scan after
+    -- the join to all six stored criteria. Evaluate each window once.
+    ), per_window AS MATERIALIZED (
+      SELECT ${options?.ack ? 'w.*' : 'w.id, w.system_id'}, agg.*, sustained.*
+      FROM scoped w
+      CROSS JOIN LATERAL (
+        SELECT COALESCE(BOOL_OR(hit), FALSE) AS confirmed_security,
+               COALESCE(BOOL_OR(pending), FALSE) AS has_pending,
+               ${track ? `MIN(stamp) FILTER(WHERE pending AND stamp>=now()-interval '7 days') AS lo,
+               MAX(stamp) FILTER(WHERE pending AND stamp>=now()-interval '7 days') AS hi,` : ''}
+               MAX(score) FILTER (WHERE criterion_id = 1) AS c1,
+               MAX(score) FILTER (WHERE criterion_id = 2) AS c2,
+               MAX(score) FILTER (WHERE criterion_id = 3) AS c3,
+               MAX(score) FILTER (WHERE criterion_id = 4) AS c4,
+               MAX(score) FILTER (WHERE criterion_id = 5) AS c5,
+               MAX(score) FILTER (WHERE criterion_id = 6) AS c6
         FROM (
-          -- PG events path
-          SELECT es.score
-          FROM events e
-          JOIN event_scores es ON es.event_id = e.id::text
-          WHERE e.system_id = eff.system_id
-            AND e.timestamp >= w.from_ts
-            AND e.timestamp <= w.to_ts
-            AND e.acknowledged_at IS NULL
-            AND es.criterion_id = eff.criterion_id
-            AND es.score_type = 'event'
-            ${normalExclusion}
+          SELECT s.criterion_id, s.score, e.scored_at IS NULL AS pending,
+                 ${track ? 'e.timestamp AS stamp,' : ''}
+                 ${PORT_SECURITY_EVIDENCE_SQL} AS hit
+          FROM events e LEFT JOIN event_scores s
+            ON s.event_id = e.id::text AND s.score_type = 'event'
+          WHERE w.event_source IS DISTINCT FROM 'elasticsearch'
+            AND e.system_id = w.system_id AND e.acknowledged_at IS NULL
+            AND e.timestamp >= w.from_ts AND e.timestamp < w.to_ts
+            ${normalFilter}
           UNION ALL
-          -- ES events path (metadata tracked in es_event_metadata)
-          SELECT es.score
-          FROM es_event_metadata em
-          JOIN event_scores es ON es.event_id = em.es_event_id
-          WHERE em.system_id = eff.system_id
-            AND em.event_timestamp >= w.from_ts
-            AND em.event_timestamp <= w.to_ts
-            AND em.acknowledged_at IS NULL
-            AND es.criterion_id = eff.criterion_id
-            AND es.score_type = 'event'
-        ) combined
-      ) sub ON true
-      WHERE w.to_ts >= ?
-        ${systemFilter}
+          SELECT s.criterion_id, s.score, em.scored_at IS NULL AS pending,
+                 ${track ? 'em.event_timestamp AS stamp,' : ''} FALSE AS hit
+          FROM es_event_metadata em LEFT JOIN event_scores s
+            ON s.event_id = em.es_event_id AND s.score_type = 'event'
+          WHERE w.event_source = 'elasticsearch'
+            AND em.system_id = w.system_id AND em.acknowledged_at IS NULL
+            AND em.event_timestamp >= w.from_ts AND em.event_timestamp < w.to_ts
+            AND CASE WHEN em.scored_at IS NOT NULL AND s.score > 0 THEN NOT ${hasNormalSkip('em',true)} ELSE true END
+        ) eligible
+      ) agg
+      LEFT JOIN LATERAL (${policy.mode === 'guarded' ? repeatedFailuresSQL :
+        'SELECT false AS repeated_port, false AS repeated_unit'}) sustained
+        ON w.event_source IS DISTINCT FROM 'elasticsearch'
+    ), maxima AS (
+      SELECT eff.window_id, eff.system_id, eff.criterion_id, eff.meta_score AS orig_meta,
+             p.confirmed_security, p.repeated_port, p.repeated_unit,
+             COALESCE((ARRAY[p.c1,p.c2,p.c3,p.c4,p.c5,p.c6])[eff.criterion_id], 0) AS new_max
+      FROM per_window p JOIN effective_scores eff ON eff.window_id = p.id AND eff.system_id = p.system_id
+      WHERE p.has_pending IS FALSE
+    ), computed AS (
+      SELECT *, (${effectiveScoreSql(policy)})::real AS value FROM maxima
     )
-    UPDATE effective_scores eff
-    SET max_event_score = wm.new_max,
-        meta_score = wm.orig_meta,
-        effective_value = ? * wm.orig_meta + ? * wm.new_max,
-        updated_at = NOW()
-    FROM window_max wm
-    WHERE eff.window_id = wm.window_id
-      AND eff.system_id = wm.system_id
-      AND eff.criterion_id = wm.criterion_id
-  `, params);
-
-  let updatedCount = result.rowCount ?? 0;
-
-  // ── Supplementary: ensure the latest window reflects events arriving after
-  //    the window's to_ts (between pipeline runs). Only for per-system calls.
-  if (systemId) {
-    const latestWin = await db('windows')
-      .where({ system_id: systemId })
-      .where('to_ts', '>=', since)
-      .orderBy('to_ts', 'desc')
-      .first('id');
-
-    if (latestWin) {
-      const suppl = await db.raw(`
-        WITH live_max AS (
-          SELECT es.criterion_id, MAX(es.score) AS max_score
-          FROM event_scores es
-          JOIN events e ON e.id::text = es.event_id
-          WHERE e.system_id = ?
-            AND e.timestamp >= ?
-            AND e.acknowledged_at IS NULL
-            AND es.score_type = 'event'
-          GROUP BY es.criterion_id
-        )
-        UPDATE effective_scores eff
-        SET max_event_score = lm.max_score,
-            effective_value = ? * eff.meta_score + ? * lm.max_score,
-            updated_at = NOW()
-        FROM live_max lm
-        WHERE eff.window_id = ?
-          AND eff.system_id = ?
-          AND eff.criterion_id = lm.criterion_id
-          AND lm.max_score > eff.max_event_score
-      `, [systemId, since, DEFAULT_W_META, 1 - DEFAULT_W_META, latestWin.id, systemId]);
-      updatedCount += (suppl.rowCount ?? 0);
+    ${remember}
+    ${track || inspect ? ', changed AS (' : ''}
+    UPDATE effective_scores eff SET max_event_score = m.new_max,
+      effective_value = m.value, updated_at = NOW()
+    FROM computed m
+    WHERE eff.window_id = m.window_id AND eff.system_id = m.system_id
+      AND eff.criterion_id = m.criterion_id
+      AND (eff.max_event_score IS DISTINCT FROM m.new_max
+           OR eff.effective_value::real IS DISTINCT FROM m.value)
+    ${track || inspect ? `RETURNING 1)
+    SELECT count(*) AS updated
+      ${track ? ', EXISTS(SELECT FROM saved) AS waiting' : ''}
+      ${inspect ? ', EXISTS(SELECT FROM per_window WHERE has_pending) AS skipped' : ''}
+    FROM changed` : ''}
+    `, params);
+    if (track || inspect) {
+      if (result.rows[0].skipped) options?.onSkipped?.();
+      if (result.rows[0].waiting) options?.onPending?.();
+      return Number(result.rows[0].updated);
     }
-  }
-
-  // If no effective_scores rows were updated AND a systemId was provided,
-  // try to INSERT seed rows from live event_scores so the dashboard
-  // doesn't show 0 while waiting for the first meta-analysis run.
-  if (updatedCount === 0 && systemId) {
-    const latestWindow = await db('windows')
-      .where({ system_id: systemId })
-      .where('to_ts', '>=', since)
-      .orderBy('to_ts', 'desc')
-      .first();
-
-    if (latestWindow) {
-      let seedSql: string;
-      let seedParams: unknown[];
-
-      if (!skip) {
-        seedSql = `
-          SELECT es.criterion_id, MAX(es.score) AS max_score
-          FROM event_scores es
-          JOIN events e ON e.id::text = es.event_id
-          WHERE e.system_id = ?
-            AND e.timestamp >= ?
-            AND e.acknowledged_at IS NULL
-            AND es.score_type = 'event'
-            AND e.id NOT IN (
-              SELECT DISTINCT en.id FROM events en
-              JOIN normal_behavior_templates nbt ON nbt.enabled = true
-                AND (nbt.system_id IS NULL OR nbt.system_id = en.system_id)
-                AND en.message ~* nbt.pattern
-                AND (nbt.host_pattern IS NULL OR en.host ~* nbt.host_pattern)
-                AND (nbt.program_pattern IS NULL OR en.program ~* nbt.program_pattern)
-              WHERE en.timestamp >= ?
-                AND en.system_id = ?
-            )
-          GROUP BY es.criterion_id`;
-        seedParams = [systemId, since, since, systemId];
-      } else {
-        seedSql = `
-          SELECT es.criterion_id, MAX(es.score) AS max_score
-          FROM event_scores es
-          JOIN events e ON e.id::text = es.event_id
-          WHERE e.system_id = ?
-            AND e.timestamp >= ?
-            AND e.acknowledged_at IS NULL
-            AND es.score_type = 'event'
-          GROUP BY es.criterion_id`;
-        seedParams = [systemId, since];
-      }
-
-      const liveMaxRows = await db.raw(seedSql, seedParams);
-
-      const maxMap = new Map<number, number>();
-      for (const row of liveMaxRows.rows ?? []) {
-        maxMap.set(Number(row.criterion_id), Number(row.max_score) || 0);
-      }
-
-      if (maxMap.size > 0) {
-        const nowIso = new Date().toISOString();
-        for (const criterion of CRITERIA) {
-          const maxScore = maxMap.get(criterion.id) ?? 0;
-          const effectiveValue = (1 - DEFAULT_W_META) * maxScore;
-          await db.raw(`
-            INSERT INTO effective_scores (window_id, system_id, criterion_id, effective_value, meta_score, max_event_score, updated_at)
-            VALUES (?, ?, ?, ?, 0, ?, ?)
-            ON CONFLICT (window_id, system_id, criterion_id)
-            DO UPDATE SET max_event_score = EXCLUDED.max_event_score,
-                          effective_value = EXCLUDED.effective_value,
-                          updated_at = EXCLUDED.updated_at
-          `, [latestWindow.id, systemId, criterion.id, effectiveValue, maxScore, nowIso]);
-        }
-        return CRITERIA.length;
-      }
-    }
-  }
-
-  return updatedCount;
+    return Number(result.rowCount ?? 0);
+  });
 }
