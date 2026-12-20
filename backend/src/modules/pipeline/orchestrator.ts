@@ -12,6 +12,7 @@ import { refreshReopenedScores } from '../events/recalcQueue.js';
 import { nextAnalysisWake, withPipelineLeader } from './analysisQueue.js';
 import { runWindowWorkers } from './windowWorkers.js';
 import { metaAnalyzeWindow } from './metaAnalyze.js';
+import { sweepAttention } from '../attention/windows.js';
 import { evaluateAlerts, drainAlertOutbox } from '../alerting/evaluator.js';
 import { runGroupingEngine } from '../discovery/groupingEngine.js';
 import { getLlmHealth, isLlmPaused } from '../llm/llmCircuit.js';
@@ -211,6 +212,10 @@ export function startWindowScanner(db: Knex, afterScan?: (startedAt: number) => 
       const cfg = await loadPipelineConfig(db);
       if (!stopped) await createWindows(db, { windowMinutes: cfg.window_minutes, stopped: () => stopped });
       if (!stopped && afterScan) await afterScan(startedAt);
+      if (!stopped) {
+        try { await sweepAttention(db); }
+        catch (err) { logger.warn('Incident timer unavailable', (err as {code?:string}).code); }
+      }
     } catch (err) {
       logger.error('Scheduled window scan failed', err);
     } finally {

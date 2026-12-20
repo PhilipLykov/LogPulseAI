@@ -1,0 +1,282 @@
+import assert from 'node:assert/strict';
+import { createHash, randomUUID } from 'node:crypto';
+import { test } from 'node:test';
+import Fastify from 'fastify';
+import { PGlite } from '@electric-sql/pglite';
+import { closeDb, getDb } from '../../db/index.js';
+import { up, down } from '../../db/migrations/042_attention.js';
+import { invalidateRoleCache } from '../../middleware/permissions.js';
+import { attentionRoutes } from './routes.js';
+import { registerNormalBehaviorRoutes } from '../normalBehavior/routes.js';
+
+test('incident ownership, policies and dependency graph through the authenticated API', async t => {
+  const pg = new PGlite();
+  const db = getDb();
+  const app = Fastify();
+  db.client.pool.min = 0;
+  db.client.pool.max = 1;
+  db.client.acquireRawConnection = async () => ({
+    query({ text, values }: { text: string; values: unknown[] }, cb: (error: unknown, result?: unknown) => void) {
+      pg.query(text, values).then(r => cb(null, {
+        ...r, rowCount: r.affectedRows, command: text.trim().split(/\s/)[0].toUpperCase(),
+      }), cb);
+    },
+  });
+  db.client.destroyRawConnection = async () => {};
+  t.after(async () => {
+    invalidateRoleCache();
+    await app.close();
+    await closeDb();
+    await pg.close();
+  });
+  const a = randomUUID(), b = randomUUID(), c = randomUUID();
+  const first = randomUUID(), second = randomUUID();
+  const sha = (text: string) => createHash('sha256').update(text).digest('hex');
+  await pg.exec(`
+    CREATE TABLE users(id uuid PRIMARY KEY DEFAULT gen_random_uuid(), username text, role text, is_active boolean DEFAULT true);
+    CREATE TABLE sessions(id uuid DEFAULT gen_random_uuid(), user_id uuid, token_hash text, expires_at timestamptz);
+    CREATE TABLE role_permissions(role_name text, permission text);
+    INSERT INTO users(username,role) VALUES ('owner','owner'),('reader','reader'),('operator','operator'),('dashboard','dashboard');
+    CREATE TABLE monitored_systems(id uuid PRIMARY KEY, event_source text DEFAULT 'postgresql');
+    INSERT INTO monitored_systems(id) VALUES ('${a}'), ('${b}'), ('${c}');
+    CREATE TABLE events(id uuid PRIMARY KEY, system_id uuid, message text, host text, program text,
+      acknowledged_at timestamptz DEFAULT now());
+    CREATE TABLE normal_behavior_templates(
+      id uuid PRIMARY KEY, system_id uuid REFERENCES monitored_systems ON DELETE CASCADE,
+      enabled boolean NOT NULL DEFAULT false, pattern_regex text, pattern text, host_pattern text, program_pattern text,
+      original_message text, original_event_id uuid, created_by text, notes text, created_at timestamptz DEFAULT now());
+    INSERT INTO normal_behavior_templates(id,system_id,pattern_regex)
+      VALUES ('${first}','${a}','private sample'),('${second}',NULL,'hidden');
+    CREATE TABLE windows(id uuid PRIMARY KEY);
+    CREATE TABLE audit_log(id uuid PRIMARY KEY,actor text,action text,resource_type text,resource_id text,
+      details jsonb,ip text,user_id uuid,session_id uuid);
+  `);
+  const read = ['dashboard:view','systems:view','events:view'];
+  const operate = [...read, 'events:acknowledge'];
+  const roles: Record<string,string[]> = {
+    owner: [...operate,'systems:manage'], reader: read, operator: operate, dashboard: ['dashboard:view'],
+  };
+  for (const {username, id} of await db('users')) {
+    await db('sessions').insert({ user_id: id, token_hash: sha(username), expires_at: new Date(Date.now() + 3600_000) });
+    await db('role_permissions').insert(roles[username].map(permission => ({role_name:username, permission})));
+  }
+  await db.transaction(up);
+  await app.register(attentionRoutes, {prefix:'/api/attention'});
+  await registerNormalBehaviorRoutes(app);
+  const api = (method: 'GET'|'PUT'|'POST', path: string, payload?: object, who = 'owner') =>
+    app.inject({ method, url: '/api/attention' + path, payload, headers: { authorization: 'Bearer ' + who } });
+  const get = async () => {
+    const result = await api('GET','/config');
+    assert.equal(result.statusCode, 200, result.payload);
+    return result.json();
+  };
+  const put = (config: Record<string,unknown>, actor?: string) => api('PUT','/config',config,actor);
+  const edge = (system_id:string,depends_on:string) => ({system_id, depends_on});
+  const edges = [edge(a,b),edge(b,c),edge(a,c)];
+  const policies = [{rule_id:first,mode:'transient'}, {rule_id:second,mode:'important'}];
+
+  await t.test('unauthorized actions, invalid fields, dangling owners, duplicate rows and cycles cannot modify the graph', async () => {
+    const initial = await get();
+    assert.deepEqual(initial.policies, []);
+    assert.deepEqual(initial.dependencies, []);
+    assert.equal((await db('normal_behavior_templates').first()).attention_mode, null);
+    const valid = { expected_version: initial.version, policies, dependencies:edges };
+    assert.equal((await api('GET','/config',undefined,'missing')).statusCode,401);
+    assert.equal((await api('GET','/config',undefined,'dashboard')).statusCode,403);
+    assert.equal((await api('GET','/incidents',undefined,'dashboard')).statusCode,403);
+    assert.equal((await put(valid,'reader')).statusCode,403);
+    assert.equal((await put(valid,'operator')).statusCode,403);
+    for (const patch of [
+      {expected_version:''}, {policies:null}, {dependencies:null}, {policies:[null]}, {dependencies:['x']},
+      {policies:[...policies,{...policies[0],rule_id:first.toUpperCase()}]},
+      ...[{mode:'typo'},{repeat_count:0},{grace_seconds:0},{repeat_seconds:1000000},
+        {grace_seconds:'10'},{repeat_seconds:0.1}].map(o=>({policies:[{...policies[0],...o}]})),
+      ...[[edge(a,a)], [...edges,edge(a,b)], [...edges,edge(c,a)], [edge(b,c),edge(c,b)]]
+        .map(dependencies=>({dependencies})),
+    ]) assert.equal((await put({...valid,...patch})).statusCode,400);
+    assert.equal((await put({...valid,dependencies:[edge(a,randomUUID())]})).statusCode,409);
+    assert.equal((await put({...valid,policies:[{rule_id:randomUUID(),mode:'repeat'}]})).statusCode,409);
+    assert.deepEqual(await get(),initial);
+    assert.equal((await db('audit_log')).length,0);
+  });
+
+  await t.test('atomic policy projection, stale clients, same-label branches and explicit return to ignore', async () => {
+    const prior = await get();
+    const req = { expected_version:prior.version, policies, dependencies:edges };
+    const concurrent = await Promise.all([put(req), put(req)]);
+    assert.deepEqual(concurrent.map(r=>r.statusCode).sort(),[200,409],concurrent.map(r=>r.payload).join(' '));
+    const config = await get();
+    assert.notEqual(config.version,prior.version);
+    assert.equal(config.dependencies.length,3);
+    assert.deepEqual(config.policies.find((p: any)=>p.rule_id===first),{
+      rule_id:first, mode:'transient', grace_seconds:120, repeat_count:3, repeat_seconds:600,
+    });
+    assert.equal((await db('normal_behavior_templates').where({id:first}).first()).attention_mode,'transient');
+    assert.equal((await db('normal_behavior_templates').where({id:second}).first()).attention_mode,'important');
+    assert.equal((await put({...req, expected_version:config.version, policies:[policies[0]]})).statusCode,409);
+    assert.deepEqual(await get(),config);
+    const noop = await put({...req, expected_version:config.version, policies:[...policies].reverse()});
+    assert.deepEqual(noop.json(),config);
+    const logs = await db('audit_log');
+    assert.equal(logs.length,1);
+    assert.equal(logs[0].actor,'owner');
+    assert.doesNotMatch(JSON.stringify([logs,config]),/private sample|hidden/);
+    const ignored = await put({ expected_version:config.version, policies:[policies[0],{rule_id:second,mode:'ignore'}], dependencies:[edge(c,b)] });
+    assert.equal(ignored.statusCode,200,ignored.payload);
+    assert.deepEqual((await get()).dependencies,[edge(c,b)]);
+    assert.equal((await db('normal_behavior_templates').where({id:second}).first()).attention_mode,null);
+    assert.equal((await put({ expected_version:ignored.json().version, policies:[policies[0]], dependencies:[] })).statusCode,200);
+    assert.equal((await db('attention_policies')).length,1);
+  });
+
+  await t.test('an edit, toggle or deletion of a rule invalidates any open configuration form', async () => {
+    const stale = async (write: () => Promise<unknown>) => {
+      const {version} = await get();
+      await write();
+      const result = await put({expected_version:version,policies,dependencies:edges});
+      assert.equal(result.statusCode,409);
+      assert.equal(result.json().code,'stale_config');
+    };
+    await stale(async()=>db('normal_behavior_templates').where({id:first}).update({ pattern_regex:'changed' }));
+    await stale(async()=>db('normal_behavior_templates').where({id:first}).update({ enabled:true }));
+    await stale(async()=>db('normal_behavior_templates').where({id:first}).update({ enabled:false }));
+    await stale(async()=>db('normal_behavior_templates').where({id:first}).delete());
+    assert.deepEqual((await get()).policies,[]);
+  });
+
+  await t.test('Mark as OK accepts a policy atomically without clearing an event ACK or modifying duplicate masks', async () => {
+    const event_id = randomUUID();
+    await db('events').insert({id:event_id,system_id:a,message:'worker offline',host:'lab',program:'worker'});
+    const original = await db('events').where({id:event_id}).first();
+    const create = (attention_policy:unknown, who='owner') => app.inject({
+      method:'POST', url:'/api/v1/normal-behavior-templates',
+      headers:{ authorization:'Bearer '+who },
+      payload:{ event_id, event_system_id:a, system_id:a, attention_policy },
+    });
+    const before = await get();
+    const settings = { mode:'transient', grace_seconds:20 };
+    assert.equal((await create(settings,'operator')).statusCode,403);
+    assert.equal((await create(settings,'reader')).statusCode,403);
+    for (const bad of [null, [], false, {mode:'typo'}, {mode:'repeat',repeat_count:1},
+      {mode:'ignore',grace_seconds:0}, {mode:'repeat',repeat_seconds:604801},
+      {mode:'expected',rule_id:second}, {mode:'transient',grace_second:20}]) {
+      assert.equal((await create(bad)).statusCode,400);
+    }
+    // PostgreSQL BEFORE triggers may suppress an insert without throwing.
+    // Both the rule and its audit receipt must still stay absent.
+    await pg.exec(`
+      CREATE FUNCTION refuse_policy() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RETURN NULL; END $$;
+      CREATE TRIGGER skip_policy BEFORE INSERT ON attention_policies FOR EACH ROW EXECUTE FUNCTION refuse_policy();
+    `);
+    const failed = await create(settings);
+    assert.equal(failed.statusCode,503,failed.payload);
+    assert.equal(failed.json().code,'policy_write_failed');
+    await pg.exec('DROP TRIGGER skip_policy ON attention_policies; DROP FUNCTION refuse_policy();');
+    assert.deepEqual(await get(),before);
+    const audit = () => db('audit_log').where({action:'normal_behavior_template_create'});
+    assert.equal((await audit()).length,0);
+    const result = await create(settings);
+    assert.equal(result.statusCode,201,result.payload);
+    const rule = result.json();
+    assert.equal(rule.attention_mode,'transient');
+    const config = await get();
+    assert.deepEqual(config.policies,[{rule_id:rule.id,...settings,repeat_count:3,repeat_seconds:600}]);
+    const listed = await app.inject({method:'GET',url:'/api/v1/normal-behavior-templates',
+      headers:{authorization:'Bearer owner'}});
+    assert.equal(listed.json().find((r: any)=>r.id===rule.id).version,rule.version);
+    const conflict = await create({mode:'important'});
+    assert.equal(conflict.statusCode,409,conflict.payload);
+    assert.equal(conflict.json().code,'duplicate_rule');
+    assert.match(conflict.json().error,/Edit its mode/);
+    assert.deepEqual(await get(),config);
+    assert.deepEqual(await db('events').where({id:event_id}).first(),original);
+    const entries = await audit();
+    assert.equal(entries.length,1);
+    assert.equal(entries[0].details.attention_policy.mode,'transient');
+    assert.doesNotMatch(JSON.stringify(entries),/worker offline/);
+  });
+
+  const open = { system_id:a, incident_key:'service:queue', kind:'availability', resource:'queue', title:'Service interruption',
+    level:'action', evidence:JSON.stringify(['event-a',{text:'private sample'}]), data:JSON.stringify({internal:'private sample'}) };
+  const id = randomUUID(), related = randomUUID();
+  const ack = (expected_version:string, who='operator') => api('POST','/incidents/'+id+'/ack',{expected_version},who);
+  const list = async () => {
+    const res = await api('GET','/incidents',undefined,'reader');
+    assert.equal(res.statusCode,200,res.payload);
+    return res.json().incidents;
+  };
+
+  await t.test('one active incident per owner and key, all active above a bounded history, no internal data', async () => {
+    await db('attention_incidents').insert({ ...open, id });
+    await db('attention_incidents').insert({ ...open, system_id:b, id:related, parent_id:id, level:'review' });
+    await assert.rejects(db('attention_incidents').insert(open),/duplicate key/);
+    await db('attention_incidents').insert(Array.from({length:104},(_,i)=>({
+      ...open, id:randomUUID(), state:'resolved', level:'history', last_seen:new Date(10000+i),
+    })));
+    const rows = await list();
+    assert.equal(rows.length,102);
+    assert.equal(rows[0].id,id);
+    assert.equal(rows[1].parent_id,id);
+    assert.deepEqual(rows[0].evidence,['event-a']);
+    assert.equal(rows[0].data,undefined);
+    assert.doesNotMatch(JSON.stringify(rows),/private sample/);
+    assert.equal(rows.at(-1).last_seen,new Date(10004).toISOString());
+  });
+
+  await t.test('ACK checks version, never changes another incident and cannot acknowledge a resolved episode', async () => {
+    const first = (await list())[0].updated_at;
+    assert.equal((await ack(first,'reader')).statusCode,403);
+    assert.equal((await ack('unknown')).statusCode,400);
+    await db('attention_incidents').where({id}).update({count:2, updated_at:first});
+    assert.equal((await ack(first)).statusCode,409);
+    const version = (await list())[0].updated_at;
+    const saved = await ack(version);
+    assert.equal(saved.statusCode,200,saved.payload);
+    assert.ok(saved.json().updated_at>version);
+    assert.equal(saved.json().state,'acknowledged');
+    assert.ok(saved.json().acknowledged_at);
+    assert.equal(saved.json().data,undefined);
+    assert.equal((await ack(saved.json().updated_at)).statusCode,200);
+    assert.equal((await db('attention_incidents').where({id:related}).first()).state,'open');
+    const logs = await db('audit_log').where({action:'attention_incident_ack'});
+    assert.equal(logs.length,1);
+    assert.equal(logs[0].actor,'operator');
+    assert.doesNotMatch(JSON.stringify(logs),/private sample|event-a|service:queue/);
+    const close=(expected_version:string,who='operator')=>api('POST','/incidents/'+id+'/resolve',{expected_version},who);
+    assert.equal((await close(version)).statusCode,409);
+    assert.equal((await close(saved.json().updated_at,'reader')).statusCode,403);
+    const closed=await close(saved.json().updated_at);
+    assert.equal(closed.statusCode,200);
+    const resolved=closed.json();
+    assert.equal(resolved.state,'resolved');
+    assert.equal((await db('attention_incidents').where({id:related}).first()).state,'open');
+    assert.equal((await close(saved.json().updated_at)).statusCode,409);
+    assert.equal((await ack(new Date(resolved.updated_at).toISOString())).statusCode,409);
+    await db('attention_incidents').insert(open);
+    assert.equal((await ack(version)).statusCode,409);
+  });
+
+  await t.test('window idempotence, system deletion, rollback and legacy updated_at compatibility', async () => {
+    const window_id = randomUUID();
+    await db('windows').insert({id:window_id});
+    await db('attention_windows').insert({window_id});
+    await assert.rejects(db('attention_windows').insert({window_id}),/duplicate key/);
+    await db('windows').where({id:window_id}).delete();
+    assert.equal((await db('attention_windows')).length,0);
+    await db('system_dependencies').insert(edges);
+    await db('monitored_systems').where({id:a}).delete();
+    assert.equal((await ack(new Date().toISOString())).statusCode,404);
+    assert.equal((await db('attention_incidents').where({id:related}).first()).parent_id,null);
+    assert.deepEqual((await get()).dependencies,[edge(b,c)]);
+    await db.transaction(down);
+    assert.equal(await db.schema.hasColumn('normal_behavior_templates','attention_mode'),false);
+    await db.raw("ALTER TABLE normal_behavior_templates ADD COLUMN updated_at timestamptz DEFAULT '2000-01-01'");
+    await db.transaction(up);
+    await db('attention_policies').insert({rule_id:second, mode:'repeat'});
+    const after = await db('normal_behavior_templates').where({id:second}).first();
+    assert.equal(after.attention_mode,'repeat');
+    assert.ok(new Date(after.updated_at).getTime() > Date.parse('2000-01-01'));
+    await db('attention_policies').where({rule_id:second}).delete();
+    assert.equal((await db('normal_behavior_templates').where({id:second}).first()).attention_mode,null);
+  });
+});

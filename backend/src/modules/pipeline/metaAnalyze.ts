@@ -1,3 +1,5 @@
+import { excludesFromAnalysis } from './normalBehavior.js';
+import { topologyContext } from '../attention/windows.js';
 import { linkPairs, linkObservations } from './linkPairs.js';
 import { sourceScope, type SourceInfo } from '../llm/sourceScope.js';
 import { addSummaryCompletions, completionCandidates, completionRows, unitFailureName, unitFailureWitnesses, unitMatchGuard, supportsUnitActivity, recheckMixedFailure, verifyCompletionRows, type Proposal } from './unitRecovery.js';
@@ -79,7 +81,7 @@ async function normalRevision(db: Knex, systemId: string): Promise<{ masks:strin
             FROM app_config WHERE key IN (?,?)) AS ack
     FROM (
       SELECT jsonb_build_array(system_id, pattern_regex, host_pattern, program_pattern) AS mask
-      FROM normal_behavior_templates WHERE enabled AND (system_id IS NULL OR system_id=?)
+      FROM normal_behavior_templates WHERE enabled AND ${excludesFromAnalysis('normal_behavior_templates')} AND (system_id IS NULL OR system_id=?)
     ) applicable`, [ackKey(),ackKey(systemId),systemId]);
   return { masks: rows[0].revision, ack: rows[0].ack };
 }
@@ -207,6 +209,7 @@ export async function metaAnalyzeWindow(
   const system = await db('monitored_systems').where({ id: window.system_id }).first();
   if (!system) throw new Error(`System ${window.system_id} not found`);
 
+  const specification=(system.description ?? '') + ((await topologyContext(db,[system.id])).get(system.id) ?? '');
   const sources: SourceInfo[] = await db('log_sources').where({ system_id: system.id })
     .select('id', 'label', db.raw("to_jsonb(log_sources)->>'description' as description")).orderBy('id');
 
@@ -376,7 +379,7 @@ export async function metaAnalyzeWindow(
     const series = archiveCandidate(evidence, policy);
     if (series && await withCurrentRules(async trx => {
       const key = await verifyArchiveSeries(trx, window, series,
-        [system.description ?? '', sources, policy.wMeta, 'source-context-v1']);
+        [specification, sources, policy.wMeta, 'source-context-v1']);
       if (!key) return false;
       if (!archiveCalibration.take(key, windowId)) {
         calibrationKey = key;
@@ -606,7 +609,7 @@ export async function metaAnalyzeWindow(
       previousSummaries: context.previousSummaries.map(row => ({...row, summary:safe(row.summary)})),
       openFindings: context.openFindings.map(row => ({...row, text:safe(row.text)})),
     };
-    const description = safe(system.description ?? '');
+    const description = safe(specification);
     const scope = sourceScope(new Map(sources.map(s => [s.id, s])),
       representatives.map(e => e.sourceId), safe);
     const labels = scope.entries.map(s => s.label);

@@ -1,7 +1,7 @@
 import type { Knex } from 'knex';
 import { NOT_NORMAL_SQL } from './normalBehavior.js';
 import { VERIFIED_ASSESSMENT_SQL } from './normalSkip.js';
-import { PG_PROGRAM_PATTERN, PG_WRITE_PATTERN, PG_WRITE_RISK } from '../ingest/storageFailure.js';
+import { capacityDeadlineSQL, directImpactSQL } from '../ingest/operationalImpact.js';
 
 // PostgreSQL capture 1 is the MAC, 2 and 3 its repeated groups, 4 the port.
 // Share this exact recognizer with the per-event security confirmation.
@@ -15,15 +15,6 @@ function evidenceQuery(portsOnly: boolean) {
     ? "e.timestamp>=w.to_ts-interval '30 minutes' AND e.timestamp<w.from_ts"
     : "e.timestamp>=w.from_ts AND e.timestamp<w.to_ts";
   const port = "e.message LIKE '%PORT_SECURITY-2-PSECURE_VIOLATION:%'";
-  // One failed relation/WAL write is sufficient. Require a database sender
-  // and this exact event's measured operational score, not a window maximum.
-  // Test the inexpensive fields before the full grammar and indexed lookup.
-  const pgWrite = `(CASE WHEN e.program LIKE 'postgres%' AND e.log_source_id IS NOT NULL
-      AND octet_length(e.message)<=16384 AND e.message LIKE '%No space left on device%'
-    THEN e.program ~ '${PG_PROGRAM_PATTERN}' AND e.message ~ '${PG_WRITE_PATTERN}'
-      AND EXISTS (SELECT FROM event_scores ps WHERE ps.event_id=e.id::text
-        AND ps.criterion_id=6 AND ps.score_type='event' AND ps.score BETWEEN ${PG_WRITE_RISK}::real AND 1)
-    ELSE FALSE END)`;
   // A quoted or replayed failure line is not a systemd failure. On the
   // legacy RFC5424 path the parser put APP-NAME in host and PROCID in
   // program. Accept that shape only for PID 1 with both NILVALUEs and a
@@ -45,7 +36,8 @@ function evidenceQuery(portsOnly: boolean) {
   const payload = `regexp_replace(e.message,'${unitPrefix}','')`;
   return `
     SELECT e.host, e.source_ip, e.log_source_id, e.connector_id, e.timestamp,
-      CASE WHEN ${port} THEN 'port' WHEN ${unit} THEN 'unit' ELSE 'pg_write' END AS kind,
+      CASE WHEN ${port} THEN 'port' WHEN ${unit} THEN 'unit'
+           WHEN ${capacityDeadlineSQL} THEN 'deadline' ELSE 'unavailable' END AS kind,
       CASE WHEN ${port} THEN ${portEntitySQL}
            -- Validate before extracting. A valid unit name cannot contain
            -- the space-delimited suffix. Avoid capturing regex submatches.
@@ -56,7 +48,7 @@ function evidenceQuery(portsOnly: boolean) {
     WHERE e.system_id=w.system_id AND ${range}
       AND e.acknowledged_at IS NULL
       AND (COALESCE(trim(e.host),'') NOT IN ('','-') OR COALESCE(trim(e.source_ip::text),'') NOT IN ('','-'))
-      AND (${port}${portsOnly ? '' : ' OR ' + unit + ' OR ' + pgWrite})
+      AND (${port}${portsOnly ? '' : ' OR ' + unit + ' OR ' + capacityDeadlineSQL + ' OR ' + directImpactSQL})
       AND ${VERIFIED_ASSESSMENT_SQL}
       AND ${NOT_NORMAL_SQL}`;
 }
@@ -72,7 +64,8 @@ export const repeatedFailuresSQL = `
   WITH present AS MATERIALIZED (${evidenceQuery(false)})
   SELECT COALESCE(bool_or(kind='port'),false) AS repeated_port,
          COALESCE(bool_or(kind='unit'),false) AS repeated_unit,
-         EXISTS (SELECT FROM present WHERE kind='pg_write') AS confirmed_pg_write
+         EXISTS (SELECT FROM present WHERE kind='unavailable') AS confirmed_impact,
+         EXISTS (SELECT FROM present WHERE kind='deadline') AS confirmed_deadline
   FROM (
     SELECT kind, entity, host, source_ip, log_source_id
     FROM (
@@ -96,6 +89,7 @@ export async function repeatedFailures(db: Knex, id: string) {
   `, [id]);
   return {
     repeatedPort: rows[0]?.repeated_port === true, repeatedUnit: rows[0]?.repeated_unit === true,
-    confirmedPgWrite: rows[0]?.confirmed_pg_write === true,
+    confirmedImpact: rows[0]?.confirmed_impact === true,
+    confirmedDeadline: rows[0]?.confirmed_deadline === true,
   };
 }

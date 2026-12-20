@@ -12,10 +12,16 @@ export const NORMAL_MATCH_SQL = `CASE
 
 /** Correlated form for multi-system lookups. A single-system query may
  * instead preselect its rules once and use NORMAL_MATCH_SQL directly. */
+// The only role of an ignore rule is exclusion. Other policies retain both
+// evidence and eligibility. Older databases and unclassified masks use ignore.
+export function excludesFromAnalysis(alias: 'n' | 'normal_behavior_templates'): string {
+  return `coalesce(to_jsonb(${alias})->>'attention_mode','ignore')='ignore'`;
+}
+
 export const NOT_NORMAL_SQL = `NOT EXISTS (
   SELECT 1 FROM normal_behavior_templates n
   WHERE n.enabled AND (n.system_id IS NULL OR n.system_id=e.system_id)
-    AND ${NORMAL_MATCH_SQL}
+    AND CASE WHEN ${NORMAL_MATCH_SQL} THEN ${excludesFromAnalysis('n')} ELSE false END
 )`;
 
 /**
@@ -239,7 +245,8 @@ export async function loadNormalBehaviorTemplates(
   }
 
   const rows: NormalBehaviorTemplate[] = await query.select('*');
-  return rows.map(compileTemplate);
+  return rows.filter((row: NormalBehaviorTemplate & { attention_mode?: string | null }) =>
+    !row.attention_mode || row.attention_mode === 'ignore').map(compileTemplate);
 }
 
 /**

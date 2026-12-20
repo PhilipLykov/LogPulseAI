@@ -21,8 +21,8 @@ const unit = (name = 'worker@1', result = 'exit-code') =>
 const port = (name = 'Gi1/2', mac = '0001.0002.0003') =>
   '%PORT_SECURITY-2-PSECURE_VIOLATION: Security violation occurred, caused by MAC address '
   + mac + ' on port ' + name;
-const flags = (repeatedPort = false, repeatedUnit = false, confirmedPgWrite = false) =>
-  ({ repeatedPort, repeatedUnit, confirmedPgWrite });
+const flags = (repeatedPort = false, repeatedUnit = false, confirmedImpact = false, confirmedDeadline = false) =>
+  ({ repeatedPort, repeatedUnit, confirmedImpact, confirmedDeadline });
 
 // Use a real PostgreSQL engine for regexes, DISTINCT timestamptz, LATERAL and NULLs.
 // Only the Knex transport is replaced. No server connection or persistent files.
@@ -86,8 +86,8 @@ test('repeatedFailures on stored events', async t => {
       SELECT w.id, a.* FROM windows w LEFT JOIN LATERAL (${repeatedFailuresSQL}) a ON TRUE
       ORDER BY w.from_ts`);
     assert.deepEqual(rows, [
-      { id: windowId, repeated_port: false, repeated_unit: true, confirmed_pg_write: false },
-      { id: nextWindow, repeated_port: false, repeated_unit: false, confirmed_pg_write: false },
+      { id: windowId, repeated_port: false, repeated_unit: true, confirmed_impact: false, confirmed_deadline: false },
+      { id: nextWindow, repeated_port: false, repeated_unit: false, confirmed_impact: false, confirmed_deadline: false },
     ]);
   });
 
@@ -139,6 +139,73 @@ test('repeatedFailures on stored events', async t => {
     assert.equal(observedOutcome(line), undefined);
     const prior = { ...observedOutcome(line, program)!, operational_risk:0.2 };
     assert.deepEqual(calibratedOutcome(line,prior,'replay'), prior);
+  });
+
+  await check('capability loss is guarded across products while forecasts retain their own axis', async () => {
+    const id = randomUUID();
+    await db('events').insert({ ...event(0), id });
+    for (const [criterion_id,score] of [[3,0.9],[6,0.95]]) {
+      await db('event_scores').insert({ event_id:id, criterion_id, score_type:'event', score });
+    }
+    const exhausted = '{"resource":"main","remaining_units":60,"consumption_per_second":2,"response_seconds":30}';
+    const quorum = '{"resource":"orders","total_replicas":3,"available_replicas":1,"required_replicas":2}';
+    const cases: [string,string,'blocked'|'forecast'|undefined][] = [
+      ['scheduler', 'ERROR: failed to persist transaction: Input/output error','blocked'],
+      ['ledger', 'FATAL: could not commit transaction: Read-only file system','blocked'],
+      ['processor', 'ERROR: failed to append to journal: ENOSPC','blocked'],
+      ['postgres', 'ERROR: could not extend file "base/22/173": Disk quota exceeded','blocked'],
+      ['kernel', '[  23.45] EXT4-fs (sda2): Remounting filesystem read-only','blocked'],
+      ['haproxy[142]', 'backend orders has no server available!','blocked'],
+      ['proxy', 'CRITICAL: service orders unavailable: no healthy endpoints','blocked'],
+      ['monitor', quorum,'blocked'],
+      ['monitor', quorum.replace('":1,','":0,'),'blocked'],
+      ['monitor', exhausted,'forecast'],
+      ['agent', '{ "response_seconds": 600, "consumption_per_second": 4, "resource": "slots", "remaining_units": 100 }','forecast'],
+      ['monitor', exhausted.replace(':60,',':61,'),undefined],
+      ['monitor', exhausted.replace(':2,',':0,'),undefined],
+      ['monitor', exhausted.replace(':2,',':-2,'),undefined],
+      ['monitor', exhausted.replace(':2,',':"2",'),undefined],
+      ['monitor', exhausted.replace('remaining_units','resource'),undefined],
+      ['monitor', exhausted.replace('remaining_units','response_seconds'),undefined],
+      ['monitor', exhausted.replace('resource','remaining_units'),undefined],
+      ['monitor', exhausted.replace(':60,',':'+'9'.repeat(200)+','),undefined],
+      ['monitor', exhausted.replace('main','\\u0000'),undefined],
+      ['monitor', exhausted.slice(0,-1)+',"resolved":true}',undefined],
+      ['monitor', exhausted.slice(0,-1)+',"resource":"bar"}',undefined],
+      ['monitor', quorum.replace('":1,','":2,'),undefined],
+      ['monitor', quorum.replace('":3,','":1,'),undefined],
+      ['monitor', quorum.slice(0,-1)+',"dry_run":true}',undefined],
+      ['replay', exhausted,undefined],
+      ['-', quorum,undefined],
+      ['archive-test', 'ERROR: failed to persist transaction: Input/output error',undefined],
+      ['logger', 'backend orders has no server available!',undefined],
+      ['proxy', 'backend orders has no server available! (historical)',undefined],
+      ['proxy', 'ERROR: service orders unavailable: no healthy endpoints; recovered',undefined],
+      ['kernel', 'EXT4-fs (sda2): Remounting filesystem read-only\nresolved',undefined],
+      ['app', 'ERROR: failed to write cache: No space left on device',undefined],
+      ['ledger', 'ERROR: failed to write journal: ENOSPC. Retry succeeded',undefined],
+      ['worker', 'ERROR: out of disk space',undefined],
+    ];
+    for (const [program,message,expected] of cases) {
+      const state = observedOutcome(message,program);
+      const level = normalizeEntry({ program, message, severity:'info' })?.severity;
+      if (expected) {
+        assert.equal(level, expected === 'blocked' ? 'critical' : 'warning', message);
+        assert.equal(state?.operational_risk, expected === 'blocked' ? 0.95 : 0, message);
+        assert.equal(state?.failure_prediction, expected === 'forecast' ? 0.9 : 0, message);
+        assert.equal(Object.values(state!).filter(Boolean).length,1);
+      } else assert.equal(state,undefined,message);
+      await db('events').where({id}).update({message,program});
+      assert.deepEqual(await read(),flags(false,false,expected === 'blocked',expected === 'forecast'),message);
+    }
+    await db('events').where({id}).update({program:'agent',message:exhausted,host:'unknown',source_ip:'0.0.0.0'});
+    assert.deepEqual(await read(),flags());
+    await db('events').where({id}).update({host:'node-a'});
+    await db('event_scores').where({event_id:id,criterion_id:3}).update({score:0.89});
+    assert.deepEqual(await read(),flags());
+    await db('event_scores').where({event_id:id,criterion_id:3}).update({score:0.9});
+    await db('normal_behavior_templates').insert({system_id:system,pattern_regex:'remaining_units'});
+    assert.deepEqual(await read(),flags());
   });
 
   await check('removing a rule cannot turn its skip into the third measured occurrence', async () => {
@@ -400,5 +467,25 @@ test('repeatedFailures on stored events', async t => {
     await verify(false);
     await db('normal_behavior_templates').update({enabled:false});
     await verify(true);
+    const telemetry = '{"remaining_units":600000,"resource":"connection-pool","response_seconds":1200,"consumption_per_second":500}';
+    await update({program:'resource-agent',message:telemetry});
+    await db('event_scores').insert({event_id:id,criterion_id:3,score_type:'event',score:0.9});
+    await db('effective_scores').insert({window_id:windowId,system_id:system,criterion_id:3,meta_score:0});
+    const checkDeadline = async (confirmed: boolean) => {
+      const evidence = await read();
+      assert.deepEqual(evidence,flags(false,false,false,confirmed));
+      const policy = { mode:'guarded', criterion:'failure_prediction', ...evidence } as const;
+      const peak = confirmed ? Math.fround(0.9) : 0;
+      const live = calculateEffectiveScore(0,peak,policy)!;
+      assert.equal(live,confirmed ? 0.9 : 0);
+      assert.ok(calculateEffectiveScore(0,peak,{...policy,mode:'blend'})! < 0.28);
+      assert.ok(calculateEffectiveScore(0,1,{...policy,criterion:'operational_risk'})! < 0.31);
+      await recalcEffectiveScores(db,system);
+      const row = await db('effective_scores').where({window_id:windowId,criterion_id:3}).first();
+      assert.ok(Math.abs(row.effective_value - live) < 1e-6);
+    };
+    await checkDeadline(true);
+    await update({acknowledged_at:new Date()});
+    await checkDeadline(false);
   });
 });

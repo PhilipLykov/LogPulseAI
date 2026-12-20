@@ -1,3 +1,4 @@
+import { attentionForAlert, attentionNotice } from '../attention/windows.js';
 import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'node:crypto';
 import type { Knex } from 'knex';
@@ -52,6 +53,7 @@ interface Observation {
   state: 'firing' | 'resolved' | null;
   silenced: boolean;
   pending: boolean;
+  distinctImpact?: boolean;
   observed_at: Date;
   chat_ref?: string | null;
   previous_recipient?: string | null;
@@ -127,7 +129,7 @@ export function decideAlert(row: Observation) {
   }
   const cooled = !row.last_firing_at || new Date(row.observed_at).getTime() -
     new Date(row.last_firing_at).getTime() >= (row.throttle_interval_seconds ?? 0) * 1000;
-  const repeat = !row.notify_only_on_state_change && !row.pending && cooled;
+  const repeat = (!row.notify_only_on_state_change || row.distinctImpact === true) && !row.pending && cooled;
   // Silence blocks delivery. Retain a recovery owed to a previously queued
   // opening even if no more measurements arrive after the silence expires.
   const enqueue = firing ? !row.silenced && (!announced || repeat) : announced && row.send_recovery;
@@ -158,6 +160,7 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
       .first('m.id');
     if (!owner) return false;
 
+    const attention = await attentionForAlert(trx,windowId,owner.id);
     // Compare timestamps in PostgreSQL to retain microsecond precision. A missing
     // criterion, invalid score or different owner never constitutes a recovery.
     const { rows } = await trx.raw<{ rows: Observation[] }>(`
@@ -227,7 +230,16 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
           unconfirmed = !!row.last_firing_at;
         }
       }
-      const next = decideAlert({ ...row, guarded: retain });
+      // Hold only a fully explained, non-critical opening. An independent
+      // high summary, missing evidence or an already active alarm wins.
+      const limit = row.trigger_config?.min_score ?? 0.75;
+      const held = !row.last_firing_at && !row.pending && attention.quiet.has(row.criterion_id)
+        && limit>=0.65 && row.meta_score!=null && row.meta_score<limit
+        && row.max_event_score!=null && row.max_event_score<Math.fround(0.9);
+      const distinctImpact = attention.openings.get(row.criterion_id)?.some(i=>i.data.strong &&
+        (!!i.data.impact || ['write_blocked','service_unavailable','quorum_lost','capacity_deadline'].includes(i.kind))
+        && i.data.peak>=limit);
+      const next = decideAlert({ ...row, silenced:row.silenced || held, guarded: retain, distinctImpact });
       if (!next) continue;
       if (unconfirmed && !row.silenced && next.state==='firing' && !next.enqueue) {
         // A retry still owns the original idempotency key. Remember just the
@@ -519,6 +531,12 @@ export async function drainAlertOutbox(db: Knex): Promise<number> {
     if (item.channel_type === 'telegram') {
       payload.observation = { score: Number(score), threshold: Number(item.threshold),
         windowEnd: new Date(item.window_end).toISOString(), storageFull: explanation.includes('errno 28') };
+      if (firing && item.window_id && (item.criterion_id===6 || item.criterion_id===3)) {
+        try {
+          const impact=await attentionNotice(db,item.window_id,item.system_id,item.criterion_id);
+          if (impact) payload.observation.impact=impact;
+        } catch { logger.warn('Optional incident explanation unavailable'); }
+      }
     }
     try {
       await sendNotification(item.channel_type, { ...item.channel_config, type: item.channel_type }, payload, item.id);

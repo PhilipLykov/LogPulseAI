@@ -8,6 +8,8 @@ import {
   deleteNormalBehaviorTemplate,
 } from '../api';
 import { isLiteralRule, useRuleCheck, confirmRuleRisk, checkLabel, sampleMatches, emptyAlternativeField } from '../utils/normalBehavior';
+import { RuleMode } from './AttentionSettings';
+import { modeNames, useAttentionConfig } from './useAttentionConfig';
 import { RuleImpact } from './RuleImpact';
 
 function ruleError(err: unknown) {
@@ -19,11 +21,16 @@ type Changes = Pick<Parameters<typeof updateNormalBehaviorTemplate>[1],
   'pattern' | 'host_pattern' | 'program_pattern' | 'enabled' | 'notes'>;
 
 interface NormalBehaviorPanelProps {
+  canConfigure?: boolean;
   onAuthError: () => void;
   systems: ReadonlyArray<{ id: string; name: string }>;
 }
 
-export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPanelProps) {
+export function NormalBehaviorPanel({ onAuthError, systems, canConfigure = false }: NormalBehaviorPanelProps) {
+  const settings = useAttentionConfig(canConfigure, onAuthError, reload);
+  const modes = new Map(settings.config?.policies.map(p => [p.rule_id, p.mode]));
+  const [modeRule, setModeRule] = useState<NormalBehaviorTemplate>();
+  const [receipt, setReceipt] = useState('');
   const systemNames = new Map(systems.map(s => [s.id, s.name]));
   const [sessionCurrent] = useState(() => captureSession());
   const [templates, setTemplates] = useState<NormalBehaviorTemplate[]>([]);
@@ -76,6 +83,7 @@ export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPane
     if (writing.current || !sessionCurrent()) return;
     setOriginal(null);
     setDeleteConfirm(null);
+    setModeRule(undefined);
     setConflict(null);
     setError('');
     setLoading(true);
@@ -100,7 +108,7 @@ export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPane
     if (!confirmMismatch && conflict) return;
     const activates = changes && (changes.enabled === true || (rule.enabled &&
       (changes.pattern !== undefined || changes.host_pattern !== undefined || changes.program_pattern !== undefined)));
-    if (activates && impactId === rule.id && impactErrors.current > 0) {
+    if (activates && impactId === rule.id && impactErrors.current > 0 && (modes.get(rule.id) || rule.attention_mode || 'ignore') === 'ignore') {
       const scope = rule.system_id === null ? 'all systems' : systemNames.get(rule.system_id) || rule.system_id;
       if (!confirmRuleRisk(scope, impactErrors.current) || !sessionCurrent()) return;
     }
@@ -112,6 +120,7 @@ export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPane
         await deleteNormalBehaviorTemplate(rule.id, rule.version);
         if (!active.current || !sessionCurrent()) return;
         setTemplates(prev => prev.filter(t => t.id !== rule.id));
+        if (canConfigure) settings.reload();
         setDeleteConfirm(null);
       } else {
         const updated = await updateNormalBehaviorTemplate(rule.id, {
@@ -123,6 +132,7 @@ export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPane
           throw new Error('Unconfirmed rule update');
         }
         setTemplates(prev => prev.map(t => t.id === rule.id ? updated : t));
+        if (canConfigure) settings.reload();
         setOriginal(null);
       }
     } catch (err) {
@@ -179,13 +189,29 @@ export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPane
     <div className="normal-behavior-panel">
       <h3>Normal Behavior Templates</h3>
       <p className="nb-description">
-        <strong>Mark OK</strong> excludes matches from AI scoring and analysis. New suggestions keep the full message,
+        <strong>Mark OK</strong> excludes matches from scoring by default. Other handling modes retain eligible events for analysis
+        and change incident priority. New suggestions keep the full message,
         including numbers and IDs. Matching ignores case and the separate severity field.
         Existing rules keep their original scope. A broad regex can also hide failures.
         Disabling a rule restores saved scores, but skipped events may have no assessment.
         Past AI summaries stay unchanged. Global rules apply to all current and future systems.
         Leading and trailing spaces in patterns are significant. A blank host or program filter matches every value.
       </p>
+
+      {settings.config && !modeRule && <p className="nb-description">
+        Select a handling mode under a rule ID to change how matches are treated.
+        Avoid ignoring just one side of an interruption and recovery pair.
+      </p>}
+      {receipt && <p role="status">{receipt}</p>}
+      {modeRule && settings.config ? (
+        <RuleMode key={modeRule.id} rule={modeRule} settings={settings}
+          scope={modeRule.system_id ? systemNames.get(modeRule.system_id) || modeRule.system_id : 'All systems'}
+          close={() => setModeRule(undefined)}
+          saved={() => {
+            setReceipt('Saved incident handling for rule ' + modeRule.id.slice(0, 8) + '.');
+            reload();
+          }} />
+      ) : settings.error}
 
       {error && (
         <div className="error-msg" role="alert">
@@ -195,7 +221,7 @@ export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPane
       )}
 
       {stale && !loading && (
-        <button className="btn btn-outline" onClick={reload} disabled={saving}>
+        <button className="btn btn-outline" onClick={() => { if (canConfigure) settings.reload(); reload(); }} disabled={saving}>
           {editingId ? 'Discard draft and reload rules' : 'Reload rules'}
         </button>
       )}
@@ -240,13 +266,14 @@ export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPane
                 const unsafe = editing ? check.unsafe : emptyAlternativeField(pattern, t.host_pattern, t.program_pattern);
                 const cannotEnable = !!unsafe && !t.enabled;
                 const mismatchPrompt = conflict?.rule.id === t.id ? conflict : null;
-                const blocked = saving || !!editingId || !!deleteConfirm || stale || !!conflict;
+                const blocked = saving || !!editingId || !!deleteConfirm || stale || !!conflict || (!!modeRule && !!settings.config);
+                const mode = modes.get(t.id) || t.attention_mode || 'ignore';
                 const mismatch = editing ? !!check.mismatch : sampleMatches(pattern, t.original_message) === false;
                 return (
                 <tr key={t.id} className={t.enabled ? '' : 'nb-row-disabled'}>
                   <td className="nb-filter-cell" style={{ overflowWrap: 'anywhere', minWidth: '125px' }}>
                     <strong title={t.system_id ?? undefined}>{scope}</strong>
-                    {t.system_id === null && <div style={{ color: 'var(--yellow)' }}>
+                    {t.system_id === null && mode === 'ignore' && <div style={{ color: 'var(--yellow)' }}>
                       Global · can hide critical events on every system
                     </div>}
                     <div>
@@ -261,6 +288,13 @@ export function NormalBehaviorPanel({ onAuthError, systems }: NormalBehaviorPane
                       />{' '}
                       <code title={t.id}>{shortId}</code>
                     </div>
+                    {settings.config ? (
+                      <button type="button" className="link-button attention-mode" disabled={blocked || settings.stale || settings.pending}
+                        aria-label={'Change handling for ' + shortId + ' · ' + modeNames[mode]}
+                        onClick={() => { resetPrompt(); setReceipt(''); setModeRule(t); }}>
+                        {modeNames[mode]}
+                      </button>
+                    ) : t.attention_mode ? <div>{modeNames[mode]}</div> : null}
                   </td>
                   <td className="nb-pattern-cell" style={impactId === t.id ? { opacity: 1 } : undefined}>
                     <div style={{ color: exact ? 'var(--text-muted)' : 'var(--yellow)', marginBottom: 4 }}>

@@ -26,6 +26,7 @@ import { ApiKeyManagementSection } from './ApiKeyManagementSection';
 import { AuditLogSection } from './AuditLogSection';
 import { RoleManagementSection } from './RoleManagementSection';
 import { ElasticsearchSettings } from './ElasticsearchSettings';
+import { SystemDependencies } from './AttentionSettings';
 import { NormalBehaviorPanel } from './NormalBehaviorPanel';
 import { DashboardConfigSection } from './DashboardConfigSection';
 import { DiscoveryPanel } from './DiscoveryPanel';
@@ -151,6 +152,8 @@ export function SettingsView({ onAuthError, currentUser, dashboardSystems, initi
   // Never expose another system's rows or actions during that render.
   const currentList = sourceList?.systemId === selectedSystemId ? sourceList : null;
   const sources = currentList?.rows ?? [];
+  const canConfigureAttention = ['systems:view', 'systems:manage', 'events:view', 'events:acknowledge']
+    .every(perm => hasPermission(currentUser ?? null, perm));
   const canManageSystems = hasPermission(currentUser ?? null, 'systems:manage');
 
   // Navigate to requested tab when initialTab prop changes
@@ -614,7 +617,7 @@ export function SettingsView({ onAuthError, currentUser, dashboardSystems, initi
         <PrivacySection onAuthError={onAuthError} />
       ) : activeTab === 'normal-behavior' ? (
         canManageNormalRules(currentUser) && (
-          <NormalBehaviorPanel onAuthError={onAuthError} systems={systems.length ? systems : dashboardSystems} />
+          <NormalBehaviorPanel onAuthError={onAuthError} canConfigure={canConfigureAttention} systems={systems.length ? systems : dashboardSystems} />
         )
       ) : activeTab === 'discovery' ? (
         <DiscoveryPanel
@@ -741,6 +744,10 @@ export function SettingsView({ onAuthError, currentUser, dashboardSystems, initi
                       </div>
                     )}
                   </div>
+
+                  {canConfigureAttention && (
+                    <SystemDependencies key={selectedSystem.id} system={selectedSystem} systems={systems} onAuthError={onAuthError} />
+                  )}
 
                   {/* Sources section */}
                   <div className="settings-sources-section">

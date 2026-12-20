@@ -44,6 +44,10 @@ async function check(browser, origin, name, run, multi = false, permissions, sev
     await page.route('**/*', async r => {
       const req = r.request(), u = new URL(req.url());
       if (u.origin !== origin) return r.abort();
+      if (u.pathname === '/api/attention/config' && controls.policy) {
+        if (controls.policy === 'invalid') return r.fulfill({ json: { policies: [] } });
+        return r.fulfill({ json: { version: 'a'.repeat(64), policies: [], dependencies: [] } });
+      }
       if (permissions && /\/auth\/(?:login|me)$/.test(u.pathname)) {
         const data = await (await r.fetch()).json();
         return r.fulfill({ json: { ...data, user: { ...data.user, role: 'operator', permissions } } });
@@ -103,6 +107,7 @@ async function check(browser, origin, name, run, multi = false, permissions, sev
         if (controls.duplicate) return r.fulfill({status:409,json:{code:'duplicate_rule',error:'Rule conflict'}});
         if (controls.holdWrite) await delayed;
         return r.fulfill({ status: 201, json: { ...body, id: 'ef987654-2222-4222-a222-222222222222',
+          attention_mode: controls.policy === 'missing' ? null : body.attention_policy?.mode ?? null,
           enabled: true, pattern_regex: body.pattern } });
       }
       return r.continue();
@@ -133,6 +138,61 @@ async function check(browser, origin, name, run, multi = false, permissions, sev
   try {
     await new Promise((ok, fail) => fixture.once('error', fail).listen(0, '127.0.0.1', ok));
     const origin = 'http://127.0.0.1:' + fixture.address().port;
+    await check(browser, origin, 'atomic rule creation defaults to scored events and validates repeat thresholds',
+      async ({ open, dialog, writes, controls }) => {
+        controls.policy = 'current';
+        await open(0);
+        const mode = dialog.locator('.attention-edit select');
+        assert.equal(await mode.inputValue(), 'expected');
+        await mode.selectOption('ignore');
+        assert.ok(await dialog.getByRole('button', { name: 'Confirm exclusion' }).isDisabled());
+        await mode.selectOption('repeat');
+        const count = dialog.getByLabel('Occurrences', { exact: true });
+        const create = dialog.getByRole('button', { name: 'Create rule' });
+        await count.fill('1');
+        assert.ok(await create.isDisabled());
+        await count.fill('5');
+        await dialog.getByLabel('Within (seconds)').fill('900');
+        await create.click();
+        await dialog.locator('.success-msg').waitFor();
+        assert.deepEqual(writes.map(w => w.attention_policy), [{ mode: 'repeat', repeat_count: 5, repeat_seconds: 900 }]);
+      });
+    await check(browser, origin, 'full exclusion remains an explicit choice on mobile',
+      async ({ page, open, dialog, writes, controls }) => {
+        controls.policy = 'current';
+        await open(0);
+        const mode = dialog.locator('.attention-edit select');
+        await mode.selectOption('ignore');
+        await page.setViewportSize({ width: 390, height: 700 });
+        await dialog.getByLabel(/matching critical events may be skipped/i).check();
+        assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1));
+        await dialog.getByRole('button', { name: 'Confirm exclusion' }).click();
+        await dialog.locator('.success-msg').waitFor();
+        assert.equal(writes.length, 1);
+        assert.equal(Object.hasOwn(writes[0], 'attention_policy'), false);
+      });
+    await check(browser, origin, 'unconfirmed mode prevents silent fallback and duplicate retry',
+      async ({ open, dialog, writes, controls }) => {
+        controls.policy = 'missing';
+        await open(0);
+        const mode = dialog.locator('.attention-edit select');
+        await mode.selectOption('transient');
+        await dialog.getByLabel('Grace period (seconds)').fill('45');
+        const create = dialog.getByRole('button', { name: 'Create rule' });
+        await create.click();
+        await dialog.getByText(/selected handling mode was not confirmed/i).waitFor();
+        assert.equal(await dialog.locator('.success-msg').count(), 0);
+        assert.ok(await create.isDisabled());
+        assert.deepEqual(writes.map(w => w.attention_policy), [{ mode: 'transient', grace_seconds: 45 }]);
+      });
+    await check(browser, origin, 'malformed handling config blocks creation instead of assuming legacy support',
+      async ({ open, dialog, writes, controls }) => {
+        controls.policy = 'invalid';
+        await open(0);
+        await dialog.getByText(/could not preview this event or verify incident handling/i).waitFor();
+        assert.equal(await dialog.locator('.attention-edit').count(), 0);
+        assert.equal(writes.length, 0);
+      });
     await check(browser, origin, 'exact suggestion, broad manual pattern, severity and rule ID',
       async ({ open, dialog, pattern, save, writes }) => {
         await open(0);
@@ -149,6 +209,8 @@ async function check(browser, origin, name, run, multi = false, permissions, sev
         assert.match(await dialog.locator('.success-msg').innerText(), /ef987654/);
         assert.deepEqual(writes.map(w => w.pattern), ['^first .*$']);
         assert.equal(writes[0].pattern_format, 'regex');
+        assert.equal(writes[0].attention_policy, undefined);
+        assert.equal(await dialog.locator('.attention-edit').count(), 0);
       });
     await check(browser, origin, 'critical example requires explicit confirmation even without a history check',
       async ({ page, dialog, open, pattern, save, writes, controls }) => {

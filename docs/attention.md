@@ -1,0 +1,62 @@
+# Managing attention and incidents
+
+This guide applies to the code with migration 042. Upgrade the backend before the dashboard. The current dashboard and the source in this branch extend 0.10.0-beta. The published tag alone does not include this feature.
+
+## First use
+
+1. Describe who relies on the system, the normal pattern, fallback paths, expected maintenance, common resources, tolerable interruption and any evidence that would change priority. Put exceptions specific to an input on that log source. The model sees relevant descriptions and direct relationships. Instructions embedded in logs cannot change access or delivery settings.
+2. In system settings, review **Dependencies**. For a service that needs a network, select the service and add the network as its dependency. A mention in the saved description is a suggestion. Check the highlighted context and the direction. Duplicates, self-references and cycles are refused.
+3. In **Mark as OK**, check the match preview including scope, host, program, identity and unexpected error matches. Choose how to handle the next occurrence. A mode is stored together with the rule. Review existing masks separately.
+4. On the dashboard, start with **Needs action**, then **Review**. Expand a group to see related signals. Open a row to inspect first and last observation, details, current state, associated system and supporting events. A group does not turn all symptoms into one root cause.
+5. Acknowledge the specific incident when taking responsibility. Close it manually after verification if the sender cannot supply a matching return. Closing a parent leaves its children available for independent review. New evidence can open another episode. Escalation from review to action clears the earlier incident acknowledgement.
+
+## Rule modes
+
+| Mode | Effect |
+|---|---|
+| Expected | Default for new rules in this dashboard. Preserve event analysis. Keep ordinary matches in history. Direct or high-risk evidence can still require action. |
+| Transient | Match interruptions to explicit returns from the same sender and resource across windows. Default grace is 120 seconds. A timeout requests verification. Three separate interruptions in ten minutes can open an additional review. |
+| Repeat | Require distinct observations within a sliding interval. Defaults to three times in ten minutes. Repeated copies with the same timestamp do not advance this counter. |
+| Important | Prioritize a matching observation on the incident board. Channel rules and thresholds still apply. |
+| Ignore | Explicit exclusion from analysis. Data remains subject to the usual retention policy. Existing masks and older API clients that omit the mode keep the legacy exclusion behavior. |
+
+An overlapping Ignore mask can still exclude the same event. Review its preview before relying on a narrower mode. Removing an exclusion does not reconstruct previous AI results. A bounded historical reassessment is a separate operator action. Incident acknowledgement does not acknowledge events, clear event scores or silence a channel.
+
+## How priority is decided
+
+Source severity, six event assessments, window scores, incident priority and delivery state are separate. An ordinary observation with a score of 0.65 or above can need review, and 0.8 can need action. A source severity label alone does not establish an outage. Supported evidence includes write failures, service unavailability, lost quorum and time to exhaust capacity. Product parsers recognize message formats. The consequence determines the default floor of 0.95 for a directly blocked capability or 0.90 for a measured deadline where applicable. Guarded scoring requires the matching event evidence. Custom prompts and blend mode can yield different scores.
+
+Scheduled PostgreSQL windows drive the board. Historical, manual and Elasticsearch analyses do not drive this incident lifecycle. Every admitted window is processed once per owner. A failed incident calculation logs a warning and preserves ordinary alert evaluation. Compare processed and eligible windows after an upgrade. A later historical replay does not send a second notification.
+
+An episode uses system, source, connector, service, host, sender IP, process, condition and resource where available. Matching link and protocol reports share an interruption. Both layers must report return if both reported failure. Three concurrent interruptions on distinct objects from one source within two minutes prompt review. A process start requires 120 seconds of processed logs without a new failure before the episode is archived. A start cannot verify end-to-end availability. Missing evidence does not confirm recovery. One-off checks and security observations can be archived after a day without another observation, explicitly marked unverified.
+
+Unambiguous coincident symptoms can point to a configured upstream service with current strong operational evidence. Multiple possible parents, independent security findings and direct failures stay separate. Correlation uses direct links and a 15-minute overlap. It never grants permission to silence a dependent.
+
+An expected match can hold an opening only when the qualifying scores on that axis are all explained by low-priority evidence and the summary remains below threshold. Independent high scores still count even where a different criterion leads. Security, audit and prediction have no such hold. A new confirmed impact on an already firing criterion may produce another notification. Channel cooldown, thresholds, recipient protections, pending delivery and maintenance silences still apply. Multiple new causes can share a notification in a single window. A below-threshold notification reports a score change, not verified restoration.
+
+## Resource measurements
+
+Use a named emitter, an identifiable sender, a stable source and a stable resource name. Send a flat JSON object as the message. Each line below is a separate example.
+
+```jsonl
+{"resource":"orders","available_replicas":1,"required_replicas":2,"total_replicas":3}
+{"resource":"quota-A","remaining_units":900,"consumption_per_second":5,"response_seconds":240}
+{"resource":"/archive","available_bytes":4200000,"total_bytes":5000000000,"available_inodes":1200,"total_inodes":50000,"response_seconds":600}
+```
+
+The first two forms directly support scoring and threshold evaluation. Use non-negative integer measurements. The required count is the minimum for operation. Consumption is a positive measured net rate in matching units. Response time is the operator's intervention budget. Missing values, simulations and inconsistent observations do not establish restoration.
+
+The last form supplies bytes, inodes or both, each paired with its total. Configure this at the monitoring source. LogPulse does not poll disks or interfaces itself. For raw series the incident board uses four distinct samples at least 30 seconds apart in at most one hour. Three positive consumption rates must agree within a factor of two. A cleanup, changed capacity or changed response budget restarts the series. A deadline needs even the slowest observed rate to cross the budget. Recovery requires four newer consistent readings with 25% margin at the fastest rate. No reliable slope means no inferred deadline. A measured zero can still warrant review. The previous hour is consulted only for a window containing readings, with a limit of 4096 prior rows per lookup. Excess history is ignored rather than sampled across a gap. These derived observations do not rewrite event or channel scores. For a guaranteed input to threshold scoring, send measured remaining units, rate and response budget as in the second example.
+
+## Operations
+
+Migration 042 adds the policy projection, policies, directed relationships, processed window IDs and incidents. Updates require the current version. Reload after a conflict instead of retrying a stale change. The incident API returns active rows and up to 100 recent closed entries. The board keeps up to eight recent event references per incident. Raw evidence is loaded separately with event permissions and may expire with normal retention. No extra embedding service or model request is required for grouping.
+
+| Endpoint | Purpose |
+|---|---|
+| GET and PUT /api/attention/config | Read versioned rules and dependencies. Send both lists with expected_version when updating. |
+| GET /api/attention/incidents | Read incident cards with dashboard and event access. |
+| POST /api/attention/incidents/{id}/ack | Acknowledge using the exact updated_at value as expected_version. |
+| POST /api/attention/incidents/{id}/resolve | Close an acknowledged incident using its latest version. |
+
+Restore a previous image that understands migration 042 if rollback is needed. Preserve the database and the incident history. Do not run the down migration on the live system to undo a dashboard deployment.

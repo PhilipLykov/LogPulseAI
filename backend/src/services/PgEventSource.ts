@@ -6,6 +6,7 @@
  * delegate to this class via the EventSource interface.
  */
 
+import { excludesFromAnalysis } from '../modules/pipeline/normalBehavior.js';
 import type { Knex } from 'knex';
 import { ACK_LOCK_CLASS, ackKey } from './ackRevision.js';
 import { expireEvents } from '../modules/maintenance/retention.js';
@@ -557,7 +558,7 @@ export class PgEventSource implements EventSource {
     // the evidence statement so every match uses the same PG snapshot.
     const ruleSet = opts.filterNormal ? `applicable AS MATERIALIZED (
       SELECT program_pattern, host_pattern, pattern_regex FROM normal_behavior_templates
-      WHERE enabled AND (system_id IS NULL OR system_id = ?)
+      WHERE enabled AND ${excludesFromAnalysis('normal_behavior_templates')} AND (system_id IS NULL OR system_id = ?)
     ),` : '';
     const normalFilter = opts.filterNormal
       ? `AND NOT EXISTS (SELECT 1 FROM applicable n WHERE ${NORMAL_MATCH_SQL})` : '';

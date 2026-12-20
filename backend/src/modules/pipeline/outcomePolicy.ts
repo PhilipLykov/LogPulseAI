@@ -1,4 +1,5 @@
-import { isPostgresWriteFailure, isStorageFailure, PG_WRITE_RISK } from '../ingest/storageFailure.js';
+import { isStorageFailure } from '../ingest/storageFailure.js';
+import { operationalImpact } from '../ingest/operationalImpact.js';
 import type { ScoreResult } from '../llm/adapter.js';
 
 const unit = /^(?:[\w@.\\:-]+\.service: (?:Failed with result '(?:exit-code|signal|core-dump|timeout|oom-kill)'|Main process exited, code=exited, status=(?:[1-9]\d?|1\d{2}|2[0-4]\d|25[0-5])\/FAILURE)|Failed to start [\w@.\\:-]+\.service(?: - [^\r\n]{1,255})?)\.?$/;
@@ -17,9 +18,8 @@ export function calibratedOutcome(message: string, model: ScoreResult, program?:
   if (!outcome) return model;
   // A blocked port is direct evidence, but the model can see a higher-risk context.
   if (outcome.it_security > 0) return { ...outcome, it_security: Math.max(outcome.it_security, model.it_security) };
-  if (outcome.operational_risk === PG_WRITE_RISK && isPostgresWriteFailure(message, program)) {
-    return { ...outcome, operational_risk: Math.max(PG_WRITE_RISK, model.operational_risk) };
-  }
+  const impact = operationalImpact(message, program);
+  if (impact) return { ...outcome, [impact.criterion]: Math.max(impact.score, model[impact.criterion]) };
   return outcome;
 }
 
@@ -40,9 +40,8 @@ export function failedUnitName(raw: string): string | undefined {
 
 export function observedOutcome(raw: string, program?: string | null): ScoreResult | undefined {
   if (!raw || raw.length > 16384) return;
-  // The exact database error can include PostgreSQL's own matching HINT.
-  // This is an actual failed write. It proves neither a breach nor data loss.
-  if (isPostgresWriteFailure(raw, program)) return scores(PG_WRITE_RISK);
+  const impact = operationalImpact(raw, program);
+  if (impact) return { ...scores(0), [impact.criterion]: impact.score };
   const body = raw.trim().replace(/^- - /, '');
   if (/[\r\n]/.test(body)) return;
   if (port.test(body)) return scores(0.15, 0.75);

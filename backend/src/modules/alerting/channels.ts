@@ -18,7 +18,7 @@ export interface AlertPayload {
   link?: string;
   system_name?: string;
   criterion?: string;
-  observation?: { score: number; threshold: number; windowEnd: string; storageFull: boolean };
+  observation?: { score: number; threshold: number; windowEnd: string; storageFull: boolean; impact?: string };
 }
 
 export interface ChannelConfig {
@@ -269,7 +269,8 @@ export function formatTelegramMessage(payload: AlertPayload): string {
     `${state} · ${name}`,
     `${criterion}${pct.score ? ' ' + pct.score : ''} · threshold ${pct.threshold}${stamp}`,
   ];
-  if (firing && info.storageFull) lines.push('Repeated storage-full reports (errno 28) in this window. Check sender space and quotas.');
+  if (firing && info.impact) lines.push(oneLine(info.impact, 110));
+  else if (firing && info.storageFull) lines.push('Repeated storage-full reports (errno 28) in this window. Check sender space and quotas.');
   return lines.join('\n');
 }
 

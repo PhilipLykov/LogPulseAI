@@ -2165,6 +2165,7 @@ export function createScoreStream(onMessage: (data: unknown) => void): EventSour
 // ── Normal Behavior Templates ──────────────────────────────────
 
 export interface NormalBehaviorTemplate {
+  attention_mode?: AttentionMode | null;
   id: string;
   version?: string;
   system_id: string | null;
@@ -2236,6 +2237,7 @@ export async function createNormalBehaviorTemplate(
     host?: string;
     program?: string;
     notes?: string;
+    attention_policy?: { mode: Exclude<AttentionMode, 'ignore'>; grace_seconds?: number; repeat_count?: number; repeat_seconds?: number };
   },
 ): Promise<NormalBehaviorTemplate> {
   return apiFetch('/api/v1/normal-behavior-templates', {
@@ -2363,4 +2365,87 @@ export async function dismissDiscoverySuggestion(
     method: 'POST',
     body: JSON.stringify({ duration: duration ?? 'forever' }),
   });
+}
+
+// Incident acknowledgement and event acknowledgement have different semantics.
+export const ATTENTION_MODES = ['ignore', 'expected', 'transient', 'repeat', 'important'] as const;
+export type AttentionMode = typeof ATTENTION_MODES[number];
+export interface AttentionPolicy {
+  rule_id: string;
+  mode: AttentionMode;
+  grace_seconds: number;
+  repeat_count: number;
+  repeat_seconds: number;
+}
+export interface Dependency {
+  system_id: string;
+  depends_on: string;
+}
+export interface AttentionConfig {
+  version: string;
+  policies: AttentionPolicy[];
+  dependencies: Dependency[];
+}
+export interface Incident {
+  id: string;
+  system_id: string;
+  incident_key: string;
+  resource: string;
+  kind: string;
+  level: 'action' | 'review' | 'history';
+  state: 'open' | 'acknowledged' | 'resolved';
+  title: string;
+  detail: string;
+  count: number;
+  first_seen: string;
+  last_seen: string;
+  updated_at: string;
+  acknowledged_at: string | null;
+  resolved_at: string | null;
+  evidence: string[];
+  parent_id: string | null;
+}
+
+const attentionBase = '/api/attention';
+function verifiedConfig(data: AttentionConfig) {
+  // PUT replaces both arrays. Never allow a partial response to become the baseline.
+  if (!data || typeof data.version !== 'string' || !data.version ||
+      !Array.isArray(data.dependencies) || !Array.isArray(data.policies) ||
+      data.dependencies.some(d => typeof d?.system_id !== 'string' || typeof d?.depends_on !== 'string') ||
+      data.policies.some(p => typeof p?.rule_id !== 'string' || !ATTENTION_MODES.includes(p?.mode) ||
+        ![p.grace_seconds, p.repeat_count, p.repeat_seconds].every(Number.isSafeInteger))) {
+    throw new Error('Incomplete attention configuration.');
+  }
+  return data;
+}
+export async function fetchAttentionConfig(signal?: AbortSignal) {
+  return verifiedConfig(await apiFetch<AttentionConfig>(attentionBase + '/config', { signal }));
+}
+export async function saveAttentionConfig({ version, policies, dependencies }: AttentionConfig) {
+  return verifiedConfig(await apiFetch<AttentionConfig>(attentionBase + '/config', {
+    method: 'PUT', body: JSON.stringify({ expected_version: version, policies, dependencies }),
+  }));
+}
+function isIncident(i: Incident) {
+  return !!i && typeof i.id === 'string' && !!i.id && typeof i.system_id === 'string' &&
+    ['action','review','history'].includes(i.level) && ['open','acknowledged','resolved'].includes(i.state) &&
+    [i.title, i.detail, i.kind, i.resource, i.incident_key].every(v => typeof v === 'string') &&
+    [i.updated_at, i.first_seen, i.last_seen].every(v => typeof v === 'string' && Number.isFinite(Date.parse(v))) &&
+    Array.isArray(i.evidence) && i.evidence.every(v => typeof v === 'string') &&
+    Number.isSafeInteger(i.count) && i.count >= 0;
+}
+export async function fetchIncidents(signal?: AbortSignal): Promise<Incident[]> {
+  const data = await apiFetch<{ incidents: Incident[] }>(attentionBase + '/incidents', { signal });
+  if (!Array.isArray(data?.incidents) || !data.incidents.every(isIncident)) throw new Error('Incomplete incident list.');
+  return data.incidents;
+}
+export async function acknowledgeIncident(row: Incident, close=false) {
+  const data = await apiFetch<Incident>(attentionBase + '/incidents/' + encodeURIComponent(row.id) + (close ? '/resolve' : '/ack'), {
+    method: 'POST', body: JSON.stringify({ expected_version: row.updated_at }),
+  });
+  if (!isIncident(data) || data.id !== row.id || data.system_id !== row.system_id ||
+      data.incident_key !== row.incident_key || data.state !== (close ? 'resolved' : 'acknowledged')) {
+    throw new Error(close ? 'Unconfirmed closure.' : 'Unconfirmed acknowledgement.');
+  }
+  return data;
 }

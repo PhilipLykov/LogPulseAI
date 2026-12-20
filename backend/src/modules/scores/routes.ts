@@ -1,3 +1,4 @@
+import { excludesFromAnalysis } from '../pipeline/normalBehavior.js';
 import { NORMAL_SKIP } from '../pipeline/normalSkip.js';
 import type { FastifyInstance, FastifyReply } from 'fastify';
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
@@ -360,7 +361,7 @@ export async function registerScoresRoutes(app: FastifyInstance): Promise<void> 
     } else {
       base.whereNotExists(db('normal_behavior_templates as n').select('n.enabled').where('n.enabled',true)
         .whereRaw('(n.system_id IS NULL OR n.system_id = ?)', [system.id])
-        .whereRaw(NORMAL_MATCH_SQL));
+        .whereRaw(excludesFromAnalysis('n')).whereRaw(NORMAL_MATCH_SQL));
     }
 
     const contact = external ? 'contact' : 'e';

@@ -12,6 +12,7 @@ import {
   logout as apiLogout,
   fetchCurrentUser,
 } from './api';
+import { IncidentPanel } from './components/IncidentPanel';
 import { SystemCard } from './components/SystemCard';
 import { DrillDown, type ScoreNotice } from './components/DrillDown';
 import { LoginForm } from './components/LoginForm';
@@ -338,6 +339,13 @@ function Dashboard({ session, handleLogout }: {
                 to create your first monitored system and log source.
               </p>
             </div>
+          )}
+
+          {lastRefreshed && systems.length > 0 && hasPermission(currentUser, 'dashboard:view') && hasPermission(currentUser, 'events:view') && (
+            <IncidentPanel systems={systems} refreshed={lastRefreshed} onOpen={setSelectedSystem}
+              sessionCurrent={sessionCurrent} onAuthError={handleLogout}
+              canReadEvents={hasPermission(currentUser, 'events:view')}
+              canAcknowledge={hasPermission(currentUser, 'events:acknowledge')} />
           )}
 
           {discoveryCount > 0 && (

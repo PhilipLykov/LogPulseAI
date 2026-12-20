@@ -1,3 +1,5 @@
+import { excludesFromAnalysis } from './normalBehavior.js';
+import { topologyContext } from '../attention/windows.js';
 import { IMPACT_POLICY, sourceScope, type SourceInfo } from '../llm/sourceScope.js';
 import { createHash } from 'node:crypto';
 import { scoringRetries } from './scoringRetries.js';
@@ -354,6 +356,7 @@ export async function runPerEventScoringJob(
   // A single source lookup retains the exact per-system ordering and policy
   // hash. Do not include the grouping key in the serialized source list.
   const sourcesBySystem = new Map<string, SourceInfo[]>();
+  const topology = await topologyContext(db, allSystems.map(s=>s.id));
   const sourceRows = await db('log_sources').whereIn('system_id', allSystems.map(s => s.id))
     .select('system_id', 'id', 'label', db.raw("to_jsonb(log_sources)->>'description' as description")).orderBy('id');
   for (const { system_id, id, label, description } of sourceRows) {
@@ -364,7 +367,7 @@ export async function runPerEventScoringJob(
   }
   for (const sys of allSystems) {
     const sources = sourcesBySystem.get(sys.id) ?? [];
-    const description = sys.description ?? '';
+    const description = (sys.description ?? '') + (topology.get(sys.id) ?? '');
     // Hash both raw identity and the visible specification. A new prompt or
     // changed source note must not reuse scores based on older assumptions.
     const safeDescription = filterText(description, privacyConfig);
@@ -1320,7 +1323,7 @@ async function publishNormalSkips(
       SELECT e.id FROM jsonb_to_recordset(?::jsonb) AS t(id uuid, stamp timestamptz, sys uuid, rule uuid)
       JOIN events e ON e.id=t.id AND e."timestamp"=t.stamp AND e.system_id IS NOT DISTINCT FROM t.sys
       JOIN normal_behavior_templates n ON n.id=t.rule
-      WHERE n.enabled AND (n.system_id IS NULL OR n.system_id=e.system_id) AND ${NORMAL_MATCH_SQL}
+      WHERE n.enabled AND ${excludesFromAnalysis('n')} AND (n.system_id IS NULL OR n.system_id=e.system_id) AND ${NORMAL_MATCH_SQL}
     `,[JSON.stringify(page)]);
     for (const row of rows) confirmed.add(row.id);
   };

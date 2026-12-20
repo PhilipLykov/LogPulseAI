@@ -1,4 +1,4 @@
-import { isPostgresWriteFailure } from './storageFailure.js';
+import { operationalImpact } from './operationalImpact.js';
 
 /**
  * Deterministic outcomes in text logs. Parse the status column, never a
@@ -14,7 +14,8 @@ const mosquitto = /^(?:\d{10}: )?(?:New connection from [\da-fA-F:.\[\]]+ on por
 const buildKitProbe = /^(?:- - )?time="\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,9})?(?:Z|[+-]\d\d:\d\d)" level=warning msg="healthcheck failed" actualDuration=(?:"\d{1,12}(?:\.\d{1,9})?(?:ns|µs|us|ms|s)"|\d{1,12}(?:\.\d{1,9})?(?:ns|µs|us|ms|s)) error="(?:\\[^\r\n]|[^"\\\r\n])+" timeout=\d{1,6}(?:ms|s)$/;
 export function logOutcomeLevel(text:string, program?:string): string | undefined {
   if (text.length > 16384) return;
-  if (program && isPostgresWriteFailure(text, program)) return 'critical';
+  const impact = operationalImpact(text, program);
+  if (impact) return impact.criterion === 'failure_prediction' ? 'warning' : 'critical';
   if (program === 'dockerd' && buildKitProbe.test(text)) return 'warning';
   if (program === 'mosquitto' && mosquitto.test(text)) return 'notice';
   if (!text.includes(' HTTP/') && !text.includes('] "-" ')) return;

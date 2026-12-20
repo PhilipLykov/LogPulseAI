@@ -13,6 +13,7 @@ import {
   generateNormalPattern,
   ensureRegexPattern,
 } from '../pipeline/normalBehavior.js';
+import { parseAttentionPolicy } from '../attention/routes.js';
 import { queueEffectiveScoreRecalc } from '../events/recalcQueue.js';
 import { logger } from '../../config/logger.js';
 
@@ -277,6 +278,7 @@ function version(row: Record<string, unknown>) {
   return createHash('sha256').update(JSON.stringify([
     row.id, row.system_id, row.enabled, row.pattern, row.pattern_regex,
     row.host_pattern, row.program_pattern, row.notes, row.original_event_id, row.original_message,
+    ...(row.attention_mode && row.attention_mode !== 'ignore' ? [row.attention_mode] : []),
   ])).digest('hex');
 }
 
@@ -286,6 +288,7 @@ function versioned(row: Record<string, unknown>) {
 
 const stale = { code: 'stale_version', error: 'Rule changed. Reload before editing.' };
 const duplicate = { code: 'duplicate_rule', error: 'An active rule already has these filters in this scope.' };
+class PolicyWriteFailed extends Error {}
 const mismatch = { code: 'sample_mismatch', error: 'The rule does not match the original event or its source cannot be verified.' };
 const missing = { error: 'Template not found' };
 
@@ -304,6 +307,9 @@ async function writeRule(db: Knex, write: (trx: Knex.Transaction) => Promise<Wri
     });
   } catch (err) {
     const code = (err as {code?:string}).code;
+    if (err instanceof PolicyWriteFailed) {
+      return {status:503,issue:{code:'policy_write_failed',error:'The policy could not be applied. No rule was created.'}};
+    }
     if (code === '55P03' || code === '40P01') {
       return {status:503,issue:{code:'rule_busy',error:'Rules are busy. Retry shortly.'}};
     }
@@ -515,6 +521,7 @@ export async function registerNormalBehaviorRoutes(app: FastifyInstance): Promis
   // ── Create template ────────────────────────────────────────
   app.post<{
     Body: EventInput & {
+      attention_policy?: unknown;
       pattern?: string;
       pattern_format?: 'regex';
       host_pattern?: string | null;
@@ -530,6 +537,15 @@ export async function registerNormalBehaviorRoutes(app: FastifyInstance): Promis
       }
       const body = request.body ?? {};
       const username = request.currentUser?.username ?? request.apiKey?.name ?? 'system';
+      // Old clients omit the policy. Only an explicit setting needs the
+      // additional system-management rights used by PUT /attention/config.
+      if (body.attention_policy !== undefined &&
+          (!request.grantedPermissions?.has(PERMISSIONS.SYSTEMS_VIEW) ||
+           !request.grantedPermissions?.has(PERMISSIONS.SYSTEMS_MANAGE))) {
+        return reply.code(403).send({ error: 'Insufficient permissions' });
+      }
+      const policy = body.attention_policy === undefined ? undefined : parseAttentionPolicy(body.attention_policy);
+      if (policy && 'error' in policy) return reply.code(400).send(policy);
       if ((body.system_id != null && typeof body.system_id !== 'string') ||
           (body.notes != null && (typeof body.notes !== 'string' || body.notes.includes('\0'))) ||
           (body.pattern_format !== undefined && body.pattern_format !== 'regex') ||
@@ -604,9 +620,20 @@ export async function registerNormalBehaviorRoutes(app: FastifyInstance): Promis
       if (ok === 'unsafe') return reply.code(400).send({error:'Cannot validate pattern within safe limits.'});
       if (!ok) return reply.code(409).send(mismatch);
       const result = await writeRule(db,async trx => {
-        if (await duplicateMask(trx,row)) return {status:409,issue:duplicate};
+        if (await duplicateMask(trx,row)) return {status:409,issue:policy ? {
+          code:duplicate.code, error:'An active rule already has these filters in this scope. Edit its mode in Mark as OK.',
+        } : duplicate};
         const [inserted] = await trx('normal_behavior_templates').insert(row).returning('*');
-        return {row:inserted};
+        if (!policy) return {row:inserted};
+        // Do not expose an ignore mask between two separate HTTP writes.
+        // The policy trigger projects the new mode onto the parent rule.
+        const [saved] = await trx('attention_policies').insert({rule_id:id, ...policy}).returning('rule_id');
+        const current = await trx('normal_behavior_templates').where({id}).first();
+        if (!saved || !current || current.attention_mode !== (policy.mode === 'ignore' ? null : policy.mode)) {
+          // Throw rather than returning an error result, so Knex rolls back both inserts.
+          throw new PolicyWriteFailed();
+        }
+        return {row:current};
       });
       if ('issue' in result) return reply.code(result.status).send(result.issue);
       const created = result.row;
@@ -616,10 +643,11 @@ export async function registerNormalBehaviorRoutes(app: FastifyInstance): Promis
         action: 'normal_behavior_template_create',
         resource_type: 'normal_behavior_template',
         resource_id: id,
-        details: auditRule({
-          pattern: patternRegex, system_id: systemId,
-          host_pattern: hostPattern, program_pattern: programPattern,
-        }),
+        details: {
+          ...auditRule({ pattern: patternRegex, system_id: systemId,
+            host_pattern: hostPattern, program_pattern: programPattern }),
+          ...(policy ? { attention_policy:policy } : {}),
+        },
         ip: request.ip,
         user_id: request.currentUser?.id,
         session_id: request.currentSession?.id,
@@ -629,7 +657,7 @@ export async function registerNormalBehaviorRoutes(app: FastifyInstance): Promis
         `[${localTimestamp()}] Normal behavior template created by ${username}: id=${id} (system=${systemId ?? 'global'})`,
       );
 
-      refreshScopes(db, systemId);
+      if (!policy || policy.mode === 'ignore') refreshScopes(db, systemId);
       return reply.code(201).send(versioned(created));
     },
   );

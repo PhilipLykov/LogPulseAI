@@ -42,6 +42,12 @@ and summaries use this context to distinguish an isolated interruption from a
 shared dependency failure. Read the [impact examples and upgrade guide](docs/impact-and-upgrade.md)
 before upgrading, especially if you use custom prompts, existing masks or pgvector.
 
+## Incident management in this branch
+
+Migration 042 adds a prioritized incident board, five Mark as OK modes, explicit
+system dependencies and measured resource deadlines. See the [operator guide](docs/attention.md)
+for the upgrade order, telemetry inputs, evidence limits and acknowledgement workflow.
+
 ## Why LogPulse AI?
 
 ### AI-Powered Analysis

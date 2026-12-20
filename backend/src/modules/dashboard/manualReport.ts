@@ -1,3 +1,4 @@
+import { excludesFromAnalysis } from '../pipeline/normalBehavior.js';
 import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
 import type { Knex } from 'knex';
 import type { FastifyRequest } from 'fastify';
@@ -146,7 +147,7 @@ const revisionSql = `jsonb_build_array(
         AND coalesce(nullif(details->>'to','')::timestamptz >= ?::timestamptz, true)
         ELSE true END),
   (SELECT jsonb_agg(jsonb_build_array(id,pattern,pattern_regex,host_pattern,program_pattern) ORDER BY id)
-    FROM normal_behavior_templates WHERE enabled AND (system_id IS NULL OR system_id = ?))
+    FROM normal_behavior_templates WHERE enabled AND ${excludesFromAnalysis('normal_behavior_templates')} AND (system_id IS NULL OR system_id = ?))
 )::text`;
 
 function revisionBindings(w: Period) {

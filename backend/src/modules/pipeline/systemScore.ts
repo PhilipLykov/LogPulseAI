@@ -1,6 +1,6 @@
 import type { Knex } from 'knex';
 import { portEntitySQL } from './repeatedFailures.js';
-import { PG_WRITE_RISK } from '../ingest/storageFailure.js';
+import { DEADLINE_RISK, UNAVAILABLE_RISK } from '../ingest/operationalImpact.js';
 import type { CriterionSlug } from '../../types/index.js';
 
 export const DEFAULT_W_META = 0.7;
@@ -13,8 +13,9 @@ export interface ScorePolicy {
   securityEvidence?: 'cisco_port_security';
   repeatedPort?: boolean;
   repeatedUnit?: boolean;
-  /** Current, eligible database write failure with its own matching measurement. */
-  confirmedPgWrite?: boolean;
+  /** Current, eligible proof and its own score on the corresponding axis. */
+  confirmedImpact?: boolean;
+  confirmedDeadline?: boolean;
 }
 
 // PG stores per-event scores as REAL. Compare using its precision so a stored
@@ -62,8 +63,12 @@ export function calculateEffectiveScore(
   const w = weight(policy.wMeta);
   const blend = w * meta + (1 - w) * maxEvent;
   if (policy.mode === 'guarded' && policy.criterion === 'operational_risk' &&
-      policy.confirmedPgWrite && maxEvent >= Math.fround(PG_WRITE_RISK)) {
-    return Math.max(blend, PG_WRITE_RISK);
+      policy.confirmedImpact && maxEvent >= Math.fround(UNAVAILABLE_RISK)) {
+    return Math.max(blend, UNAVAILABLE_RISK);
+  }
+  if (policy.mode === 'guarded' && policy.criterion === 'failure_prediction' &&
+      policy.confirmedDeadline && maxEvent >= Math.fround(DEADLINE_RISK)) {
+    return Math.max(blend, DEADLINE_RISK);
   }
   // No promotion based on severity strings, message volume or another criterion.
   const confirmed = policy.criterion === 'it_security'
@@ -86,9 +91,12 @@ export function effectiveScoreSql(policy: ScorePolicy): string {
   // recalcScores materializes per_window once for all criteria. Reuse its
   // eligible witnesses, with no second scan of events or carry-over across windows.
   return policy.mode !== 'guarded' ? blend
-    : `CASE WHEN criterion_id = 6 AND new_max >= ${PG_WRITE_RISK}::real
-                 AND (system_id, window_id) IN (SELECT system_id, id FROM per_window WHERE confirmed_pg_write)
-            THEN GREATEST(${blend}, ${PG_WRITE_RISK})
+    : `CASE WHEN criterion_id = 6 AND new_max >= ${UNAVAILABLE_RISK}::real
+                 AND (system_id, window_id) IN (SELECT system_id, id FROM per_window WHERE confirmed_impact)
+            THEN GREATEST(${blend}, ${UNAVAILABLE_RISK})
+            WHEN criterion_id = 3 AND new_max >= ${DEADLINE_RISK}::real
+                 AND (system_id, window_id) IN (SELECT system_id, id FROM per_window WHERE confirmed_deadline)
+            THEN GREATEST(${blend}, ${DEADLINE_RISK})
             WHEN (criterion_id IN (1, 6) AND orig_meta >= 0.5 AND new_max >= ${VERY_HIGH}::float8)
                OR (criterion_id = 1 AND confirmed_security AND new_max >= ${HIGH_FLOOR})
                OR (criterion_id = 1 AND repeated_port)

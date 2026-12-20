@@ -24,6 +24,7 @@ import {
   reopenFinding,
   acknowledgeEvents,
   previewNormalBehavior,
+  fetchAttentionConfig,
   createNormalBehaviorTemplate,
   fetchNormalBehaviorTemplates,
   unacknowledgeEvents,
@@ -38,6 +39,9 @@ import {
 import { SystemScores, CRITERIA_LABELS } from './ScoreBar';
 import { AskAiPanel } from './AskAiPanel';
 import { hasPermission } from '../utils/permissions';
+import { HandlingFields } from './AttentionSettings';
+import { policyDraft, createPolicy, timingError } from '../utils/attention';
+import { modeNames } from './useAttentionConfig';
 import { canManageNormalRules, isLiteralRule, useRuleCheck, confirmRuleRisk, checkLabel } from '../utils/normalBehavior';
 
 /** Auto-refresh interval for findings (ms). */
@@ -409,6 +413,13 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
   const [markOkLoading, setMarkOkLoading] = useState(false);
   const [markOkError, setMarkOkError] = useState('');
   const [markOkSuccess, setMarkOkSuccess] = useState('');
+  const canConfigurePolicy = hasPermission(currentUser ?? null, 'systems:view') && hasPermission(currentUser ?? null, 'systems:manage');
+  const [policyEnabled, setPolicyEnabled] = useState(false);
+  const [policyUnknown, setPolicyUnknown] = useState(false);
+  const [policyDraftValue, setPolicyDraft] = useState(() => policyDraft());
+  const excludes = !policyEnabled || policyDraftValue.mode === 'ignore';
+  const policyBlocked = policyUnknown || (policyEnabled && (!canConfigurePolicy ||
+    !!timingError(policyDraftValue) || (excludes && !policyDraftValue.confirmed)));
 
   // ── Recalculate scores state (fast, no LLM) ────────────
   const [recalcLoading, setRecalcLoading] = useState(false);
@@ -453,7 +464,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
   // ── Normal behavior templates (for hiding "Mark OK" on already-matched events) ──
   const canMarkOk = canManageNormalRules(currentUser);
   const [normalRegexes, setNormalRegexes] = useState<Array<{
-    regex: RegExp; hostRegex: RegExp | null; programRegex: RegExp | null; id: string;
+    regex: RegExp; hostRegex: RegExp | null; programRegex: RegExp | null; id: string; mode?: NormalBehaviorTemplate['attention_mode'];
   }>>([]);
   const templateLoad = useRef(0);
   const loadNormalTemplates = useCallback(async () => {
@@ -472,7 +483,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
             regex: new RegExp(t.pattern_regex, 'i'),
             hostRegex: t.host_pattern ? new RegExp(t.host_pattern, 'i') : null,
             programRegex: t.program_pattern ? new RegExp(t.program_pattern, 'i') : null,
-            id: t.id,
+            id: t.id, mode: t.attention_mode,
           });
         } catch { /* An invalid host or program must not turn into an unrestricted match. */ }
       }
@@ -869,6 +880,9 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
     setMarkOkProgramPattern('');
     setMarkOkError('');
     setMarkOkSuccess('');
+    setPolicyEnabled(false);
+    setPolicyUnknown(false);
+    setPolicyDraft(policyDraft());
     setMarkOkLoading(true);
     try {
       // A group's host list is alphabetical and excludes missing hosts. The
@@ -887,13 +901,26 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
         host = row.host ?? undefined;
       }
       if (!sessionCurrent()) { setMarkOkError(SESSION_CHANGED); return; }
-      const preview = await previewNormalBehavior(storedId
-        ? { event_id: storedId, event_system_id: system.id, host, program }
-        : { message, host, program });
+      // A pre-attention backend ignores unknown POST fields. Only offer scored modes
+      // when the same installation exposes a complete, versioned attention configuration.
+      const [preview, support] = await Promise.all([
+        previewNormalBehavior(storedId
+          ? { event_id: storedId, event_system_id: system.id, host, program }
+          : { message, host, program }),
+        canConfigurePolicy ? fetchAttentionConfig().then(() => true).catch(err => {
+          if (err instanceof ApiResponseError && err.status === 404) return false;
+          throw err;
+        }) : false,
+      ]);
       if (!current()) return;
       if (preview.original_message !== message) {
         setMarkOkError('This event changed. Close the dialog and select it again.');
         return;
+      }
+      if (support) {
+        // Default to preserving evidence. Full exclusion is an explicit choice.
+        setPolicyEnabled(true);
+        setPolicyDraft({ ...policyDraft(), mode: 'expected' });
       }
       setMarkOkPreview(preview);
       setMarkOkPattern(preview.suggested_pattern);
@@ -901,12 +928,13 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
       setMarkOkProgramPattern(preview.suggested_program_pattern ?? '');
     } catch (err) {
       if (!current()) return;
-      if (err instanceof Error && err.message.includes('Authentication')) onAuthErrorRef.current();
-      else setMarkOkError('Could not preview this event. Close the dialog and try again.');
+      if ((err instanceof ApiResponseError && err.status === 401) ||
+          (err instanceof Error && err.message.includes('Authentication'))) onAuthErrorRef.current();
+      else setMarkOkError('Could not preview this event or verify incident handling. Close the dialog and try again.');
     } finally {
       if (current()) setMarkOkLoading(false);
     }
-  }, [system.id, system.event_source, showAcknowledged, windowId, sessionCurrent, scoreBlocked, canMarkOk]);
+  }, [system.id, system.event_source, showAcknowledged, windowId, sessionCurrent, scoreBlocked, canMarkOk, canConfigurePolicy]);
 
   function markOkControl(eventId: string | undefined, message: string, severity: string | null, host?: string, program?: string, group?: GroupedEventScoreRecord) {
     if (!canMarkOk) return null;
@@ -915,6 +943,9 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
       rule.regex.test(message) && (!rule.hostRegex || rule.hostRegex.test(host ?? '')) &&
       (!rule.programRegex || rule.programRegex.test(program ?? '')));
     if (match) {
+      if (match.mode && match.mode !== 'ignore') {
+        return <span title={`Matches rule ${match.id}`}>{modeNames[match.mode]} · {match.id.slice(0, 8)}</span>;
+      }
       return <span className="mark-ok-done" title={`Matches rule ${match.id}`}>✓ Normal · {match.id.slice(0, 8)}</span>;
     }
     return (
@@ -930,9 +961,10 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
     markOkModal ? markOkPreview?.original_message : undefined, markOkPreview?.host, markOkPreview?.program);
   const draftBlocked = !!(draftCheck.pending || draftCheck.invalid || draftCheck.unsafe || draftCheck.mismatch);
   const handleMarkOkConfirm = async () => {
-    if (draftBlocked || !canMarkOk || scoreBlocked || !markOkModal || !markOkPreview || !markOkPattern.trim() || markOkSuccess || savingRule.current) return;
+    if (draftBlocked || policyBlocked || !canMarkOk || scoreBlocked || !markOkModal || !markOkPreview || !markOkPattern.trim() || markOkSuccess || savingRule.current) return;
     if (!sessionCurrent()) { setMarkOkError(SESSION_CHANGED); return; }
-    if (!confirmRuleRisk(system.name, impactErrors.current, markOkModal.severity)) return;
+    if (excludes && !confirmRuleRisk(system.name, impactErrors.current, markOkModal.severity)) return;
+    const policy = policyEnabled ? createPolicy(policyDraftValue) : undefined;
     if (!sessionCurrent()) { setMarkOkError(SESSION_CHANGED); return; }
     savingRule.current = true;
     setMarkOkLoading(true);
@@ -941,6 +973,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
       const rule = await changeScores(() => createNormalBehaviorTemplate({
         event_id: markOkModal.eventId,
         event_system_id: markOkModal.eventId ? system.id : undefined,
+        attention_policy: policy,
         system_id: system.id,
         pattern: markOkPattern,
         host_pattern: markOkHostPattern.trim() ? markOkHostPattern : null,
@@ -951,16 +984,27 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
       }));
       if (!mounted.current || !sessionCurrent()) return;
       const confirmed = rule?.id ? rule.system_id === system.id : rule && 'ok' in rule && rule.ok === true;
+      if (policy && (!confirmed || !rule?.id || rule.attention_mode !== policy.mode)) {
+        setPolicyUnknown(true);
+        setMarkOkError('The selected handling mode was not confirmed. Matching events might be excluded. Check the rule in Settings → Normal Behavior before trying again.');
+        void loadNormalTemplates();
+        return;
+      }
       if (!confirmed) {
         setMarkOkError('Creation could not be confirmed. Check Normal Behavior in Settings before retrying.');
         return;
       }
-      setMarkOkSuccess(rule.id ? `Rule ${rule.id.slice(0, 8)} created. Check Normal Behavior in Settings.` : 'Template created.');
+      setMarkOkSuccess(policy ? `Rule ${rule.id.slice(0, 8)} created · ${modeNames[policy.mode]}` : rule.id ? `Rule ${rule.id.slice(0, 8)} created. Check Normal Behavior in Settings.` : 'Template created.');
       void loadNormalTemplates();
     } catch (err: unknown) {
       if (!mounted.current || !sessionCurrent()) return;
       const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
+      if ((err instanceof ApiResponseError && err.status === 401) || msg.includes('Authentication')) { onAuthErrorRef.current(); return; }
+      if (policy && (!(err instanceof ApiResponseError) || err.status >= 500 || err.status === 408)) {
+        setPolicyUnknown(true);
+        setMarkOkError('Creation unconfirmed. Check Settings → Normal Behavior before trying again.');
+        return;
+      }
       if (err instanceof ApiResponseError && err.code === 'duplicate_rule') {
         setMarkOkError('This active rule already exists. Review Normal Behavior in Settings before retrying.');
       } else if (err instanceof ApiResponseError && err.code === 'sample_mismatch') {
@@ -1882,12 +1926,18 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
           onMouseDown={e => { markBackdrop.current = e.target === e.currentTarget; }}
           onClick={e => { if (markBackdrop.current && e.target === e.currentTarget) closeMarkOk(); }}>
           <div className="modal-content mark-ok-modal" onClick={(ev) => ev.stopPropagation()}>
-            <h3 id="mark-ok-title">Mark as Normal Behavior</h3>
+            <h3 id="mark-ok-title">{policyEnabled ? 'Create event rule' : 'Mark as Normal Behavior'}</h3>
             <p id="mark-ok-scope" className="mark-ok-description" style={{ overflowWrap: 'anywhere' }}>
-              Exclude matches on <strong>{system.name}</strong> from AI scoring and analysis.
-              Matching ignores case and the separate <strong>severity</strong> field.
-              Even a critical event with the same text can match. Turning the rule off will not score events already skipped.
+              {policyEnabled ? 'Choose how to handle matches on ' : 'Exclude matches from AI scoring and analysis on '}
+              <strong>{system.name}</strong>. Matching ignores case and the separate <strong>severity</strong> field.
+              Even a critical event with the same text can match.
+              {excludes && ' Turning the rule off will not score events already skipped.'}
             </p>
+
+            {policyEnabled && <div className="attention-edit">
+              <HandlingFields draft={policyDraftValue} setDraft={setPolicyDraft} excluding={excludes}
+                pending={markOkLoading || !!markOkSuccess || policyUnknown} />
+            </div>}
 
             <div className="mark-ok-original">
               <label>Original message · <EventSeverity value={markOkModal.severity} /></label>
@@ -1945,7 +1995,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
                     {checkLabel(draftCheck)}
                   </span><br />
                   {isLiteralRule(markOkPattern) ? (draftBlocked ? 'Literal message' : 'Exact message') : (
-                    <strong style={{ color: 'var(--yellow)' }}>Regex may match other messages and hide failures</strong>
+                    <strong style={{ color: 'var(--yellow)' }}>Regex may match other messages{excludes && ' and hide failures'}</strong>
                   )} · {!markOkHostPattern.trim() ? 'All hosts' : isLiteralRule(markOkHostPattern) ? (draftBlocked ? 'Literal host' : 'Exact host') : 'Host regex'} ·{' '}
                   {!markOkProgramPattern.trim() ? 'All programs' : isLiteralRule(markOkProgramPattern) ? (draftBlocked ? 'Literal program' : 'Exact program') : 'Program regex'}
                 </p>
@@ -2000,9 +2050,10 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
               <button
                 className="btn btn-primary"
                 onClick={handleMarkOkConfirm}
-                disabled={draftBlocked || scoreBlocked || markOkLoading || !markOkPreview || !markOkPattern.trim() || !!markOkSuccess}
+                disabled={draftBlocked || policyBlocked || scoreBlocked || markOkLoading || !markOkPreview || !markOkPattern.trim() || !!markOkSuccess}
               >
-                {markOkLoading && markOkPreview ? 'Saving…' : 'Confirm — Mark as Normal'}
+                {markOkLoading && markOkPreview ? 'Saving…' : !policyEnabled ? 'Confirm — Mark as Normal'
+                  : excludes ? 'Confirm exclusion' : 'Create rule'}
               </button>
             </div>
           </div>
