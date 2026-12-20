@@ -1,0 +1,6 @@
+---
+description: LogPulse AI project rules and review requirements
+alwaysApply: true
+---
+
+Read the repository root `AGENTS.md` and follow its LogPulse checks. Read `PROJECT_INSTRUCTIONS.md` and `AI_ANALYSIS_SPEC.md` before changes. Use the current user request to determine scope.

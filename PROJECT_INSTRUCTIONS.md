@@ -135,3 +135,13 @@
 - Treat examples as regression scenarios for a general rule. Evaluate observed capability, scope, shared exposure, timing and recovery. Never award priority solely for a product or host name.
 - Include an unrelated implementation and a negative case in tests. Use actual user descriptions, confirmed topology and time-aligned measurements. Require evidence of a return before describing recovery.
 - Keep incident ACK, event ACK, model scoring and channel state independent. New Mark as OK rules should retain analysis by default in the UI. Read the [operator guide](docs/attention.md).
+
+## 2026-12-21 — Lessons from the LogPulse review
+
+The owner requested that mistakes from the review become project rules. Follow the [engineering checks](AGENTS.md) for future changes.
+
+- A product-specific severity boost missed the general requirement. Test equivalent consequences across products and include a misleading counterexample. Keep the six assessment axes. Per-event model calls and the 0.7 blend are revisable when comparable measurements demonstrate a benefit.
+- Four existing exclusions were briefly changed before the affected roles were established. The interval contained no matching transitions. Test proposed changes in isolation and retain live behavior while decisive facts are missing.
+- Separate messages for the same interruption, changing counters and repeated process starts inflated the incident count. Verify identity, distinct causes and recovery evidence across windows. Keep independent high scores visible even beyond the displayed sample.
+- A successful test command followed a failed compilation, and a browser check overlapped a rebuild. Check each exit status and test the exact completed artifact before a rollout.
+- Smaller incident lists and cheaper adjacent intervals cannot establish better detection or sustained savings. Record the actual baseline, scope, coverage, costs and unresolved uncertainty.
