@@ -20,6 +20,7 @@ export async function loadFacts(t:Knex,system:string,from:string,to:string,modul
   // Low-score confirmations must still reach the reducer. Scope to a
   // configured format without treating a string match as evidence.
   const include=[
+    "e.program LIKE 'systemd%' AND (e.message LIKE 'Finished %' OR e.message LIKE '- - Finished %' OR e.message LIKE '%.service: Main process exited,%' OR e.message LIKE '%.service: Failed with result %')",
     modules.includes('postfix') && "e.program LIKE 'postfix%' AND e.message LIKE '%status=%'",
     modules.includes('job_delivery') && `e.message LIKE '%"job_id"%'`,
     modules.includes('systemd') && "e.program LIKE 'systemd%' AND e.message LIKE '%Scheduled restart job,%'",

@@ -17,7 +17,7 @@ type Data = {
   axis: number; peak: number; at: number[]; mode?: Policy['mode']; rule?: string;
   due?: number; lastWindow: string; strong: boolean; opened?: string;
   attempts?:Array<[number,number]>; ageSeconds?:number; terminal?:boolean;
-  reason?: string; ended?: string; family?: string; layers?: string[]; lastLayer?: string; sender?: string; started?:number; impact?: 'storage'|'data_loss';
+  reason?: string; ended?: string; family?: string; layers?: string[]; lastLayer?: string; sender?: string; started?:number; firstFinish?:number; impact?: 'storage'|'data_loss';
 };
 export type Incident = {
   id:string; system_id:string; incident_key:string; resource:string; kind:string;
@@ -28,7 +28,7 @@ export type Incident = {
 export type Observation = {
   key:string; kind:string; resource:string; title:string; detail:string; recovery:boolean;
   attempt?:number; delivery?:ReturnType<typeof delivery>;
-  lossClass?:string;
+  lossClass?:string; finished?:boolean;
   strong:boolean; axis:number; score:number; at:number; fact:Fact; layer?:string; family?:string; impact?:'storage'|'data_loss';
 };
 
@@ -43,7 +43,7 @@ const axisNames = ['','Security','Performance','Failure risk','Anomaly','Audit',
 const resource = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
 const link = /^%(LINK-[0-7]-UPDOWN|LINEPROTO-[0-7]-UPDOWN): (?:Line protocol on )?Interface ([\w.:/-]{1,80}), changed state to (up|down)\.?$/;
 const security = /^%PORT_SECURITY-\d-PSECURE_VIOLATION: Security violation occurred, caused by MAC address [\da-f.:-]+ on port ([\w:/-]{1,80})\.?$/i;
-const unit = /^(Failed to start|Started) ([\w@.:-]+\.service)(?: - [^\r\n]+)?[.]?$/;
+const unit = /^(Failed to start|Started|Finished) ([\w@.:-]+\.service)(?: - [^\r\n]+)?[.]?$/;
 const exited = /^([\w@.:-]+\.service): Main process exited, code=(?:exited|killed|dumped), status=[1-9]\d{0,3}\/[A-Z0-9_-]+[.]?$/;
 const failed = /^([\w@.:-]+\.service): Failed with result '(?:exit-code|timeout|signal|oom-kill|core-dump)'\.?$/;
 const availability = /^(?:Service|Endpoint|Interface|Resource) ([\w.:/-]{1,90}) (?:is |changed state to )?(unavailable|down|available|up|restored)\.?$/i;
@@ -63,6 +63,9 @@ export function observe(f:Fact): Observation | undefined {
   const port = link.exec(message);
   const denial = security.exec(message);
   const lifecycle = /^(?:systemd)(?:\[\d+\])?$/.test(f.program ?? '') ? unit.exec(message) : null;
+  // systemd reports a successful oneshot with Finished, even when
+  // there is no long-running process to emit Started.
+  const finished=lifecycle?.[1]==='Finished';
   const failure = program === 'systemd' ? failed.exec(message) ?? exited.exec(message) : null;
   const status = availability.exec(message);
   let name = '', kind = '', detail = '', recovery = false;
@@ -103,8 +106,10 @@ export function observe(f:Fact): Observation | undefined {
     kind = 'link';
     name = port[2]; recovery = port[3]==='up';
     detail = 'Check the interface role and current state. One transition cannot establish service impact.';
-  } else if (lifecycle || failure) {
-    kind = 'unit'; name = lifecycle?.[2] ?? failure![1]; recovery = lifecycle?.[1]==='Started';
+  } else if (failure || lifecycle && (!finished || (
+    !!f.log_source_id && resource.test(lifecycle[2]) && !storage && !f.policy && score<Math.fround(.65)
+    && !f.high_axes?.length && (identified(f.host)||identified(f.source_ip))))) {
+    kind = 'unit'; name = lifecycle?.[2] ?? failure![1]; recovery = finished || lifecycle?.[1]==='Started';
     detail = 'Check the named unit and its dependents.';
   } else if (status) {
     kind = 'availability'; name = status[1]; recovery = /^(up|available|restored)$/i.test(status[2]);
@@ -165,7 +170,7 @@ export function observe(f:Fact): Observation | undefined {
   if (storage) detail='Storage operation failed. Check available capacity, inodes and quotas on the reporting host.';
   if (dropped) detail='Sender reported actual data loss. Verify the consumer, queue capacity and missing interval.';
   const strong = storage || dropped || !!impact || !!denial || axis===1 && score>=0.75 || score>=Math.fround(0.9);
-  return { key, kind, resource:name, family, lossClass, impact:storage?'storage':dropped?'data_loss':undefined, layer:port?.[1].split('-')[0], title:transition?.endsWith('/stale')?'Health data stale':transition?'Service health changed':dropped?'Data loss reported':storage?'Storage operation failed':(kind==='check' ? axisNames[axis]+' signal' :
+  return { key, kind, resource:name, family, lossClass,...(finished && kind==='unit'?{finished:true}:{}), impact:storage?'storage':dropped?'data_loss':undefined, layer:port?.[1].split('-')[0], title:transition?.endsWith('/stale')?'Health data stale':transition?'Service health changed':dropped?'Data loss reported':storage?'Storage operation failed':(kind==='check' ? axisNames[axis]+' signal' :
     labels[kind] ?? 'Protocol down'), detail, recovery, strong, axis, score, at, fact:f };
 }
 
@@ -252,12 +257,36 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
     seen.add(dedup);
     let item=active.get(o.key);
     if (item && o.at < +new Date(item.last_seen)) continue;
+    // Low assessment exit records are read only to invalidate a run of
+    // successful jobs. They cannot create an incident by themselves.
+    if(!item && o.kind==='unit' && !o.recovery && !f.policy && o.score<Math.fround(.65)
+      && !f.message.replace(/^- - /,'').startsWith('Failed to start ')) continue;
     if (item && advance(item,o.at,window)) {
       mark(item);
       if (item.state==='resolved') {active.delete(o.key); item=undefined;}
     }
     if (o.recovery) {
       if (!item || o.at<=+new Date(item.last_seen)) continue;
+      if(o.finished) {
+        // Scope is the exact unit and sender. A later successful job
+        // does not restore an earlier failed job, a host or a channel.
+        if(item.level!=='review'||item.state!=='open'||item.data.axis!==6||
+           item.data.mode||item.data.strong||item.data.started||item.data.opened||
+           item.evidence.includes(f.id)) continue;
+        const first=item.data.firstFinish;
+        if(first!=null && o.at-first<120000)continue;
+        item.evidence=[...item.evidence.slice(-7),f.id];
+        item.data.lastWindow=window;
+        item.last_seen=new Date(o.at);
+        if(first==null) {
+          item.data.firstFinish=o.at;
+          item.detail='One later job finished. Waiting for another completion at least 120 seconds later.';
+        } else {
+          resolved(item,o.at,'Two later jobs finished at least 120 seconds apart. The failed run and end-to-end health remain unverified.');
+          active.delete(o.key);
+        }
+        mark(item);continue;
+      }
       if (o.delivery) {
         // A terminal failure cannot be reversed by a new operation using
         // the same identifier. A decreasing queue age signals possible reuse.
@@ -283,6 +312,7 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
       if (item.kind==='unit') {
         // Starting a process does not prove that it stays up. A restart
         // loop is one continuing incident until a processed quiet interval.
+        delete item.data.firstFinish;
         item.data.started??=o.at;
         delete item.data.due;
         item.detail='Start observed. Checking for a repeat failure over 120 seconds.';
@@ -337,6 +367,10 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
       item.data.layers=Array.from(new Set([...(item.data.layers??[]),o.layer]));
       item.data.lastLayer=o.layer;
     }
+    if(item.data.firstFinish!=null) {
+      delete item.data.firstFinish;
+      item.detail='Another failure followed a completed job. Check the run history.';
+    }
     if (item.data.started) {
       delete item.data.started;
       item.detail='Failure returned after process restart. Check the restart loop and shared resources.';
@@ -359,7 +393,10 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
         if(!p && item.level!=='action') desired='review';
       } else if(!p && !o.strong && o.score<.8) desired='history';
     }
-    if (!companion) item.count++;
+    // One unit exit can have several different diagnostics in the
+    // same instant. Keep every witness and the strongest assessment.
+    const sameExit=item.kind==='unit' && item.count>0 && o.at===+new Date(item.last_seen);
+    if (!companion && !sameExit) item.count++;
     witnesses?.set(f.id,item);
     item.data.family=o.family;
     item.data.impact=o.impact;
@@ -402,7 +439,7 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
   // even during a grace period. Group only unresolved, non-critical peers.
   const peers=new Map<string,Incident[]>();
   for (const item of active.values()) {
-    if (!item.data.sender || item.state!=='open' || item.data.strong || item.level==='action'
+    if (item.data.firstFinish!=null || !item.data.sender || item.state!=='open' || item.data.strong || item.level==='action'
         || until-+new Date(item.last_seen)>900000) continue;
     const cluster=peers.get(item.data.sender)??[];
     cluster.push(item);peers.set(item.data.sender,cluster);

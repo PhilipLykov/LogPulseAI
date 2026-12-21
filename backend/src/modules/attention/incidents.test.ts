@@ -105,6 +105,12 @@ test('real SQL masks preserve returns, idempotent incident writes and dependency
     await db('event_scores').insert({event_id:v.id,criterion_id:axis,score_type:'event',score});
   }
   const iso=(s:number)=>new Date(t0+s*1000).toISOString();
+  const {axis:_axis,score:_score,policy:_policy,...finished}=fact('Finished export.service - Export.',-2,{program:'systemd'});
+  await db('events').insert({...finished,scored_at:finished.timestamp});
+  await db('event_scores').insert({event_id:finished.id,criterion_id:6,score_type:'event',score:0.1});
+  assert.equal((await loadFacts(db,id,iso(-4),iso(0)))[0].id,finished.id);
+  await db('events').where({id:finished.id}).update({acknowledged_at:iso(0)});
+  assert.equal((await loadFacts(db,id,iso(-4),iso(0))).length,0);
   await db('windows').insert([{id:w1,system_id:id,from_ts:iso(0),to_ts:iso(10),trigger:'time'},
     {id:w2,system_id:id,from_ts:iso(10),to_ts:iso(20),trigger:'time'}]);
   await db('normal_behavior_templates').insert({id:policy.rule_id,system_id:id,enabled:true,pattern_regex:'^Interface LAN-A is down$'});
@@ -269,4 +275,30 @@ test('loss counters and template drift keep one episode per queue and sender',()
   assert.equal(records.length,3);
   assert.equal(records[0].count,2);
   assert.equal(records[0].evidence.length,2);
+});
+
+test('two subsequent oneshot completions archive a review but cannot announce recovery',()=>{
+  const run=(n:number,msg:string,score=.1,extra:Partial<Fact>={})=>fact(msg,n,{program:'systemd',score,policy:undefined,...extra});
+  const fail=(n:number,score=.65)=>run(n,"export.service: Failed with result 'exit-code'.",score);
+  const done=(n:number,extra:Partial<Fact>={})=>run(n,'Finished export.service - Export.',.1,extra);
+  const [item]=reduceWindow([],[fail(1),run(1,'Failed to start export.service - Export.',.7),
+    run(1,'export.service: Main process exited, code=exited, status=1/FAILURE',.65),done(4)],'first',t0+5000);
+  assert.equal(item.count,1);assert.equal(item.data.peak,.7);assert.equal(item.evidence.length,4);
+  assert.equal(item.data.firstFinish,t0+4000);
+  const others=[done(123),done(140,{host:'unrelated'}),done(160,{log_source_id:randomUUID()}),
+    run(180,'Finished other.service - Export.'),done(181,{program:'other'}),
+    done(195,{id:item.evidence.at(-1)}),run(200,'export.service: Deactivated successfully.')];
+  assert.equal(observe(done(185,{policy}))?.kind,'check');
+  assert.equal(observe(done(190,{score:.8}))?.kind,'check');
+  assert.deepEqual(reduceWindow([item],others,'same',t0+220000),[]);
+  assert.deepEqual(reduceWindow([item],[],'timer',t0+250000),[]);
+  const [closed]=reduceWindow([structuredClone(item)],[done(124)],'later',t0+126000);
+  assert.equal(closed.state,'resolved');assert.match(closed.detail,/Two later jobs/);
+  assert.doesNotMatch(closed.data.ended!,/Matching return/);
+  const [interrupted]=reduceWindow([item],[fail(30,.1),done(184)],'failure',t0+200000);
+  assert.equal(interrupted.state,'open');assert.equal(interrupted.count,2);
+  assert.equal(interrupted.data.firstFinish,t0+184000);
+  assert.deepEqual(reduceWindow([],[fail(10,.1),done(12),done(142)],'quiet',t0+145000),[]);
+  const [critical]=reduceWindow([],[fail(1,.9),done(2),done(125)],'critical',t0+180000);
+  assert.equal(critical.state,'open');assert.equal(critical.level,'action');
 });
