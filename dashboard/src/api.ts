@@ -2496,6 +2496,56 @@ export interface Incident {
 }
 
 const attentionBase = '/api/attention';
+
+export type AnalysisModuleAction = 'enable' | 'dismiss' | 'reset';
+export interface AnalysisModule {
+  id: string;
+  name: string;
+  description: string;
+  inputs: string;
+  state: 'available' | 'suggested' | 'enabled' | 'dismissed';
+  matches: number;
+  examined: number;
+  last_seen: string | null;
+  reason: string;
+}
+export interface ModuleSnapshot {
+  system_id: string;
+  version: number;
+  modules: AnalysisModule[];
+  sampled_at: string;
+}
+
+export async function fetchAnalysisModules(systemId: string, signal: AbortSignal) {
+  const data = await apiFetch<ModuleSnapshot>(
+    attentionBase + '/modules?system_id=' + encodeURIComponent(systemId), { signal, cache: 'no-store' },
+  );
+  const stamp = (value: string) => typeof value === 'string' && Number.isFinite(Date.parse(value));
+  const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  const states = ['available', 'suggested', 'enabled', 'dismissed'];
+  if (!data || data.system_id !== systemId || !count(data.version) || !stamp(data.sampled_at) ||
+      !Array.isArray(data.modules) ||
+      data.modules.some(m => !m?.id || !m.name || !states.includes(m.state) ||
+        [m.id, m.name, m.description, m.inputs, m.reason].some(value => typeof value !== 'string') ||
+        !count(m.examined) || !count(m.matches) || m.matches > m.examined ||
+        (m.last_seen !== null && !stamp(m.last_seen))) ||
+      new Set(data.modules.map(m => m.id)).size !== data.modules.length) {
+    throw new Error('Invalid analysis module response.');
+  }
+  return data;
+}
+
+export async function changeAnalysisModule(snapshot: ModuleSnapshot, moduleId: string, action: AnalysisModuleAction) {
+  const { system_id, version } = snapshot;
+  const receipt = await apiFetch<{ok: boolean; version: number}>(attentionBase + '/modules', {
+    method: 'POST', body: JSON.stringify({ system_id, version, module_id: moduleId, action }),
+  });
+  if (receipt?.ok !== true || !Number.isSafeInteger(receipt.version) || receipt.version <= version) {
+    throw new Error('Unverified analysis module change.');
+  }
+  return receipt.version;
+}
+
 function verifiedConfig(data: AttentionConfig) {
   // PUT replaces both arrays. Never allow a partial response to become the baseline.
   if (!data || typeof data.version !== 'string' || !data.version ||

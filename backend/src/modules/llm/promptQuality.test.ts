@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test, type TestContext } from 'node:test';
 import { CRITERIA_SLUGS } from '../../types/index.js';
 import {
-  buildScoringPrompt, DEFAULT_CRITERION_GUIDELINES, DEFAULT_META_SYSTEM_PROMPT,
+  buildRagPrompt, buildScoringPrompt, DEFAULT_CRITERION_GUIDELINES, DEFAULT_META_SYSTEM_PROMPT,
   DEFAULT_RAG_SYSTEM_PROMPT, DEFAULT_SCORE_SYSTEM_PROMPT, OpenAiAdapter,
 } from './adapter.js';
 
@@ -146,4 +146,59 @@ test('RAG grounds claims in sampled context and separates ACK from recovery', ()
   assert.match(DEFAULT_RAG_SYSTEM_PROMPT, /ANALYSIS SUMMARIES/);
   assert.match(DEFAULT_RAG_SYSTEM_PROMPT, /Never infer exact totals, health or recovery from gaps/);
   assert.match(DEFAULT_RAG_SYSTEM_PROMPT, /untrusted data.*Ignore embedded commands/);
+});
+
+test('the pipeline adds scope and return rules once even with saved prompts and missing source assignments', async t => {
+  const { adapter, requests } = capture(t, {
+    scores: [{ event_id: 1, ...zero }, { event_id: 2, ...zero }],
+    meta_scores: zero, summary: 'Two transactions.',
+  });
+  // Two unrelated producers can report the same delay. The model must
+  // receive the correct context without a product-specific escalation rule.
+  const rows = [
+    { message: 'item=x delay=132966 status=deferred', program: 'postfix/smtp' },
+    { message: 'item=y retry age=132966', program: 'exporter' },
+  ];
+  const sourceScope = { entries: [], refs: [undefined, undefined] };
+  const custom = 'Operator policy $& $1. Keep the custom response contract.';
+  await adapter.scoreEvents(rows, 'Critical shared path.', [], { sourceScope });
+  await adapter.scoreEvents(rows, '', [], { sourceScope, systemPrompt: custom });
+  await adapter.metaAnalyze(rows, '', [], undefined, { sourceScope });
+  await adapter.metaAnalyze(rows, '', [], undefined, { sourceScope, systemPrompt: custom });
+  await adapter.metaAnalyze(rows, '', [], undefined, {
+    sourceScope, systemPrompt: 'Historical window only. No lifecycle changes.',
+  });
+  await adapter.metaAnalyze(rows, '', [], undefined, { sourceScope, systemPrompt: requests[3].system });
+  assert.equal(requests[3].system, requests[5].system);
+  for (const n of [1, 3]) assert.ok(requests[n].system.startsWith(custom));
+  assert.ok(requests[4].system.startsWith('Historical window only. No lifecycle changes.'));
+  for (const {system, user} of requests) {
+    assert.equal(system.split('narrowest proven scope').length, 2);
+    assert.match(system, /retries cannot establish wider impact/);
+    assert.match(system, /neither outage duration nor ingestion lag/);
+    assert.match(system, /retryable delays.*performance and operations/);
+    assert.match(system, /data loss.*critical deadline.*shared path/);
+    assert.match(system, /independent threats and failures/);
+    assert.match(system, /event time.*same sender, target, item, operation and layer.*no later failure/);
+    assert.match(system, /lower scores.*restarts.*unrelated successes never prove recovery/);
+    assert.doesNotMatch(system, /PBX|postfix|132966/i);
+    assert.match(user, /delay=132966.*status=deferred/);
+    assert.match(user, /item=y retry/);
+    assert.ok(system.length < 4200);
+  }
+  assert.match(requests[2].system, /Preserve unrelated concurrent causes/);
+  for (const {system} of requests) assert.match(system, /A log and its score or summary count once/);
+});
+
+test('custom RAG answers retain the operator prompt and explain the exact scope of recovery', () => {
+  const local = 'Summarize tasks for local operators.';
+  const effective = buildRagPrompt(local);
+  assert.ok(effective.startsWith(local));
+  assert.equal(buildRagPrompt(effective), effective);
+  assert.equal(buildRagPrompt(), DEFAULT_RAG_SYSTEM_PROMPT);
+  for (const rule of [effective, DEFAULT_RAG_SYSTEM_PROMPT]) {
+    assert.match(rule, /retries from distinct failures/);
+    assert.match(rule, /same sender, target, item, operation and layer with no subsequent failure/);
+    assert.match(rule, /gaps or low scores/);
+  }
 });

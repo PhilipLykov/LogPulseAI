@@ -74,6 +74,16 @@ test('guarded Telegram uses event witnesses and incident returns across schedule
     return id;
   }
   const state=(criterion_id:number)=>db('alert_state').where({system_id,criterion_id,rule_id}).first();
+  await t.test('one retried item is not independent evidence, a different item for the same target can be',async()=>{
+    const w=await window(-3000,2,.8);
+    const enqueue=(time:number,job_id:string,target='archive')=>log(time,2,.8,
+      JSON.stringify({queue:'sync',job_id,target,status:'retrying'}));
+    await enqueue(-2990,'id1');await enqueue(-2945,'id1');
+    await enqueue(-2890,'id2','other');
+    assert.equal((await telegramSignal(db,w,system_id,2)).confirmation,'unconfirmed');
+    await enqueue(-2810,'id2');
+    assert.equal((await telegramSignal(db,w,system_id,2)).confirmation,'repeat');
+  });
   const delay='delay=132966, status=deferred, destination PRIVATE';
   await t.test('an isolated threshold symptom and a zero window of unrelated logs never page',async()=>{
     const w=await window(0,2,.8);

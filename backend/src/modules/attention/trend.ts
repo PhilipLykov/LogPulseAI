@@ -1,3 +1,4 @@
+import {balance} from './modules.js';
 import { createHash } from 'node:crypto';
 import type { Fact, Incident } from './incidents.js';
 import { measuredReturn, operationalImpact } from '../ingest/operationalImpact.js';
@@ -12,13 +13,13 @@ import { measuredReturn, operationalImpact } from '../ingest/operationalImpact.j
  * These facts are ephemeral. Never store them as new events or LLM inputs.
  */
 const hour = 3600000, spacing = 30000;
-const units = ['bytes','inodes'] as const;
+const units = ['bytes','inodes','units'] as const;
 const placeholder = /^(?:-|unknown|localhost|0\.0\.0\.0|::|null|none|undefined)$/i;
 const field = /^(?:available|total)_(?:bytes|inodes)$/;
 const sender = /^[A-Za-z][A-Za-z0-9_.@-]{0,127}(?:\[[1-9][0-9]{0,9}\])?$/;
 const nonLive = /(?:^|[_.@-])(?:replay|example|demo|test|mock|simulation|simulator|dry-run|unknown)(?:[_.@-]|\[|$)/i;
 type RawReading = {resource:string; response_seconds:number}
-  & Partial<Record<'available_bytes'|'available_inodes'|'total_bytes'|'total_inodes',number>>;
+  & Partial<Record<'available_bytes'|'available_inodes'|'total_bytes'|'total_inodes'|'available_units'|'total_units',number>>;
 const name = /^[a-zA-Z0-9/][a-zA-Z0-9_.:/-]{0,119}$/;
 const natural = (n: unknown): n is number => typeof n === 'number' && Number.isSafeInteger(n) && n>=0;
 type Point = { fact:Fact; at:number; available:number; total:number; budget:number };
@@ -74,7 +75,7 @@ function derive(series:Series, points:Point[]): Fact | undefined {
   } else if (measuredReturn(message,fact.program)) return {...base,score:0,message};
 }
 
-export function trendFacts(rows: Fact[], previous: Incident[]): Fact[] {
+export function trendFacts(rows: Fact[], previous: Incident[], customUnits=false): Fact[] {
   const open=new Map(previous.filter(i=>i.kind==='capacity_deadline' && i.state!=='resolved')
     .map(i=>[i.incident_key,i]));
   const groups=new Map<string,Series>();
@@ -83,7 +84,7 @@ export function trendFacts(rows: Fact[], previous: Incident[]): Fact[] {
     if (!Number.isFinite(at) || !f.id || !f.system_id || !f.log_source_id || !f.program ||
         !sender.test(f.program) || nonLive.test(f.program) ||
         ![f.host,f.source_ip,f.service].some(v=>v && !placeholder.test(v))) continue;
-    const row=sample(f.message);
+    const row:RawReading|undefined=sample(f.message) ?? (customUnits ? balance(f.message) : undefined);
     if (!row) continue;
     for (const unit of units) {
       const available=row[`available_${unit}`], total=row[`total_${unit}`];

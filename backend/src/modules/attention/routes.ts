@@ -1,3 +1,4 @@
+import { isModule, moduleKey, recommendations, selection } from './modules.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Knex } from 'knex';
 import { createHash } from 'node:crypto';
@@ -203,6 +204,57 @@ function busy(err: unknown, reply: FastifyReply) {
 
 export async function attentionRoutes(app: FastifyInstance): Promise<void> {
   const db = getDb();
+  app.get('/modules',{preHandler:requireAll(P.SYSTEMS_VIEW,P.EVENTS_VIEW)},async(req,reply)=>{
+    reply.header('Cache-Control','private, no-store');
+    const q=req.query;
+    if(!object(q)||!isId(q.system_id)) return reply.code(400).send({error:'Choose a system.'});
+    const id=q.system_id.toLowerCase();
+    try {
+      const view=await db.transaction(async t=>{
+        await t.raw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+        await t.raw("SET LOCAL statement_timeout='4s'");
+        if(!await t('monitored_systems').where({id,event_source:'postgresql'}).first('id')) return;
+        const stored=await t('app_config').where({key:moduleKey(id)}).first('value');
+        return recommendations(t,id,selection(stored?.value));
+      });
+      return view??reply.code(404).send({error:'Choose a PostgreSQL system.'});
+    } catch(e) {return busy(e,reply);}
+  });
+
+  app.post('/modules',{
+    preHandler:requireAll(P.SYSTEMS_MANAGE,P.SYSTEMS_VIEW,P.EVENTS_VIEW,P.EVENTS_ACKNOWLEDGE),
+  },async(req,reply)=>{
+    const b=req.body;
+    if(!object(b)||!isId(b.system_id)||!isModule(b.module_id)||
+       !bounded(b.version,0,Number.MAX_SAFE_INTEGER-1)||
+       !['enable','dismiss','reset'].includes(String(b.action))||typeof b.action!=='string'||
+       Object.keys(b).some(k=>!['system_id','module_id','version','action'].includes(k))) {
+      return reply.code(400).send({error:'Invalid module assignment.'});
+    }
+    const id=b.system_id.toLowerCase(), mod=b.module_id, key=moduleKey(id);
+    try {
+      const answer=await db.transaction(async t=>{
+        await t.raw("SET LOCAL lock_timeout='1s'");
+        // Serialise first writes as well as concurrent edits and deletions.
+        if(!await t('monitored_systems').where({id,event_source:'postgresql'}).forUpdate().first('id')) return;
+        const stored=await t('app_config').where({key}).forUpdate().first('value');
+        const v=selection(stored?.value);
+        if(v.version!==b.version || (stored && !v.version) ||
+          (b.action==='dismiss' && v.enabled.includes(mod))) return {conflict:true};
+        const next={version:v.version+1,enabled:v.enabled.filter(k=>k!==mod),dismissed:v.dismissed.filter(k=>k!==mod)};
+        if(b.action==='enable') next.enabled.push(mod);
+        if(b.action==='dismiss') next.dismissed.push(mod);
+        await t('app_config').insert({key,value:JSON.stringify(next)}).onConflict('key').merge(['value']);
+        await writeAuditLog(t,{...actor(req),action:'analysis_module_update',resource_type:'system',
+          resource_id:id,details:{module:mod,action:b.action,previous:v,version:next.version}});
+        return {ok:true,version:next.version};
+      });
+      if(!answer) return reply.code(404).send({error:'Choose a PostgreSQL system.'});
+      if(answer.conflict) return reply.code(409).send({error:'Module settings changed. Reload before editing.'});
+      return answer;
+    } catch(e) {return busy(e,reply);}
+  });
+
   app.get('/config', { preHandler: requireAll(P.SYSTEMS_VIEW, P.EVENTS_VIEW) }, async () =>
     db.transaction(async trx => {
       await trx.raw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');

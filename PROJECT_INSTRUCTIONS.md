@@ -152,3 +152,9 @@ The owner requested that mistakes from the review become project rules. Follow t
 - Treat exact matches, similar texts, retries, incident identity and corroboration as different quantities. Test a changed state, a different service in the same window, rotated evidence, missing history, late delivery and a confirmed return. Require the same affected object for return messages.
 - Check [Event history](docs/event-history.md) counts across charts, detail pages and system filters. Respect receipt cutoffs, mixed retention, daylight saving and incomplete scans. Measure cold and cached queries separately.
 - Explain which emitter supplies any resource measurements. Distinguish a forecast supported by actual telemetry from an available parser or a direct failure report.
+
+## 2026-12-21 — General analysis, assigned modules and publication
+
+- Always push each LogPulse commit to GitHub in the same work cycle and verify the remote SHA. See [engineering checks](AGENTS.md).
+- Preserve general analysis of arbitrary services. Offer [analysis modules](docs/analysis-modules.md) from observed formats, with sample coverage and explicit assignment per monitored system. Never assign one merely from the server name.
+- Check the scope of a delayed operation independently from service impact. Match completion to the same sender, target, operation, level and event order. Preserve isolated but consequential failures and keep recommendations distinct from operator actions.

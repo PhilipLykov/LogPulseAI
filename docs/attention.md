@@ -44,6 +44,10 @@ Strong direct failures, important policies and independent high scores retain th
 
 A notification can show the host, service, program and affected object. For reported loss it can include the validated event class. Identifiers pass privacy checks. The sender comes from the contributing event, including when other services share the window. Do not infer which producer lost data from the name of an aggregate system. A missing or excluded witness can leave an alert without a label. Delayed observations include their event time when available. The notification timestamp on the score line is the window end.
 
+## Optional modules
+
+[Analysis modules](analysis-modules.md) add queue item tracking, custom resource units and service restart evidence. Open the selected system to review suggestions. A sampled match never changes a setting. One task retry does not establish service-wide impact. Archive or dismissal does not prove recovery.
+
 ## Resource measurements
 
 The measurements describe the monitored sender's resource. The LogPulse host participates only if it also reports its own measurements as a source. A log about a failed write is evidence of a failure, not a time series for forecasting.

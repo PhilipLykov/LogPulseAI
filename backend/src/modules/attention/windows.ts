@@ -1,3 +1,4 @@
+import {enabledModules, moduleContext, type ModuleId} from './modules.js';
 import type { Knex } from 'knex';
 import { logger } from '../../config/logger.js';
 import { NORMAL_MATCH_SQL, NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
@@ -8,9 +9,18 @@ import { advance, reduceWindow, type Fact, type Incident } from './incidents.js'
 const sample = `e.log_source_id IS NOT NULL AND e.program IS NOT NULL AND left(e.message,1)='{'
           AND octet_length(e.message)<=1024 AND (strpos(e.message,'"available_bytes"')>0
           OR strpos(e.message,'"available_inodes"')>0)`;
+const customSample = `e.log_source_id IS NOT NULL AND e.program IS NOT NULL AND left(e.message,1)='{'
+          AND octet_length(e.message)<=1024 AND strpos(e.message,'"remaining_units"')>0 AND strpos(e.message,'"total_units"')>0`;
 const empty = () => ({ openings:new Map<number,Incident[]>(), quiet:new Set<number>() });
 
-export async function loadFacts(t:Knex,system:string,from:string,to:string):Promise<Fact[]> {
+export async function loadFacts(t:Knex,system:string,from:string,to:string,modules:ModuleId[]=[]):Promise<Fact[]> {
+  // Low-score confirmations must still reach the reducer. Scope to a
+  // configured format without treating a string match as evidence.
+  const include=[
+    modules.includes('postfix') && "e.program LIKE 'postfix%' AND e.message LIKE '%status=%'",
+    modules.includes('job_delivery') && `e.message LIKE '%"job_id"%'`,
+    modules.includes('systemd') && "e.program LIKE 'systemd%' AND e.message LIKE '%Scheduled restart job,%'",
+  ].filter(Boolean).map(test=>' OR ('+test+')').join('');
   // Include low-scoring returns and positive evidence even when the model
   // example budget is exhausted. Do not send raw rows to the incident API.
   const {rows}=await t.raw(`
@@ -39,7 +49,7 @@ export async function loadFacts(t:Knex,system:string,from:string,to:string):Prom
       ) match ON true
       WHERE e.system_id=? AND e.timestamp>=? AND e.timestamp<? AND e.acknowledged_at IS NULL
         AND ${VERIFIED_ASSESSMENT_SQL}
-        AND (s.score>=0.65::real OR match.policy IS NOT NULL OR (${sample}) OR
+        AND (s.score>=0.65::real OR match.policy IS NOT NULL OR (${sample})${include} OR
           (left(e.message,1)='{' AND e.message LIKE '%"resource"%' AND
             (e.message LIKE '%"available_replicas"%' OR e.message LIKE '%"remaining_units"%')) OR
           e.message ~* '^(- - ){0,1}(%(LINK-|LINEPROTO-|PORT_SECURITY-)|Started |Failed to start |(Service|Interface|Endpoint|Resource) )')
@@ -47,6 +57,7 @@ export async function loadFacts(t:Knex,system:string,from:string,to:string):Prom
     )
     SELECT * FROM eligible ORDER BY timestamp,id
   `,[system,system,from,to]);
+  if (modules.length) for (const row of rows) row.modules=modules;
   return rows;
 }
 
@@ -91,7 +102,9 @@ export async function collectAttention(t:Knex.Transaction,windowId:string,system
   const last=await t.raw(`SELECT 1 FROM attention_windows a JOIN windows w ON a.window_id=w.id
     WHERE w.system_id=? AND w.to_ts>? LIMIT 1`,[system,w.hi]);
   if (last.rows.length) return result;
-  const facts=await loadFacts(t,system,w.lo,w.hi);
+  const modules=(await enabledModules(t,[system])).get(system)??[];
+  const facts=await loadFacts(t,system,w.lo,w.hi,modules);
+  const unitForecast=modules.includes('capacity');
   const previous:Incident[]=await t('attention_incidents').where({system_id:system}).whereNot('state','resolved').forUpdate();
   if (facts.some(f=>f.policy?.mode==='transient')) {
     const recent=await t('attention_incidents').where({system_id:system,state:'resolved'})
@@ -100,7 +113,8 @@ export async function collectAttention(t:Knex.Transaction,windowId:string,system
     previous.push(...recent);
   }
   const readings=facts.filter(f=>f.log_source_id && f.program && f.message.startsWith('{') &&
-    (f.message.includes('"available_bytes"') || f.message.includes('"available_inodes"')));
+    (f.message.includes('"available_bytes"') || f.message.includes('"available_inodes"') ||
+      unitForecast && f.message.includes('"total_units"')));
   if (readings.length) {
     const sourceIds=Array.from(new Set(readings.map(r=>r.log_source_id!)));
     // Avoid a second partition scan for ordinary log windows. Read only
@@ -110,11 +124,11 @@ export async function collectAttention(t:Knex.Transaction,windowId:string,system
       .where('e.system_id',system).whereIn('e.log_source_id',sourceIds)
       .whereNull('e.acknowledged_at')
       .whereRaw("e.timestamp >= ?::timestamptz - interval '1 hour' AND e.timestamp < ?",[w.lo,w.lo])
-      .whereRaw(sample).whereRaw(VERIFIED_ASSESSMENT_SQL).whereRaw(NOT_NORMAL_SQL)
+      .whereRaw(unitForecast?'(('+sample+') OR ('+customSample+'))':sample).whereRaw(VERIFIED_ASSESSMENT_SQL).whereRaw(NOT_NORMAL_SQL)
       .orderBy('e.timestamp','desc').limit(4097);
     const here=new Set(readings.map(r=>r.id));
     const series=history.length>4096?readings:[...history,...readings];
-    facts.push(...trendFacts(series,previous).filter(f=>here.has(f.id)));
+    facts.push(...trendFacts(series,previous,unitForecast).filter(f=>here.has(f.id)));
   }
   // The display sample is intentionally bounded. Eligibility must cover the
   // full window, including secondary scores and every repeat before the last 8.
@@ -163,6 +177,7 @@ export async function attentionForAlert(t:Knex.Transaction,windowId:string,syste
 export async function topologyContext(db:Knex,ids:string[]):Promise<Map<string,string>> {
   const result=new Map<string,string>();
   if (!ids.length || !(await db.raw("SELECT to_regclass('public.system_dependencies') name")).rows[0]?.name) return result;
+  const assigned=await enabledModules(db,ids);
   const rows=await db('system_dependencies as d')
     .join('monitored_systems as a','a.id','d.system_id')
     .join('monitored_systems as b','b.id','d.depends_on')
@@ -174,6 +189,8 @@ export async function topologyContext(db:Knex,ids:string[]):Promise<Map<string,s
     const names=(values:string[])=>values.slice(0,12).map(v=>v.slice(0,100));
     if (uses.length||clients.length) result.set(id,'\nConfigured relationships (topology only, not failure evidence): '+
       JSON.stringify({requires:names(uses),used_by:names(clients),number_of_clients:clients.length,number_of_dependencies:uses.length}));
+    const hint=moduleContext(assigned.get(id)??[]);
+    if(hint) result.set(id,(result.get(id)??'')+hint);
   }
   return result;
 }

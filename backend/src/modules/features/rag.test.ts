@@ -165,15 +165,26 @@ test('RAG scopes automatic windows, owner and dates before ranking and caps cont
   }
 
   let incomplete = true;
+  const policies: string[] = [];
   t.mock.method(globalThis, 'fetch', async (_url: unknown, init: RequestInit) => {
     const body = JSON.parse(String(init.body));
     assert.equal(body.model, 'gpt-6.2-sol');
+    policies.push(body.messages[0].content);
     return Response.json({choices:[{finish_reason:incomplete ? 'length' : 'stop',message:{content:'local answer'}}],
       usage:{prompt_tokens:100,completion_tokens:20,prompt_tokens_details:{cached_tokens:50}}});
   });
   await assert.rejects(askQuestion(db, 'SSH', interval), /complete text/);
   incomplete = false;
+  const local = 'Use the site terminology.';
+  await db('app_config').insert({key:'rag_system_prompt',value:JSON.stringify(local)});
+  invalidateAiConfigCache();
   assert.equal((await askQuestion(db, 'SSH', interval)).answer, 'local answer');
+  assert.match(policies[0], /TRACKED FINDINGS/);
+  assert.ok(policies[1].startsWith(local));
+  for (const policy of policies) assert.equal(policy.split('A recorded closure alone cannot prove recovery.').length,2);
+  assert.equal((await db('app_config').where({key:'rag_system_prompt'}).first()).value,local);
+  await db('app_config').where({key:'rag_system_prompt'}).del();
+  invalidateAiConfigCache();
   const usage = await db('llm_usage');
   assert.equal(usage.length, 2);
   assert.ok(usage.every(row => row.cost_estimate === 0.000305));

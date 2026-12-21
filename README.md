@@ -53,6 +53,10 @@ similar messages across systems. Use the timeline, weekday heatmap and arrival
 time to investigate recurrence and delayed reports. The [Telegram guide](docs/attention.md#telegram-and-delayed-reports)
 explains corroboration, sender attribution and evidence of a return.
 
+Under **Settings → Systems & Sources**, review [analysis modules](docs/analysis-modules.md)
+suggested from recent records. Assign optional delivery, resource forecast and
+restart analysis separately for each system. General analysis remains active.
+
 ## Why LogPulse AI?
 
 ### AI-Powered Analysis

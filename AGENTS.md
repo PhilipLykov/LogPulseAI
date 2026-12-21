@@ -33,3 +33,8 @@ Read [the project decisions](PROJECT_INSTRUCTIONS.md) and [the analysis specific
 - Before an authorized rollout, record the current image, configuration, migration compatibility and rollback path. Recheck the target immediately before applying. Preserve unrelated services, existing history and collector position. A display limit does not authorize data deletion.
 - After deployment, compare artifact hashes and verify real intake, queue progress, completed windows, duplicate and loss counters, alert delivery and the relevant UI flow. A healthy endpoint alone cannot establish that analysis works. Report provider acceptance separately from recipient confirmation. Identify synthetic tests, replay and live evidence.
 - Record the checkout commit, deployed image and published tag separately. For timed monitoring, keep timestamped checkpoints and report actual coverage and gaps. State unverified assumptions, temporary production changes, reversions and outstanding risks. Do not claim completion of a longer observation period from a short sample.
+
+## GitHub publication
+
+- The owner requires a GitHub push with every LogPulse commit. Work from the canonical publishing branch, check the remote and stage only the intended files. Finish local checks before committing. Push the commit in the same work cycle and verify that GitHub reports the expected SHA. A local staging clone is not GitHub.
+- If the remote has advanced, preserve its work and reconcile changes safely. Never force-push over other work. Report any unresolved publication failure with the local and remote revisions. A push does not create a release tag.

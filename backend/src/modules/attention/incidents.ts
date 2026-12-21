@@ -1,3 +1,4 @@
+import {delivery, restart, type ModuleId} from './modules.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { isStorageFailure } from '../ingest/storageFailure.js';
 import { measuredReturn, operationalImpact } from '../ingest/operationalImpact.js';
@@ -7,12 +8,14 @@ export type Policy = { rule_id: string; mode: 'expected'|'repeat'|'transient'|'i
 export type Fact = {
   id: string; system_id: string; timestamp: Date | string; message: string;
   host?: string; source_ip?: string; log_source_id?: string; service?: string; connector_id?: string;
+  modules?:ModuleId[];
   program?: string; template_id?: string; policy?: Policy; score: number; axis: number; high_axes?: number[];
 };
 type Level = 'action'|'review'|'history';
 type Data = {
   axis: number; peak: number; at: number[]; mode?: Policy['mode']; rule?: string;
   due?: number; lastWindow: string; strong: boolean; opened?: string;
+  attempts?:Array<[number,number]>; ageSeconds?:number; terminal?:boolean;
   reason?: string; ended?: string; family?: string; layers?: string[]; lastLayer?: string; sender?: string; started?:number; impact?: 'storage'|'data_loss';
 };
 export type Incident = {
@@ -23,6 +26,7 @@ export type Incident = {
 };
 export type Observation = {
   key:string; kind:string; resource:string; title:string; detail:string; recovery:boolean;
+  attempt?:number; delivery?:ReturnType<typeof delivery>;
   lossClass?:string;
   strong:boolean; axis:number; score:number; at:number; fact:Fact; layer?:string; family?:string; impact?:'storage'|'data_loss';
 };
@@ -63,6 +67,26 @@ export function observe(f:Fact): Observation | undefined {
   let name = '', kind = '', detail = '', recovery = false;
   let axis = f.axis || 6;
   let score = f.score;
+  if (f.modules?.length && f.log_source_id && identity && !impact && !storage &&
+      ![1,5].some(a=>f.high_axes?.includes(a) || (f.axis===a && f.score>=Math.fround(.65)))) {
+    const d=delivery(f,f.modules);
+    if (d && (d.state!=='completed'||score<Math.fround(.65))) {
+      const mail=d.module==='postfix';
+      const key=hash([f.system_id,f.log_source_id,f.connector_id,f.service,f.host,f.source_ip,d.module,d.key]);
+      const age=d.ageSeconds!=null?' Producer wait '+Math.floor(d.ageSeconds)+' s.':'';
+      const label=mail?'Mail delivery':'Job delivery';
+      return {key,kind:'delivery',at,fact:f,delivery:d,axis:score>=Math.fround(.65)?axis:2,
+        score,resource:(mail?'Mail item ':'Job ')+key.slice(0,10),
+        recovery:d.state==='completed',strong:d.state==='failed'||score>=Math.fround(.90),
+        title:label+(d.state==='failed'?' failed':' pending'),
+        detail:(d.state==='failed'?'One delivery failed. Check the target and final disposition.':
+          'A single operation was deferred. Check its target and retry policy.')+age};
+    }
+    const cycle=f.modules.includes('systemd') && restart(f);
+    if (cycle) return {key:hash([...sender,'restart',cycle.unit]),kind:'restart',resource:cycle.unit,
+      at,fact:f,axis:6,score,strong:score>=Math.fround(.90),title:'Scheduled service restart',
+      detail:'Check subsequent starts and failures for the same unit.',recovery:false,attempt:cycle.attempt};
+  }
   if (impact) {
     kind = impact.kind;
     name = impact.resource ?? f.service ?? program ?? 'service';
@@ -177,7 +201,7 @@ export function advance(item:Incident,until:number,window:string) {
   }
   // Inactivity is not proof of service recovery. Archive only one-shot
   // observations, with an explicit reason, never a confirmed ongoing fault.
-  if (['check','security'].includes(item.kind) && until-+new Date(item.last_seen)>=86400000) {
+  if (['check','security','restart','delivery'].includes(item.kind) && until-+new Date(item.last_seen)>=86400000) {
     resolved(item,until,'Archived after 24 h without a new observation. Recovery is unverified.');
     return true;
   }
@@ -233,6 +257,16 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
     }
     if (o.recovery) {
       if (!item || o.at<=+new Date(item.last_seen)) continue;
+      if (o.delivery) {
+        // A terminal failure cannot be reversed by a new operation using
+        // the same identifier. A decreasing queue age signals possible reuse.
+        if (item.data.terminal || o.delivery.ageSeconds!=null && item.data.ageSeconds!=null &&
+            o.delivery.ageSeconds<item.data.ageSeconds) continue;
+        item.detail=o.delivery.module==='postfix'
+          ? 'The same item was accepted at this delivery stage. End-to-end service health remains unverified.'
+          : 'The same job completed for this target. Other jobs and service health remain unverified.';
+        item.title=o.delivery.module==='postfix'?'Delivery stage accepted':'Job completed';
+      }
       // Each layer must report its own return. Protocol up alone cannot
       // resolve a physical link failure, even on the same interface.
       if (o.layer && item.data.layers?.length) {
@@ -254,13 +288,16 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
         mark(item);continue;
       }
       const seconds=Math.ceil((o.at-+new Date(item.first_seen))/1000);
-      resolved(item,o.at,'Matching return observed after '+seconds+' s. Verify end-to-end service health.');
+      resolved(item,o.at,'Matching return observed after '+seconds+' s. '+(o.delivery ? item.detail : 'Verify end-to-end service health.'));
       remember(item);
       active.delete(o.key); mark(item); continue;
     }
     const p=f.policy;
     let desired:Level = o.score>=0.8 || p?.mode==='important' ? 'action' : 'review';
+    if(o.delivery?.state==='deferred' && !o.strong && p?.mode!=='important') desired='review';
+    if(o.delivery?.state==='failed') desired='action';
     if (!o.strong && p && p.mode!=='important') desired='history';
+    if(o.attempt!==undefined && !p && !o.strong && o.score<.8) desired='history';
     if (!item) {
       item={id:randomUUID(),system_id:f.system_id,incident_key:o.key,resource:o.resource,
         kind:o.kind,title:o.title,detail:o.detail,level:desired,state:'open',count:0,
@@ -303,6 +340,24 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
       delete item.data.started;
       item.detail='Failure returned after process restart. Check the restart loop and shared resources.';
     }
+    if (o.delivery) {
+      if(o.delivery.state==='failed') item.data.terminal=true;
+      if(!item.data.terminal || o.delivery.state==='failed') item.detail=o.detail;
+      item.data.ageSeconds=Math.max(item.data.ageSeconds??0,o.delivery.ageSeconds??0);
+    }
+    if(o.attempt!==undefined) {
+      const attempts=(item.data.attempts??[]).filter(([ms])=>ms>o.at-600000);
+      const last=attempts.at(-1);
+      if(!last || (last[0]<o.at && last[1]!==o.attempt)) {
+        if(last && last[1]>o.attempt) attempts.length=0;
+        attempts.push([o.at,o.attempt]);
+      }
+      item.data.attempts=attempts.slice(-3);
+      if(attempts.length>=3) {
+        item.detail='Three distinct restart attempts in ten minutes. Inspect this unit for a restart loop.';
+        if(!p && item.level!=='action') desired='review';
+      } else if(!p && !o.strong && o.score<.8) desired='history';
+    }
     if (!companion) item.count++;
     witnesses?.set(f.id,item);
     item.data.family=o.family;
@@ -312,7 +367,8 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
         (identified(f.host)||identified(f.source_ip))) {
       item.data.sender=hash([f.system_id,f.log_source_id,f.connector_id,f.host,f.source_ip,f.program?.replace(/\[\d+\]$/,''),item.kind]);
     }
-    item.title=o.title;
+    if(!o.delivery || !item.data.terminal || o.delivery.state==='failed') item.title=o.title;
+    if(o.attempt!==undefined && item.data.attempts?.length===3) item.title='Possible restart loop';
     if (o.family || o.kind==='capacity_deadline') item.detail=o.detail;
     item.last_seen=new Date(o.at);
     item.evidence=[...item.evidence.slice(-7),f.id];

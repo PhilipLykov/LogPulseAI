@@ -65,6 +65,44 @@ test('incident ownership, policies and dependency graph through the authenticate
   await registerNormalBehaviorRoutes(app);
   const api = (method: 'GET'|'PUT'|'POST', path: string, payload?: object, who = 'owner') =>
     app.inject({ method, url: '/api/attention' + path, payload, headers: { authorization: 'Bearer ' + who } });
+  await t.test('module suggestions, ownership, optimistic edits, audit and dismissal',async()=>{
+    await pg.exec(`CREATE TABLE app_config(key text PRIMARY KEY,value jsonb);
+      ALTER TABLE events ADD COLUMN timestamp timestamptz DEFAULT now();
+      ALTER TABLE events ADD COLUMN received_at timestamptz DEFAULT now();`);
+    const message=JSON.stringify({queue:'rebuild',target:'PRIVATE',job_id:'secret-job-42',status:'retrying'});
+    const row={id:randomUUID(),system_id:a,program:'a-worker',message};
+    await db('events').insert(row);
+    const getModules=(id:string,who='owner')=>api('GET','/modules?system_id='+id,undefined,who);
+    const update=(action:string,version:number,who='owner')=>
+      api('POST','/modules',{system_id:a,module_id:'job_delivery',action,version},who);
+    const state=async(id:string)=>{
+      const r=await getModules(id,'reader');
+      assert.equal(r.statusCode,200,r.payload);
+      assert.doesNotMatch(r.payload,/PRIVATE|secret-job-42/);
+      return r.json().modules.find((m:{id:string})=>m.id==='job_delivery').state;
+    };
+    assert.equal((await getModules(a,'dashboard')).statusCode,403);
+    assert.equal((await getModules(randomUUID())).statusCode,404);
+    assert.equal((await update('enable',0,'operator')).statusCode,403);
+    assert.equal((await api('POST','/modules',{system_id:a,module_id:'other',action:'enable',version:0})).statusCode,400);
+    assert.equal(await state(a),'suggested');
+    assert.equal(await state(b),'available');
+    assert.equal((await update('dismiss',0)).json().version,1);
+    assert.equal(await state(a),'dismissed');
+    assert.equal((await update('enable',0)).statusCode,409);
+    assert.equal((await update('reset',1)).statusCode,200);
+    assert.equal(await state(a),'suggested');
+    assert.equal((await update('enable',2)).statusCode,200);
+    assert.equal(await state(a),'enabled');
+    assert.equal((await update('dismiss',3)).statusCode,409);
+    assert.equal(await state(b),'available');
+    assert.equal((await update('reset',3)).statusCode,200);
+    assert.equal(await state(a),'suggested');
+    assert.equal((await db('audit_log').where('action','analysis_module_update')).length,4);
+    await db('events').where({id:row.id}).del();
+    await db('audit_log').where('action','analysis_module_update').del();
+  });
+
   const get = async () => {
     const result = await api('GET','/config');
     assert.equal(result.statusCode, 200, result.payload);

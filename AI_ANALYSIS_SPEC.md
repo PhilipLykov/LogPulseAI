@@ -233,3 +233,7 @@ source identity to the actual rows in each model request, including sampled wind
 The effect on severity depends on supporting evidence and affected services. Source
 labels are display text. They never determine ownership. See [impact, policy and
 cache semantics](docs/impact-and-upgrade.md).
+
+## Shared evidence and specialist analysis
+
+The [module guide](docs/analysis-modules.md) defines optional formats and the guarded single-operation check. Separate event impact from system scope. The event and its generated summary provide one observation. A successful operation can confirm a matching stage. System restoration requires current evidence about the affected service. Use source context at scoring and summary time, including on cache lookups.

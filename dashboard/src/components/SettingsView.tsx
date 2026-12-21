@@ -26,6 +26,7 @@ import { ApiKeyManagementSection } from './ApiKeyManagementSection';
 import { AuditLogSection } from './AuditLogSection';
 import { RoleManagementSection } from './RoleManagementSection';
 import { ElasticsearchSettings } from './ElasticsearchSettings';
+import { AnalysisModules } from './AnalysisModules';
 import { SystemDependencies } from './AttentionSettings';
 import { NormalBehaviorPanel } from './NormalBehaviorPanel';
 import { DashboardConfigSection } from './DashboardConfigSection';
@@ -744,6 +745,12 @@ export function SettingsView({ onAuthError, currentUser, dashboardSystems, initi
                       </div>
                     )}
                   </div>
+
+                  {selectedSystem.event_source !== 'elasticsearch' &&
+                    ['systems:view', 'events:view'].every(perm => hasPermission(currentUser ?? null, perm)) && (
+                    <AnalysisModules key={'modules/'+selectedSystem.id} system={selectedSystem} canManage={canConfigureAttention}
+                      sessionCurrent={sessionCurrent} onAuthError={onAuthError} />
+                  )}
 
                   {canConfigureAttention && (
                     <SystemDependencies key={selectedSystem.id} system={selectedSystem} systems={systems} onAuthError={onAuthError} />

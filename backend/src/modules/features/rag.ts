@@ -3,7 +3,7 @@ import type { Knex } from 'knex';
 import { logger } from '../../config/logger.js';
 import { localTimestamp } from '../../config/index.js';
 import { resolveAiConfig, resolveCustomPrompts, resolveTaskModels } from '../llm/aiConfig.js';
-import { DEFAULT_RAG_SYSTEM_PROMPT } from '../llm/adapter.js';
+import { buildRagPrompt } from '../llm/adapter.js';
 import { estimateCost, parseTokenUsage } from '../llm/pricing.js';
 import { classifyLlmHttpError, shouldPausePipeline } from '../llm/llmErrors.js';
 import { recordLlmFailure, recordLlmSuccess } from '../llm/llmCircuit.js';
@@ -43,7 +43,7 @@ export async function askQuestion(
 
   // Resolve custom RAG prompt (if configured by user), fall back to default
   const customPrompts = await resolveCustomPrompts(db);
-  const systemPrompt = customPrompts.ragSystemPrompt ?? DEFAULT_RAG_SYSTEM_PROMPT;
+  const systemPrompt = buildRagPrompt(customPrompts.ragSystemPrompt);
 
   // Resolve per-task model override for RAG
   const taskModels = await resolveTaskModels(db);

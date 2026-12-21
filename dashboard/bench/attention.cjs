@@ -39,8 +39,14 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
       CREATE TABLE sessions(id uuid DEFAULT gen_random_uuid(), user_id uuid,token_hash text,expires_at timestamptz);
       CREATE TABLE role_permissions(role_name text,permission text);
       INSERT INTO users(username,role) VALUES ('owner','owner');
-      CREATE TABLE monitored_systems(id uuid PRIMARY KEY);
-      INSERT INTO monitored_systems VALUES ('${A}'), ('${B}'), ('${C}');
+      CREATE TABLE monitored_systems(id uuid PRIMARY KEY,event_source text DEFAULT 'postgresql');
+      CREATE TABLE app_config(key text PRIMARY KEY,value jsonb NOT NULL);
+      CREATE TABLE events(system_id uuid,program text,message text,timestamp timestamptz,received_at timestamptz);
+      INSERT INTO events VALUES
+        ('${A}','billing','{"queue":"exports","job_id":"private-job","target":"private-target","status":"retrying"}',now(),now()),
+        ('${A}','billing','Normal operation',now(),now()),
+        ('${B}','systemd','Started storage.service.',now(),now());
+      INSERT INTO monitored_systems(id) VALUES ('${A}'), ('${B}'), ('${C}');
       CREATE TABLE normal_behavior_templates(id uuid PRIMARY KEY,system_id uuid,enabled boolean,pattern_regex text);
       INSERT INTO normal_behavior_templates VALUES ('${rule}','${A}',false,'^Expected$');
       CREATE TABLE windows(id uuid PRIMARY KEY);
@@ -81,7 +87,7 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
         if (path.startsWith('/api/attention/')) {
           if (legacy) return route.fulfill({status:404,json:{error:'Missing'}});
           if (r.method()!=='GET') writes.push(path);
-          const res=await app.inject({method:r.method(),url:path,payload:r.postDataJSON()||undefined,headers:{authorization:r.headers().authorization}});
+          const res=await app.inject({method:r.method(),url:path+url.search,payload:r.postDataJSON()||undefined,headers:{authorization:r.headers().authorization}});
           return route.fulfill({status:res.statusCode,json:res.json()});
         }
         if (path==='/api/v1/events/by-ids') {
@@ -161,6 +167,19 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
     console.log('PASS group folding, isolated evidence, ACK and close conflict, independent linked systems and history at 390px');
     await tab(page,'Settings').click();
     await page.locator('.settings-system-item').first().click();
+    const modules=page.getByRole('region',{name:'Analysis modules'});
+    await button(modules,'Review suggestions').click();
+    await modules.getByText(/1 match in 2 sampled events/).waitFor();
+    assert.equal(await modules.locator('[data-state=suggested]').count(),1);
+    assert.doesNotMatch(await modules.innerText(),/private-job|private-target/);
+    assert.equal(await db('app_config').where({key:'analysis_modules:'+A}).first(),undefined);
+    await button(modules,'Assign Custom job delivery').click();
+    await wait(page,'Custom job delivery assigned for Billing.');
+    assert.deepEqual((await db('app_config').where({key:'analysis_modules:'+A}).first()).value,
+      {version:1,enabled:['job_delivery'],dismissed:[]});
+    assert.equal(await db('app_config').where({key:'analysis_modules:'+B}).first(),undefined);
+    assert.equal(await modules.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
+    console.log('PASS scoped module suggestion, assignment and readback with the authenticated API and PGlite');
     const dependencies=page.getByRole('region',{name:'System dependencies'});
     await button(dependencies,'DB [A]').click();
     assert.equal(await dependencies.locator('q').textContent(), '…' + '📘'.repeat(60) + ' Depends on db [a]. <img src=x> Cachex is separate.');

@@ -1,5 +1,15 @@
 # LogPulse AI dashboard
 
+## Analysis modules
+
+Choose a system under **Settings → Systems & Sources**. **Analysis modules** checks a recent sample of that system's stored events. Open **Review suggestions** to see the recognized formats, match counts, latest matching event and required input. A match indicates that the module can interpret those records. It is not an incident or a system-wide diagnosis. An empty sample does not establish that the format never occurs.
+
+- Use **Assign** to enable a module for the selected system. General analysis stays active for other formats. You can also assign an available module ahead of the first matching event.
+- **Dismiss** hides a suggestion for this system. Use **Dismissed suggestions → Restore** to reconsider it. Restoring a suggestion leaves the module unassigned.
+- **Unassign** requires confirmation. A matching module can appear again as a suggestion. **Reload** rechecks settings and the sample. After a conflict or an unconfirmed save, review the current assignments before making another change.
+
+The panel uses PostgreSQL events. Viewing suggestions requires access to both systems and events. Run `node bench/modules.cjs` from the dashboard directory with a completed same-origin UI build, Playwright and `CHROME_BIN`. The `attention.cjs` browser test additionally exercises the authenticated module API with PGlite. The isolated `modules.cjs` test simulates API replies, verifies the assignment readback, and exercises conflicting edits, switching systems, mobile layout and access restrictions.
+
 ## Event history
 
 Expand an event under **Events**, or open an example in a report, incident or trace. Choose **Event history**. The panel requires `events:view` and a stored PostgreSQL event. It opens with the reference system, the last 24 hours, local time and a 20% character edit limit.

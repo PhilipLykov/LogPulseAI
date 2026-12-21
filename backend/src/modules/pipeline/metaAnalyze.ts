@@ -1,4 +1,5 @@
 import { excludesFromAnalysis } from './normalBehavior.js';
+import { scopedAttempt, groundAttempt } from '../attention/attemptScope.js';
 import { topologyContext } from '../attention/windows.js';
 import { linkPairs, linkObservations } from './linkPairs.js';
 import { sourceScope, type SourceInfo } from '../llm/sourceScope.js';
@@ -452,6 +453,15 @@ export async function metaAnalyzeWindow(
   // Read configuration before paying for the report, like the prompts.
   const guardUnits = !options?.historical && !customPrompts.metaSystemPrompt
     && system.event_source === 'postgresql' && window.trigger === 'time';
+  const attempt=guardUnits && policy.mode==='guarded' && !customPrompts.scoringSystemPrompt
+    ? scopedAttempt(evidence) : undefined;
+  // An explicit escalation policy takes precedence, even if it was created
+  // for a resource that the operator does not mention in free text.
+  const boundedAttempt=attempt && !Object.keys(await resolveCriterionGuidelines(db)).length &&
+    !await db('normal_behavior_templates').where({enabled:true})
+      .where(q=>q.whereNull('system_id').orWhere({system_id:system.id}))
+      .whereRaw("to_jsonb(normal_behavior_templates)->>'attention_mode'='important'").first('id')
+      ? attempt:undefined;
   const guardForward = guardUnits && policy.mode === 'guarded' && !customPrompts.scoringSystemPrompt
     && !customPrompts.ragSystemPrompt && !options?.resetContext && !options?.excludeAcknowledged
     && representatives.some(e => readOmfwd(e)?.state === 'suspended')
@@ -616,7 +626,8 @@ export async function metaAnalyzeWindow(
     requestStartedAtMs = Date.now();
     ({ result, usage } = await metaAdapter.metaAnalyze(
       eventsForLlm,
-      [description,
+      [description, ...(boundedAttempt
+        ? ['Only one deferred operation accounts for the elevated observations. Check scope, urgency and other independent evidence.'] : []),
         `UTC window [${window.from_ts}, ${window.to_ts}). ${evidence.active} eligible events. Peaks before sampling: ${JSON.stringify(evidence.maxima)}. Numbered entries are representatives.`,
       ].join('\n'),
       labels,
@@ -652,6 +663,7 @@ export async function metaAnalyzeWindow(
   await recordLlmSuccess(db, requestStartedAtMs);
 
   const unitConflicts = groundReport(result, representatives, !!customPrompts.metaSystemPrompt, guardUnits, guardForward);
+  if(boundedAttempt) groundAttempt(result,boundedAttempt,representatives);
   // ── Finding deduplication (post-LLM safety net) ─────────
   // Build OpenFinding[] from context for dedup module
   const routeDedup = metaCfg.finding_dedup_enabled && !options?.historical && !customPrompts.metaSystemPrompt;

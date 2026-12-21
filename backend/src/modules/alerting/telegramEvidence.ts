@@ -1,4 +1,5 @@
 import type { Knex } from 'knex';
+import {enabledModules,delivery} from '../attention/modules.js';
 import { observe, type Fact } from '../attention/incidents.js';
 import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
 import { VERIFIED_ASSESSMENT_SQL } from '../pipeline/normalSkip.js';
@@ -112,6 +113,10 @@ async function witnesses(t:Knex,windowId:string,systemId:string,axis:number,prio
              s.score DESC,e.timestamp DESC,e.id
     LIMIT ${maximum+1}
   `,[windowId,systemId,String(axis),axis,windowId,systemId]);
+  if(rows.length) {
+    const ids=(await enabledModules(t,[systemId])).get(systemId);
+    if(ids?.length) for(const witness of rows) witness.modules=ids;
+  }
   return rows;
 }
 
@@ -126,10 +131,16 @@ function late(row:Witness,end:number) {
 function evidence(row:Witness) {
   const o=observe(row);
   if (!o || o.axis!==row.axis || o.recovery) return;
-  const impact=impactLabels[o.impact ?? o.kind];
+  const impact=o.delivery
+    ? (o.delivery.state==='failed'?'One operation failed. Check the target.':'One operation deferred. Check its retry history.')
+    : impactLabels[o.impact ?? o.kind];
   const direct=row.important || o.strong || o.kind==='availability';
   const identified=!!row.log_source_id && [row.host,row.service,row.source_ip].some(useful);
-  return {row,impact,direct,lossClass:o.lossClass,key:identified ? o.key : undefined};
+  const endpoint=o.delivery??delivery(row,['postfix','job_delivery']);
+  const attempt=endpoint?.state==='deferred'?endpoint.work:undefined;
+  const stream=attempt && identified ? JSON.stringify([row.system_id,row.log_source_id,row.connector_id,
+    row.host,row.service,row.source_ip,endpoint!.stream]) : undefined;
+  return {row,impact,direct,attempt,stream,lossClass:o.lossClass,key:identified ? o.key : undefined};
 }
 
 export async function telegramSignal(
@@ -148,14 +159,18 @@ export async function telegramSignal(
   else if (current.length>maximum || current.length!==observations.length) signal.confirmation='incomplete';
   else {
     const latest=new Map<string,typeof first>();
+    const attempts=observations.filter(o=>o.stream && !late(o.row,end));
     for (const o of observations) {
-      if (!o.key || late(o.row,end)) continue;
+      if (o.attempt || !o.key || late(o.row,end)) continue;
       const earlier=latest.get(o.key);
       if (!earlier || millis(o.row.timestamp)>millis(earlier.row.timestamp)) latest.set(o.key,o);
     }
     const previous=(o:ReturnType<typeof evidence>)=>{
       if (!o?.key || late(o.row,end)) return false;
-      const match=latest.get(o.key);
+      // A repeated task can stay delayed for hours. Only a different
+      // task in the same stream can corroborate wider degradation.
+      const match=o.attempt ? attempts.find(a=>a.stream===o.stream && a.attempt!==o.attempt &&
+        millis(a.row.timestamp)-millis(o.row.timestamp)>=30_000) : latest.get(o.key);
       if (!match || millis(match.row.timestamp)-millis(o.row.timestamp)<30_000) return false;
       // Attribute the notification to the corroborated event. A higher but
       // unrelated score from a different sender cannot stand in for it.
@@ -163,7 +178,7 @@ export async function telegramSignal(
       return true;
     };
     if (observations.some(previous)) signal.confirmation='repeat';
-    else if (latest.size) {
+    else if (latest.size||attempts.length) {
       const history=await witnesses(db,windowId,systemId,axis,true);
       if (history.some(r=>previous(evidence(r)))) signal.confirmation='repeat';
       else if (history.length>maximum) signal.confirmation='incomplete';

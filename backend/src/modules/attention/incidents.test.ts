@@ -79,6 +79,7 @@ test('real SQL masks preserve returns, idempotent incident writes and dependency
   db.client.destroyRawConnection=async()=>{};
   t.after(async()=>{await closeDb();await pg.close()});
   await pg.exec(`
+    CREATE TABLE app_config(key text PRIMARY KEY,value jsonb);
     CREATE TABLE monitored_systems(id uuid PRIMARY KEY,event_source text,name text);
     CREATE TABLE windows(id uuid PRIMARY KEY,system_id uuid, from_ts timestamptz,to_ts timestamptz,trigger text);
     CREATE TABLE normal_behavior_templates(id uuid PRIMARY KEY,system_id uuid,program_pattern text,
@@ -93,6 +94,10 @@ test('real SQL masks preserve returns, idempotent incident writes and dependency
   await db('system_dependencies').insert({system_id:id,depends_on:parent});
   const topology=await topologyContext(db,[id,parent]);
   assert.match(topology.get(id)!,/requires.*queue/);assert.match(topology.get(parent)!,/used_by.*customer/);
+  await db('app_config').insert({key:'analysis_modules:'+parent,value:JSON.stringify({version:1,enabled:['job_delivery'],dismissed:[]})});
+  const configured=await topologyContext(db,[id,parent]);
+  assert.doesNotMatch(configured.get(id)!,/Assigned analysis/);
+  assert.match(configured.get(parent)!,/same queue, job and target/);
   const w1=randomUUID(),w2=randomUUID(),a=fact(down,1),b=fact(restored,12);
   for (const v of [a,b]) {
     const {axis,score,policy:_,...event}=v;
