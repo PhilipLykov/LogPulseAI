@@ -121,7 +121,9 @@ async function fixture(pg,phased) {
     CREATE TABLE silences(scope jsonb,enabled bool,starts_at timestamptz,ends_at timestamptz);
     CREATE TABLE alert_state(system_id uuid,rule_id uuid,criterion_id int,state text,last_firing_at timestamptz,
       observed_until timestamptz);
-    CREATE TABLE alert_outbox(system_id uuid,rule_id uuid,criterion_id int);
+    -- The alert evaluator checks for pending impact transitions even
+    -- with no notification rules. Keep these columns aligned with 035.
+    CREATE TABLE alert_outbox(id uuid PRIMARY KEY,system_id uuid,rule_id uuid,criterion_id int,state text NOT NULL);
   `);
   await setClock(pg,initial);
   await queue(db);
