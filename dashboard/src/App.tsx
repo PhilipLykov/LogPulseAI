@@ -345,6 +345,8 @@ function Dashboard({ session, handleLogout }: {
 
           {lastRefreshed && systems.length > 0 && hasPermission(currentUser, 'dashboard:view') && hasPermission(currentUser, 'events:view') && (
             <IncidentPanel systems={systems} refreshed={lastRefreshed} onOpen={setSelectedSystem}
+              canViewMap={hasPermission(currentUser, 'systems:view')}
+              canManageMap={hasPermission(currentUser, 'systems:manage') && hasPermission(currentUser, 'events:acknowledge')}
               sessionCurrent={sessionCurrent} onAuthError={handleLogout}
               canReadEvents={hasPermission(currentUser, 'events:view')}
               canAcknowledge={hasPermission(currentUser, 'events:acknowledge')} />

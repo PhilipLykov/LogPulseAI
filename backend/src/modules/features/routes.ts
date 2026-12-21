@@ -213,7 +213,7 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
   // Internal markers coordinate readers, workers and alert evaluation.
   // Never treat their live generations as editable user preferences.
   const internalSetting = (key: string) => key === NORMAL_SKIP_FORMAT ||
-    /^(?:ack-recalc|ack-refresh|ack-revision|alert-followup|analysis_modules|custom_modules):/.test(key);
+    /^(?:ack-recalc|ack-refresh|ack-revision|alert-followup|analysis_modules|custom_modules|topology):/.test(key);
 
   // ── App config (get/set) ───────────────────────────────────
   app.get(
@@ -222,7 +222,7 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     async (_req, reply) => {
       // The provider settings endpoint returns only a hint for the key.
       // Keep the raw credential out of the general settings response too.
-      const rows = await db('app_config').whereNot('key', 'openai_api_key').select('*');
+      const rows = await db('app_config').whereNot('key', 'openai_api_key').whereNot('key','like','topology:%').select('*');
       const config: Record<string, unknown> = {};
       for (const row of rows) {
         if (internalSetting(row.key)) continue;

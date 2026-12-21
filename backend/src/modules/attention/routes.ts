@@ -1,3 +1,6 @@
+import {bumpEpoch,epoch,parseConfirmation,parseRoleEdit,roleKey} from './topologyRoles.js';
+import {historyKey} from './topologyHistory.js';
+import {decideCause,topologyView,updateRoles} from './topology.js';
 import {dependencyReview} from './dependencyReview.js';
 import { loadProjection, type Projection } from './correlation.js';
 import type { CauseIncident } from './causeProof.js';
@@ -127,7 +130,7 @@ async function snapshot(db: Knex) {
     .select('rule_id','mode','grace_seconds','repeat_count','repeat_seconds').orderBy('rule_id');
   const dependencies: Edge[] = await db('system_dependencies')
     .select('system_id','depends_on').orderBy(['system_id','depends_on']);
-  const version = createHash('sha256').update(JSON.stringify([rules, systems, policies, dependencies])).digest('hex');
+  const version = createHash('sha256').update(JSON.stringify([rules, systems, policies, dependencies, await epoch(db)])).digest('hex');
   return { config: { version, policies, dependencies }, systems: new Set(systems), rules: new Map(rules.map(r => [r.id, r])) };
 }
 
@@ -171,6 +174,12 @@ async function replace(db: Knex, request: FastifyRequest, input: Config): Promis
     if (deleted.length) await trx('system_dependencies').whereIn(['system_id','depends_on'],
       deleted.map(e => [e.system_id, e.depends_on])).del();
     if (added.length) await trx('system_dependencies').insert(added);
+    if (deleted.length || added.length) {
+      // Never reuse metadata from a previous incarnation of a link.
+      const keys=[...deleted,...added].flatMap(e=>[roleKey(e),historyKey(e.system_id,e.depends_on)]);
+      await trx('app_config').whereIn('key',keys).del();
+      await bumpEpoch(trx);
+    }
     await writeAuditLog(trx, {
       ...actor(request), action: 'attention_config_update', resource_type: 'attention_config',
       details: { changed: changed.length, removed: removed.length, added_edges: added.length, removed_edges: deleted.length,
@@ -196,7 +205,7 @@ function incident(row: Record<string, unknown>) {
     ? row.evidence.filter(value => typeof value === 'string') : [] };
 }
 
-async function boardRows(t:Knex) {
+export async function boardRows(t:Knex) {
   const query=t('attention_incidents').select(...columns,'data');
   const combined=t.unionAll([
     query.clone().whereNot('state','resolved'),
@@ -256,6 +265,32 @@ export async function attentionRoutes(app: FastifyInstance): Promise<void> {
   const edit=[P.SYSTEMS_VIEW,P.EVENTS_VIEW,P.EVENTS_ACKNOWLEDGE];
   customRoutes(app,db,requireAll(P.SYSTEMS_VIEW,P.EVENTS_VIEW),requireAll(P.SYSTEMS_MANAGE,...edit),
     requireAll(P.SYSTEMS_MANAGE,...edit,P.RAG_USE),actor,busy);
+  const viewMap=[P.DASHBOARD_VIEW,P.SYSTEMS_VIEW,P.EVENTS_VIEW] as const;
+  const changeMap=[P.SYSTEMS_MANAGE,...viewMap,P.EVENTS_ACKNOWLEDGE] as const;
+  app.get('/topology',{preHandler:requireAll(...viewMap)},async(req,reply)=>{
+    reply.header('Cache-Control','private, no-store');
+    try {return await topologyView(db,boardRows);}
+    catch(err){return busy(err,reply);}
+  });
+  app.put('/topology/roles',{preHandler:requireAll(...changeMap)},async(req,reply)=>{
+    const input=parseRoleEdit(req.body);
+    if(!input)return reply.code(400).send({error:'Choose roles for all providers. A pool needs one required provider and one or more standbys.'});
+    try {
+      return await updateRoles(db,input,actor(req))?{ok:true}:
+        reply.code(409).send({error:'The dependency list changed. Reload the map before saving.'});
+    }catch(err){return busy(err,reply);}
+  });
+  app.post('/topology/confirmation',{preHandler:requireAll(...changeMap)},async(req,reply)=>{
+    const input=parseConfirmation(req.body);
+    if(!input)return reply.code(400).send({error:'Choose a current cause and specify your decision.'});
+    try {
+      if(await decideCause(db,boardRows,input,actor(req)))return {ok:true};
+    } catch(err) {
+      if((err as {code?:string}).code!=='40001')return busy(err,reply);
+    }
+    return reply.code(409).send({error:'The evidence or decision changed. Review the updated map.'});
+  });
+
   app.get('/dependency-suggestions',{preHandler:requireAll(P.SYSTEMS_VIEW,P.EVENTS_VIEW)},async(req,reply)=>{
     reply.header('Cache-Control','private, no-store');
     const q=req.query;

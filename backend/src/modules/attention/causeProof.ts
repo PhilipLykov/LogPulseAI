@@ -15,7 +15,10 @@ export type CauseIncident = {
 export type CauseProof = {
   root:string; children:string[]; first:number; last:number; observations:number; reason:string; support?:Record<string,string[]>;
 };
-type Edge = {system_id:string; depends_on:string};
+type Edge = {
+  system_id:string; depends_on:string;
+  role?:'unspecified'|'required'|'optional'|'standby'; pool?:string|null;
+};
 const time=(at:Date|string)=>new Date(at).getTime();
 const unusable=/(?:^|[\s_.:@/+-])(?:test|simulation|simulated?|simulator|staging|fixture|example|dry-run|demo|replay|mock|unknown|none|masked|redacted|null|localhost)(?:$|[\s_.:@/+\[\]-])/i;
 const named=(s?:string|null)=>!!s && s.trim()===s && !['-','0.0.0.0','::'].includes(s) && !unusable.test(s);
@@ -26,17 +29,31 @@ const scope=(e:CauseRow)=>JSON.stringify([e.log_source_id,e.program,e.service,e.
 // Use the whole direct graph, including edges to currently quiet systems.
 // A cycle anywhere makes this snapshot unsuitable for attributing a cause.
 function dependencies(edges:Edge[]) {
-  const parents=new Map<string,Set<string>>(), degree=new Map<string,number>();
-  for (const {system_id:client,depends_on:server} of edges) {
+  // Keep every edge for cycle and competing-action checks. Only the
+  // boolean value controls whether an edge can support attribution.
+  const parents=new Map<string,Map<string,boolean>>(), degree=new Map<string,number>();
+  const pools=new Map<string,{required:number;standby:number}>();
+  for (const {system_id:client,depends_on:server,role='unspecified',pool} of edges) {
     if(!client||!server||client===server)return;
-    const set=parents.get(client)??new Set<string>();
-    if(set.has(server))return;
-    set.add(server);parents.set(client,set);
+    const links=parents.get(client)??new Map<string,boolean>();
+    if(links.has(server))return;
+    if(pool!=null) {
+      if(typeof pool!=='string'||!/^[a-z0-9][a-z0-9_-]{0,31}$/.test(pool)||
+         (role!=='required'&&role!=='standby'))return;
+      const key=JSON.stringify([client,pool]);
+      const counts=pools.get(key)??{required:0,standby:0};
+      counts[role]++;
+      pools.set(key,counts);
+    } else if(role!=='unspecified'&&role!=='required'&&role!=='optional')return;
+    // A failed call to one member cannot establish that fallback failed.
+    links.set(server,pool==null&&role!=='optional');
+    parents.set(client,links);
     if(!degree.has(client))degree.set(client,0);
     degree.set(server,(degree.get(server)??0)+1);
   }
+  for(const {required,standby} of pools.values())if(required!==1||!standby)return;
   const queue=[...degree.keys()].filter(k=>!degree.get(k));
-  for(const client of queue)for(const server of parents.get(client)??[]) {
+  for(const client of queue)for(const server of parents.get(client)?.keys()??[]) {
     const n=degree.get(server)!-1; degree.set(server,n);
     if(!n)queue.push(server);
   }
@@ -69,7 +86,7 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
   const parents=dependencies(edges);
   if(!parents?.size)return [];
   const byId=new Map<string,CauseRow>(), usage=new Map<string,number>();
-  const actions=new Map<string,CauseIncident[]>(), claimed=new Set<string>();
+  const actions=new Map<string,CauseIncident[]>(),claimed=new Set<string>(),ambiguous=new Set<string>();
   const local=new Set<string>(),ids=new Map<string,CauseIncident>();
   for(const i of incidents) {
     if(!i.id || ids.has(i.id))return [];
@@ -80,7 +97,9 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
       list.push(i);actions.set(i.system_id,list);
     }
     for(const ref of i.evidence) {
-      if(claimed.has(ref))return [];
+      // Shared ownership disqualifies these witnesses only. Two unrelated
+      // incidents may legitimately cite the same log line on different axes.
+      if(claimed.has(ref))ambiguous.add(ref);
       claimed.add(ref);
     }
   }
@@ -137,7 +156,7 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
     const found:CauseRow[]=[], traces=new Set<string>(), spans=new Set<string>();
     for(const id of i.evidence) {
       const e=byId.get(id);
-      if(!e||e.system_id!==i.system_id||!e.log_source_id||e.blocked||!validScore(e)||
+      if(!e||ambiguous.has(id)||e.system_id!==i.system_id||!e.log_source_id||e.blocked||!validScore(e)||
          !named(e.program)||!(named(e.host)||named(e.source_ip))||
          [e.service,e.host,e.source_ip].some(v=>v&&unusable.test(v))||
          (found.length && scope(e)!==scope(found[0])))return;
@@ -158,7 +177,7 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
   for(const [system,list] of actions) {
     const i=list[0];
     if(list.length!==1||!ROOT_KINDS.has(i.kind)||i.data?.strong!==true||i.parent_id||
-       [...parents.get(system)??[]].some(p=>actions.has(p)))continue;
+       [...parents.get(system)?.keys()??[]].some(p=>actions.has(p)))continue;
     const found=witnesses(i);
     if(!found)continue;
     const traces=new Map<string,Pair>();
@@ -178,8 +197,11 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
   const clients=new Map<string,Set<string>>();
   for(const i of incidents) {
     if(i.level!=='review'||i.kind!=='check'||i.data?.strong!==false||actions.has(i.system_id))continue;
-    const upstream=[...parents.get(i.system_id)??[]].filter(p=>actions.has(p));
-    const root=upstream.length===1&&roots.get(upstream[0]);
+    const providers=parents.get(i.system_id);
+    if(!providers)continue;
+    const upstream=[...providers.keys()].filter(p=>actions.has(p));
+    if(upstream.length!==1||!providers.get(upstream[0]))continue;
+    const root=roots.get(upstream[0]);
     if(!root||(i.parent_id&&i.parent_id!==root.incident.id))continue;
     const found=witnesses(i);
     if(!found)continue;
@@ -242,7 +264,9 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
     const providers=parents.get(i.system_id);
     if(providers?.size!==1||i.level!=='review'||i.kind!=='availability'||i.parent_id||
        i.data?.strong!==false||actions.has(i.system_id))continue;
-    const root=namedRoots.get([...providers][0]);
+    const [upstream]=providers.keys();
+    if(!providers.get(upstream))continue;
+    const root=namedRoots.get(upstream);
     const target=root?.incident.resource;
     if(!root||!target||i.resource!==target||returned(i.system_id,target,root.first)||
        time(i.first_seen)<=root.first||time(i.last_seen)>=root.last||time(i.last_seen)-time(i.first_seen)<15000)continue;

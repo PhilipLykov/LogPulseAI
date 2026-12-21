@@ -6,6 +6,9 @@ import { PGlite } from '@electric-sql/pglite';
 import { closeDb, getDb } from '../../db/index.js';
 import { up, down } from '../../db/migrations/042_attention.js';
 import { invalidateRoleCache } from '../../middleware/permissions.js';
+import {historyKey} from './topologyHistory.js';
+import {persist} from './windows.js';
+import {reduceWindow,type Fact} from './incidents.js';
 import { attentionRoutes } from './routes.js';
 import { registerNormalBehaviorRoutes } from '../normalBehavior/routes.js';
 
@@ -386,6 +389,144 @@ test('incident ownership, policies and dependency graph through the authenticate
     await db('events').whereIn('id',appLogs).update({scored_at:null});
     await empty();
     assert.deepEqual(await get(),before);
+  });
+
+  await t.test('service map, explicit roles and a human verdict on current evidence only',async()=>{
+    const client=randomUUID(),provider=randomUUID(),reserve=randomUUID();
+    await db.raw("ALTER TABLE monitored_systems ADD COLUMN name text DEFAULT 'Existing'");
+    await db('monitored_systems').insert([{id:client,name:'Orders'},{id:provider,name:'Store'},{id:reserve,name:'Mirror'}]);
+    const map=async(who='reader')=>api('GET','/topology',undefined,who);
+    const read=async()=>{
+      const r=await map();
+      assert.equal(r.statusCode,200,r.payload);
+      assert.equal(r.headers['cache-control'],'private, no-store');
+      assert.doesNotMatch(r.payload,/private sample|internal_q|stock_lookup|operator_cause|private-worker/);
+      return r.json();
+    };
+    const setRoles=(expected_version:string,providers:unknown[],who='owner')=>
+      api('PUT','/topology/roles',{expected_version,system_id:client,providers},who);
+    const confirm=(v:{id:string;token:string},confirmed:boolean,who='owner')=>
+      api('POST','/topology/confirmation',{id:v.id,token:v.token,confirmed},who);
+    const edgeA=edge(client,provider),edgeB=edge(client,reserve);
+    const setEdges=async(dependencies:typeof edges)=>{
+      const cfg=await get();
+      return put({expected_version:cfg.version,policies:cfg.policies,dependencies});
+    };
+    const requestA=(role:string,pool:string|null=null)=>({depends_on:provider,role,pool});
+    const requestB=(role:string,pool:string|null=null)=>({depends_on:reserve,role,pool});
+    const pair=[requestA('required','cache'),requestB('standby','cache')];
+    assert.equal((await map('dashboard')).statusCode,403);
+    assert.equal((await setEdges([edgeA])).statusCode,200);
+    const recorded=await read();
+    assert.equal(recorded.status,'ready');
+    assert.equal(recorded.edges[0].role,'unspecified');
+    assert.equal(recorded.edges[0].history.checks30,0);
+    const version=recorded.version;
+    assert.equal((await setRoles(version,[requestA('optional')],'operator')).statusCode,403);
+    for(const invalid of [[],[requestA('other')],[requestA('required','invalid title')],
+      [requestA('standby')],[requestA('required','solo')],[requestA('optional','pool')],
+      [requestA('standby','aa')],[requestA('required'),requestA('required')],
+      [requestA('required','p'),requestB('required','p')],[{...requestA('required'),enabled:true}]]){
+      assert.equal((await setRoles(version,invalid)).statusCode,400);
+    }
+    assert.equal((await setRoles(version,pair)).statusCode,409);
+    const upstream=randomUUID(),source=randomUUID();
+    const root:Fact[]=[],impact:Fact[]=[];
+    const base=Date.now()-210_000;
+    for(const i of [0,1]){
+      const trace_id=randomUUID().replaceAll('-','');
+      for(const server of [true,false]){
+        const timestamp=new Date(base+5000*i+(server?0:350));
+        const row={id:randomUUID(),timestamp,system_id:server?provider:client,log_source_id:server?upstream:source,
+          host:server?'store':'order',program:server?'private-worker':'order-api',
+          message:server?'ERROR: backend internal_q unavailable: no healthy endpoints':
+            '{"operation":"stock_lookup","target":"internal_q","outcome":"failed"}'};
+        await db('events').insert({...row,scored_at:timestamp,received_at:timestamp,acknowledged_at:null,
+          trace_id,span_id:randomUUID().replaceAll('-','').slice(0,16)});
+        const score=server?.93:.70;
+        await db('event_scores').insert({event_id:row.id,score_type:'event',criterion_id:6,score});
+        (server?root:impact).push({...row,axis:6,score});
+      }
+    }
+    const cards=[root,impact].flatMap(rows=>reduceWindow([],rows,randomUUID(),Date.now()));
+    await persist(db,cards);
+    const current=await read();
+    assert.equal(current.incidents.length,1);
+    const cause=current.incidents[0];
+    assert.equal(cause.confirmed,false);
+    assert.equal(cause.cause_system_id,provider);
+    assert.deepEqual(cause.affected,[client]);
+    assert.equal((await confirm(cause,true,'operator')).statusCode,403);
+    assert.equal((await confirm(cause,true)).statusCode,200);
+    assert.equal((await confirm(cause,true)).statusCode,409);
+    const approved=(await read()).incidents[0];
+    assert.equal(approved.confirmed,true);
+    const board=await api('GET','/incidents',undefined,'reader');
+    assert.equal(board.json().groups[0].confirmed,true);
+    assert.doesNotMatch(JSON.stringify(board.json().groups),/operator_cause|proof|token/);
+    assert.equal((await confirm(approved,false)).statusCode,200);
+    assert.equal((await read()).incidents[0].confirmed,false);
+    assert.equal((await confirm(cause,true)).statusCode,409);
+    assert.equal((await confirm((await read()).incidents[0],true)).statusCode,200);
+    // The same incident and timestamps with a replaced event ID needs a new verdict.
+    const prev=impact[1].id,next=randomUUID();
+    await db('events').where({id:prev}).update({id:next});
+    await db('event_scores').where({event_id:prev}).update({event_id:next});
+    await db('attention_incidents').where({id:cards[1].id}).update({evidence:JSON.stringify([impact[0].id,next])});
+    const fresh=(await read()).incidents[0];
+    assert.equal(fresh.id,approved.id);
+    assert.equal(fresh.confirmed,false);
+    assert.equal((await confirm(approved,false)).statusCode,409);
+    const old=await get();
+    assert.equal((await setRoles(version,[requestA('optional')])).statusCode,200);
+    assert.equal((await put({expected_version:old.version,policies:old.policies,dependencies:[]})).statusCode,409);
+    assert.equal((await confirm(fresh,true)).statusCode,409);
+    assert.deepEqual((await read()).incidents,[]);
+    assert.equal((await setRoles(version,[requestA('required')])).statusCode,409);
+    assert.equal((await setRoles((await read()).version,[requestA('required')])).statusCode,200);
+    assert.equal((await read()).incidents.length,1);
+    assert.equal((await setEdges([edgeA,edgeB])).statusCode,200);
+    assert.equal((await setRoles((await read()).version,pair)).statusCode,200);
+    const fallback=await read();
+    assert.deepEqual(fallback.incidents,[]);
+    assert.ok(fallback.edges.every((e:{pool:string})=>e.pool==='cache'));
+    assert.equal((await db('attention_incidents').whereIn('id',cards.map(c=>c.id)).where({state:'open'})).length,2);
+    assert.equal((await db('events').whereIn('system_id',[client,provider]).whereNotNull('acknowledged_at')).length,0);
+    assert.equal((await db('audit_log').where({action:'topology_roles_update'})).length,3);
+    assert.equal((await db('audit_log').where({action:'topology_cause_confirm'})).length,2);
+    assert.equal((await db('audit_log').where({action:'topology_cause_retract'})).length,1);
+    // Loss of the standby is not a declaration that the primary is
+    // essential. A different client's broken route cannot veto this one.
+    assert.equal((await setEdges([edgeA])).statusCode,200);
+    const broken=await read();
+    assert.equal(broken.edges[0].review_roles,true);
+    assert.deepEqual(broken.incidents,[]);
+    assert.equal((await setRoles(broken.version,[requestA('required')])).statusCode,200);
+    const other=randomUUID(),nextHop=randomUUID();
+    await db('monitored_systems').insert([{id:other},{id:nextHop}]);
+    assert.equal((await setEdges([edgeA,edge(other,nextHop)])).statusCode,200);
+    await db('app_config').insert({key:'topology:role:'+other+':'+nextHop,value:JSON.stringify({pool:'gone',role:'standby'})});
+    const isolated=await read();
+    assert.equal(isolated.status,'ready');
+    assert.equal(isolated.incidents.length,1);
+    assert.deepEqual(isolated.edges.filter((e:{review_roles?:boolean})=>e.review_roles)
+      .map((e:{system_id:string})=>e.system_id),[other]);
+    // A cascade bypasses the dependency editor. A decision on the old
+    // graph must still fail, while the independent incident stays visible.
+    await db('monitored_systems').where({id:nextHop}).delete();
+    const cascaded=await read();
+    assert.equal(cascaded.edges.length,1);
+    assert.notEqual(cascaded.incidents[0].token,isolated.incidents[0].token);
+    assert.equal((await confirm(isolated.incidents[0],true)).statusCode,409);
+    const key=historyKey(client,provider);
+    await db('app_config').insert({key,value:JSON.stringify({example:1})});
+    assert.equal((await setEdges([])).statusCode,200);
+    assert.equal(await db('app_config').where({key}).first(),undefined);
+    assert.equal((await setEdges([edgeA])).statusCode,200);
+    assert.equal((await read()).edges[0].role,'unspecified');
+    assert.equal((await setRoles(version,[requestA('optional')])).statusCode,409);
+    assert.equal((await setEdges([])).statusCode,200);
+    await db('monitored_systems').whereIn('id',[client,provider,reserve,other,nextHop]).del();
   });
 
   await t.test('window idempotence, system deletion, rollback and legacy updated_at compatibility', async () => {

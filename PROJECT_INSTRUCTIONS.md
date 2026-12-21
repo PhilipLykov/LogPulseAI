@@ -178,3 +178,4 @@ The owner requested that mistakes from the review become project rules. Follow t
 - Treat two observations of one operation separately from evidence of a provider failure affecting its clients. Preserve ambiguity when the cause is unknown.
 - Show one expandable group only with unambiguous evidence. Test a third candidate, unrelated high signals, late events, ACK and competing explanations. Never propagate closure or notification suppression through a proposed relationship.
 - Follow the [cross-system verification procedure](docs/cross-system-incidents.md) before changing thresholds.
+- Keep [service roles and operator confirmations](docs/service-map.md) scoped to the affected client and current evidence. Never infer that a standby failed from silence. Test stale decisions, incomplete coverage and an unrelated broken route.

@@ -71,14 +71,18 @@ function specific(selector:Source['selector']){
     return typeof s==='string'&&/^\^?[a-z0-9][a-z0-9_-]{1,}/i.test(s);
   });
 }
-async function explore(t:Knex,result:Review,systems:string[]){
+type HistoryScope={providers:Set<string>;blocked:Set<string>;specificIds:Set<string>};
+async function explore(t:Knex,result:Review,systems:string[],history?:HistoryScope){
   const {system_id:id,from}=result;
   const until=iso(Date.parse(result.as_of)-delay);
   const edges:Edge[]=await t('system_dependencies').select('system_id','depends_on').limit(5001);
   const sources:Source[]=await t('log_sources').select('id','system_id','selector','updated_at').limit(5001);
   if(edges.length>5000||sources.length>5000)return false;
-  const eligible=eligibleProviders(id,systems,edges);
+  const eligible=history
+    ?new Set(edges.filter(e=>e.system_id===id&&history.providers.has(e.depends_on)).map(e=>e.depends_on))
+    :eligibleProviders(id,systems,edges);
   const specificIds=new Set(sources.filter(s=>specific(s.selector)).map(s=>s.id));
+  if(history)history.specificIds=specificIds;
   if(!eligible.size||!sources.some(s=>s.system_id===id&&specificIds.has(s.id)))return true;
   const rows=await assess(t,`SELECT ${columns} FROM events e
     WHERE e.timestamp>=? AND e.timestamp<? AND (e.trace_id IS NOT NULL OR e.span_id IS NOT NULL
@@ -87,6 +91,7 @@ async function explore(t:Knex,result:Review,systems:string[]){
      strpos(e.message,'"request_id"')>0 OR strpos(e.message,'"requestId"')>0)))`,[from,until]);
   if(!rows)return false;
   for(const row of rows)if(!specificIds.has(row.log_source_id))row.blocked=true;
+  if(history)for(const row of rows)if(row.blocked)history.blocked.add(row.system_id);
   const proposals=dependencySignals(id,rows,eligible);
   const app=hostCandidate(sources,id);
   if(!app&&!proposals.length)return true;
@@ -117,9 +122,46 @@ async function explore(t:Knex,result:Review,systems:string[]){
       ORDER BY e.log_source_id,e.program,floor(extract(epoch FROM e.timestamp)/120),e.timestamp,e.id)`,
     [id,from,until,plan.owner,from,until,plan.vm,plan.os,[...plan.base,...plan.runtime].map(s=>s.program!)]);
   if(!witnesses)return false;
+  if(history)for(const row of witnesses)if(row.blocked)history.blocked.add(row.system_id);
   const host=hostingHint(plan,witnesses);
   if(host)result.suggestions.push(host);
   return true;
+}
+
+// Historical scans re-use the discovery predicates, but only test saved
+// direct links. Never infer a link or count a missing log stream as absence.
+// For a possible negative, inspect one deterministic receipt per quarter-hour
+// on BOTH systems. Excluded rows cannot be replaced with convenient examples.
+export async function savedEvidence(t:Knex,id:string,providers:string[],until:number){
+  const result:Review={system_id:id,as_of:iso(until+delay),from:iso(until-lookback),
+    status:'ready',suggestions:[],shared:[]};
+  const scope:HistoryScope={providers:new Set(providers),blocked:new Set(),specificIds:new Set()};
+  if(!await explore(t,result,[],scope))return;
+  const positive=new Map(result.suggestions.map(h=>[h.depends_on,h]));
+  const pending=providers.filter(p=>!positive.has(p));
+  const active=new Set<string>(),continuous=new Set<string>();
+  if(pending.length){
+    const sample=await assess(t,`SELECT ${columns}
+      FROM unnest(?::uuid[]) AS s(owner)
+      CROSS JOIN generate_series(0,7) AS i(bucket)
+      CROSS JOIN LATERAL (
+        SELECT * FROM events
+        WHERE system_id=s.owner
+          AND timestamp>=?::timestamptz+i.bucket*interval '15 minutes'
+          AND timestamp<?::timestamptz+(i.bucket+1)*interval '15 minutes'
+        ORDER BY timestamp,id LIMIT 1
+      ) e`,[[id,...pending],result.from,result.from]);
+    if(!sample)return;
+    const counts=new Map<string,number>();
+    for(const row of sample){
+      if(row.blocked||!scope.specificIds.has(row.log_source_id))continue;
+      active.add(row.system_id);
+      const count=(counts.get(row.system_id)??0)+1;
+      counts.set(row.system_id,count);
+      if(count===8&&!scope.blocked.has(row.system_id))continuous.add(row.system_id);
+    }
+  }
+  return {positive,active,continuous};
 }
 
 // Isolated from scheduling and the notification path. The optional read

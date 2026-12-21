@@ -67,3 +67,7 @@ GET /api/attention/incidents retains the original incidents array. Operators wit
 The server reads one repeatable, read-only PostgreSQL snapshot. The optional lookup runs in a savepoint with a 1.2 second statement timeout and a 150 ms lock timeout. It reads a bounded candidate set from all relevant sources. Evidence hidden by an ACK, a normal-behavior rule, an independent high score on another axis, stale delivery or missing scoring cannot support a link. Limits include 4,096 candidate events, 4 MiB of text, 4,096 bytes per candidate, 512 window anchors, 2,000 visible incident records and 5,000 dependency edges. On incomplete or unavailable input the operator can still work with individual cards. No schema migration, extra model request or vector lookup is required.
 
 Run the backend tests and the dashboard attention, incident-groups and score-impact browser checks after building with a same-origin API. Include real read-only replay, a third observer, one mismatched timestamp, a conflicting outcome, masks, role checks and a failed evidence query. Keep delivery off during comparisons.
+
+## Operator decisions
+
+Use the [service map](service-map.md) to distinguish standalone required routes from optional providers and fallback pools. The map identifies which clients need role review after a route disappears. A probable cause and an operator confirmation are separate states. Neither changes any underlying incident's lifecycle.

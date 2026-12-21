@@ -316,6 +316,16 @@ export async function registerSystemRoutes(app: FastifyInstance): Promise<void> 
         }
         // Delete the system itself
         await trx('monitored_systems').where({ id }).del();
+        // The graph FK cascade must finish before clearing both directions
+        // of its compact metadata. Avoid leaving evidence on a later link.
+        if ((await trx.raw("SELECT to_regclass('public.app_config') AS name")).rows[0]?.name) {
+          const ownerId=id.toLowerCase();
+          await trx('app_config').where(function(){
+            for(const prefix of ['topology:history:', 'topology:role:']){
+              this.orWhere('key','like',prefix+ownerId+':%').orWhere('key','like',prefix+'%:'+ownerId);
+            }
+          }).del();
+        }
         return owner;
       }).catch(err => {
         if (err instanceof AmbiguousEventOwner) return err;

@@ -1,3 +1,4 @@
+import {configuredEdges,decisionFor,type Assignment} from './topologyRoles.js';
 import type {Knex} from 'knex';
 import {v5 as uuid} from 'uuid';
 import {causeProofs, type CauseIncident} from './causeProof.js';
@@ -5,10 +6,10 @@ import {mirrorProofs, type MirrorRow} from './mirrorProof.js';
 import {NORMAL_MATCH_SQL} from '../pipeline/normalBehavior.js';
 import {VERIFIED_ASSESSMENT_SQL} from '../pipeline/normalSkip.js';
 
-type Edge={system_id:string;depends_on:string};
+type Edge={system_id:string;depends_on:string}&Partial<Assignment>;
 type Owner={system_id:string;incident_ids:string[];evidence:string[];role:'cause'|'affected'|'observer'};
 export type IncidentGroup={
-  id:string;basis:'mirror'|'dependency';http_status?:number;cause_system_id:string|null;
+  id:string;basis:'mirror'|'dependency';confirmed?:boolean;http_status?:number;cause_system_id:string|null;
   first_seen:string;last_seen:string;observations:number;reason:string;systems:Owner[];
 };
 export type Projection={groups:IncidentGroup[];correlation_status:'ready'|'partial'|'unavailable'};
@@ -94,7 +95,8 @@ export function projectGroups(incidents:CauseIncident[],rows:MirrorRow[],edges:E
 // Caller provides a common snapshot with the incident board. Wait for
 // normal ingestion skew before comparing two complete observation sets.
 // Include new arrivals through the snapshot when checking causal context.
-export async function loadProjection(t:Knex,incidents:CauseIncident[],at:Date):Promise<Projection>{
+export async function loadProjection(t:Knex,incidents:CauseIncident[],at:Date,
+                                     graph?:Awaited<ReturnType<typeof configuredEdges>>):Promise<Projection>{
   const now=+at,cutoff=Math.floor(now/30_000)*30_000-90_000;
   const start=iso(cutoff-600_000);
   const closed=incidents.filter(i=>i.state==='resolved');
@@ -102,8 +104,12 @@ export async function loadProjection(t:Knex,incidents:CauseIncident[],at:Date):P
   // The history display cap must never resurrect an operator decision.
   if(incidents.length>2000 || closed.length>=100 && closed.every(i=>+new Date(i.last_seen)>=Date.parse(start)))return empty('partial');
   const open=incidents.filter(i=>i.state==='open'&&i.level!=='history'&&+new Date(i.last_seen)>=Date.parse(start));
-  const edges:Edge[]=await t('system_dependencies').select('system_id','depends_on').limit(5001);
-  if(edges.length>5000)return empty('partial');
+  const {edges:configured,revision,invalid}=graph??await configuredEdges(t);
+  // Deleting a standby may leave a broken pool. Preserve its edges as
+  // vetoes (cycles and competing providers), but never treat the surviving
+  // provider as a sole cause. Unrelated clients can still be diagnosed.
+  const edges=invalid.size?configured.map(e=>invalid.has(e.system_id)
+    ?{...e,role:'optional' as const,pool:null}:e):configured;
   const causeSystems=new Set<string>();
   const seen=new Set(open.map(i=>i.system_id));
   for(const e of edges)if(seen.has(e.system_id)&&seen.has(e.depends_on)){
@@ -164,5 +170,11 @@ export async function loadProjection(t:Knex,incidents:CauseIncident[],at:Date):P
   if(rows.some((r:MirrorRow)=>!r.id))return empty('partial');
   if(new Set(rows.map((r:MirrorRow)=>r.id)).size!==rows.length)return empty('partial');
   const groups=projectGroups(incidents,rows,edges,anchors,cutoff);
+  const index=new Map(incidents.map(i=>[i.id,i]));
+  for(const g of groups)if(g.basis==='dependency'){
+    const owner=g.systems.find(m=>m.role==='cause');
+    const root=owner&&index.get(owner.incident_ids[0]);
+    if(root&&decisionFor(g,revision,root.data).confirmed)g.confirmed=true;
+  }
   return {groups,correlation_status:'ready'};
 }

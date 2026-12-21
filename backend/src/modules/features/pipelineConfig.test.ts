@@ -92,7 +92,7 @@ test('pipeline settings through the authenticated API', async t => {
 
   await t.test('general settings omit the provider key and reject direct changes to managed fields', async () => {
     await db('app_config').insert({key:'openai_api_key',value:JSON.stringify('synthetic-test-value')});
-    const internal = ['analysis_modules:example','custom_modules:example','ack-recalc:example','ack-refresh:*','ack-revision:example','alert-followup:example','normal_skip_format'];
+    const internal = ['topology:revision','topology:role:a:b','topology:history:a:b','analysis_modules:example','custom_modules:example','ack-recalc:example','ack-refresh:*','ack-revision:example','alert-followup:example','normal_skip_format'];
     for (const key of internal) await db('app_config').insert({key, value:1});
     const url = '/api/v1/config';
     const res = await app.inject({...req, url, method:'GET'});

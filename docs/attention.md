@@ -77,6 +77,9 @@ Migration 042 adds the policy projection, policies, directed relationships, proc
 | GET /api/attention/dependency-suggestions | Read recent candidate links for one system and references to the evidence on each side. |
 | GET and PUT /api/attention/config | Read versioned rules and dependencies. Send both lists with expected_version when updating. |
 | GET /api/attention/incidents | Read incident cards with dashboard and event access. |
+| GET /api/attention/topology | Inspect the [service map](service-map.md), roles, 7 and 30 day history and cause decisions. |
+| PUT /api/attention/topology/roles | Save the versioned provider roles for one client. |
+| POST /api/attention/topology/confirmation | Confirm or withdraw a cause on the current proof. |
 | POST /api/attention/incidents/{id}/ack | Acknowledge using the exact updated_at value as expected_version. |
 | POST /api/attention/incidents/{id}/resolve | Close an acknowledged incident using its latest version. |
 

@@ -17,6 +17,7 @@ test('one snapshot for review groups, evidence exclusions and directed impact',a
   db.client.destroyRawConnection=async()=>{};
   t.after(async()=>{await closeDb();await pg.close()});
   await pg.exec(`
+    CREATE TABLE app_config(key text primary key, value jsonb not null);
     CREATE TABLE monitored_systems(id uuid primary key, event_source text default 'postgresql');
     CREATE TABLE normal_behavior_templates(id uuid primary key,system_id uuid,enabled bool,pattern_regex text,host_pattern text,program_pattern text);
     CREATE TABLE windows(id uuid primary key, system_id uuid, from_ts timestamptz, to_ts timestamptz, trigger text default 'time');

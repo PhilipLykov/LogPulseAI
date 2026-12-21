@@ -2587,6 +2587,85 @@ export interface Incident {
 
 const attentionBase = '/api/attention';
 
+export type ProviderRole = 'unspecified' | 'required' | 'optional' | 'standby';
+export type RoleSetting = { depends_on: string; role: ProviderRole; pool: string | null };
+export interface ProviderLink extends RoleSetting {
+  system_id: string;
+  review_roles?: boolean;
+  history: {
+    days7: number; days30: number; checks7: number; checks30: number;
+    observed7: number; observed30: number; last_seen: string | null;
+    basis: 'host' | 'target' | 'trace' | null; review: boolean;
+  };
+}
+export interface TopologyIncident {
+  id: string; cause_system_id: string; affected: string[]; observations: number;
+  first_seen: string; last_seen: string; confirmed: boolean; token: string;
+}
+export interface Topology {
+  version: string; as_of: string; status: 'ready' | 'partial';
+  systems: { id: string; name: string }[];
+  edges: ProviderLink[];
+  incidents: TopologyIncident[];
+}
+export type TopologyWrite =
+  | { expected_version: string; system_id: string; providers: RoleSetting[] }
+  | { id: string; token: string; confirmed: boolean };
+
+const topologyBase = attentionBase + '/topology';
+export const poolName = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+
+function verifiedTopology(data: Topology) {
+  const id = (v: string) => typeof v === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(v);
+  const digest = (v: string) => typeof v === 'string' && /^[a-f0-9]{64}$/.test(v);
+  const time = (v: string) => typeof v === 'string' ? Date.parse(v) : NaN;
+  const count = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  const invalid = () => new Error('Invalid service map.');
+  if (!data || !digest(data.version) || !Number.isFinite(time(data.as_of)) ||
+      !['ready','partial'].includes(data.status) || !Array.isArray(data.systems) ||
+      !Array.isArray(data.edges) || !Array.isArray(data.incidents)) throw invalid();
+  const systems = new Set<string>(), edges = new Set<string>(), incidents = new Set<string>();
+  for (const s of data.systems) {
+    if (!s || !id(s.id) || systems.has(s.id) || typeof s.name !== 'string' || !s.name.trim()) throw invalid();
+    systems.add(s.id);
+  }
+  for (const e of data.edges) {
+    const h = e?.history;
+    if (!h || (e.review_roles !== undefined && typeof e.review_roles !== 'boolean') ||
+        !systems.has(e.system_id) || !systems.has(e.depends_on) || e.system_id === e.depends_on ||
+        edges.has(e.system_id+'/'+e.depends_on) || !['unspecified','required','optional','standby'].includes(e.role) ||
+        (e.pool !== null && (typeof e.pool !== 'string' || (data.status === 'ready' && !poolName.test(e.pool)))) ||
+        ![h.days7,h.days30,h.checks7,h.checks30,h.observed7,h.observed30].every(count) ||
+        h.days7 > 7 || h.days30 > 30 || h.checks7 > 84 || h.checks30 > 360 ||
+        h.days7 > h.days30 || h.observed7 > h.observed30 || h.checks7 > h.checks30 ||
+        h.observed7 > h.checks7 || h.observed30 > h.checks30 || h.days7 > h.observed7 || h.days30 > h.observed30 ||
+        (h.last_seen !== null && !Number.isFinite(time(h.last_seen))) ||
+        (h.basis !== null && !['trace','target','host'].includes(h.basis)) || typeof h.review !== 'boolean') throw invalid();
+    edges.add(e.system_id+'/'+e.depends_on);
+  }
+  for (const i of data.incidents) {
+    if (!i || !id(i.id) || incidents.has(i.id) || !systems.has(i.cause_system_id) ||
+        !digest(i.token) || typeof i.confirmed !== 'boolean' || !count(i.observations) || !i.observations ||
+        !(time(i.first_seen) <= time(i.last_seen)) || !Array.isArray(i.affected) || !i.affected.length ||
+        new Set(i.affected).size !== i.affected.length ||
+        i.affected.some(s => !systems.has(s) || !edges.has(s+'/'+i.cause_system_id))) throw invalid();
+    incidents.add(i.id);
+  }
+  return data;
+}
+
+export async function fetchTopology(signal: AbortSignal) {
+  return verifiedTopology(await apiFetch<Topology>(topologyBase, { signal, cache: 'no-store' }));
+}
+export async function changeTopology(change: TopologyWrite) {
+  const roles = 'providers' in change;
+  const saved = await apiFetch<{ok: boolean}>(topologyBase + (roles ? '/roles' : '/confirmation'), {
+    method: roles ? 'PUT' : 'POST', body: JSON.stringify(change),
+  });
+  if (saved?.ok !== true) throw new Error('Save not confirmed.');
+}
+
+
 export type AnalysisModuleAction = 'enable' | 'dismiss' | 'reset';
 export interface AnalysisModule {
   id: string;
@@ -2773,6 +2852,7 @@ export interface IncidentMember {
 }
 
 export interface IncidentGroup {
+  confirmed?: boolean;
   id: string;
   http_status?: number;
   basis: 'mirror' | 'dependency';

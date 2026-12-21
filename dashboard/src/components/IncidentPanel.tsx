@@ -5,6 +5,7 @@ import {
   type DashboardSystem, type EventDetail, type Incident, type IncidentFeed,
 } from '../api';
 import { incidentGroups, type Combined } from './incidentGroups';
+import { ServiceMap } from './ServiceMap';
 
 interface Props {
   systems: DashboardSystem[];
@@ -14,6 +15,8 @@ interface Props {
   sessionCurrent: () => boolean;
   canAcknowledge: boolean;
   canReadEvents: boolean;
+  canViewMap: boolean;
+  canManageMap: boolean;
 }
 
 const labels = { action: 'Needs action', review: 'Review', history: 'History' };
@@ -88,7 +91,8 @@ function Evidence({ row, sessionCurrent, onAuthError, kind = 'events' }: Pick<Pr
   </div>;
 }
 
-export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canReadEvents, onAuthError, sessionCurrent }: Props) {
+export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canReadEvents, canViewMap, canManageMap, onAuthError, sessionCurrent }: Props) {
+  const [showMap, setShowMap] = useState(false);
   const [feed, setFeed] = useState<IncidentFeed>();
   const [selected, setSelected] = useState<Level>();
   const [expanded, setExpanded] = useState<string>();
@@ -221,6 +225,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
   function combined(group: Combined) {
     const show = expanded === group.id;
     const { cause } = group;
+    const causeLabel = group.confirmed === true ? 'Confirmed cause' : 'Probable cause';
     const others = group.systems.filter(s => s.role !== 'cause').map(s => names.get(s.system_id)!.name);
     const hasRows = group.systems.some(s => s.incident_ids.length);
     return <article key={group.id} data-level={group.level} className="attention-item attention-combined">
@@ -228,7 +233,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
         onClick={() => setExpanded(show ? undefined : group.id)}>
         <span className="attention-system">{group.systems.length} systems</span>
         <span className="attention-title">
-          {cause ? <>Probable cause · {names.get(cause.system_id)!.name} · {cause.title}
+          {cause ? <>{causeLabel} · {names.get(cause.system_id)!.name} · {cause.title}
             {cause.resource && ' · '+cause.resource}</> :
             <>{group.http_status && 'HTTP '+group.http_status+' · '}Shared observations · Cause unknown</>}
           <small>{cause ? 'Affected' : 'Observed by'} · {others.join(', ')}</small>
@@ -248,7 +253,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
           const included = new Set(members.flatMap(row => row.evidence));
           const extra = member.evidence.filter(id => !included.has(id));
           const calls = member.role === 'affected' && extra.length > 0;
-          const role = member.role==='cause' ? 'Probable cause' : member.role==='affected' ? 'Affected' : 'Observer';
+          const role = member.role==='cause' ? causeLabel : member.role==='affected' ? 'Affected' : 'Observer';
           return <section key={system.id} className="attention-member" aria-label={role+' · '+system.name}>
             <div className="attention-tools">
               <strong><small>{role}</small>{system.name}</strong>
@@ -269,7 +274,19 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
 
   return <section className="attention-panel" aria-label="Incidents">
     <div className="attention-head">
-      <h2>Incidents</h2>
+      <div className="attention-tools">
+        <h2>Incidents</h2>
+        {canViewMap && <button type="button" className="btn btn-sm btn-outline service-map-launch"
+          aria-haspopup="dialog" onClick={() => setShowMap(true)}>
+          <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.5" aria-hidden="true">
+            <rect x="7" y="1" width="6" height="5" rx="1" />
+            <path d="M10 6v4M4 14v-4h12v4" />
+            <rect x="1" y="14" width="6" height="5" rx="1" /><rect x="13" y="14" width="6" height="5" rx="1" />
+          </svg> Service map
+        </button>}
+      </div>
+      {canViewMap && showMap && <ServiceMap canManage={canManageMap} sessionCurrent={sessionCurrent}
+        onAuthError={onAuthError} onChange={() => setRetry(n => n + 1)} close={() => setShowMap(false)} />}
       <div role="group" aria-label="Filter incidents" className="attention-filters">
         {(['action','review','history'] as const).map(group =>
           <button key={group} type="button" data-level={group} aria-pressed={current === group}

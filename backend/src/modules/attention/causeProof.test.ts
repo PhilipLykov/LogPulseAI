@@ -207,3 +207,81 @@ test('untraced dependencies fail closed under alternative explanations, retries 
     const s=untraced();change(s);assert.deepEqual(s.run(),[],reason);
   }
 });
+
+test('only a stand-alone required or legacy edge can support either attribution method',()=>{
+  for(const {edges,incidents,rows,run} of [sample(),untraced()]){
+    const [edge]=edges;
+    const original=run();
+    assert.equal(original.length,1);
+    const prove=(links:Parameters<typeof causeProofs>[2])=>causeProofs(incidents,rows,links);
+    assert.deepEqual(prove([{...edge,role:'unspecified',pool:null}]),original);
+    assert.deepEqual(prove([{...edge,role:'required'}]),original);
+    assert.deepEqual(prove([{...edge,role:'optional'}]),[]);
+    const other={...edge,depends_on:'other'};
+    const pool='orders-api_2';
+    // The unused alternative can be silent. No proof of exhausted capacity.
+    assert.deepEqual(prove([{...edge,role:'required',pool},{...other,role:'standby',pool}]),[]);
+    assert.deepEqual(prove([{...edge,role:'standby',pool},{...other,role:'required',pool}]),[]);
+    // The same upstream can be a required provider for one client and
+    // an optional or redundant dependency of a different client.
+    assert.deepEqual(prove([
+      {...edge,role:'required'},
+      {...edge,system_id:'observer',role:'optional'},
+      {...edge,system_id:'secondary',role:'required',pool},
+      {...other,system_id:'secondary',role:'standby',pool},
+      {system_id:'secondary',depends_on:'third',role:'standby',pool},
+    ]),original);
+  }
+});
+
+test('incomplete pools and unsupported roles never fall back to legacy attribution',()=>{
+  for(const {edges,incidents,rows} of [sample(),untraced()]){
+    const [edge]=edges;
+    const peer={...edge,depends_on:'other'};
+    const pool='resources';
+    const invalid:unknown[][]=[
+      [edge,{...peer,role:'required',pool:'bad pool'},{...peer,depends_on:'third',role:'standby',pool:'bad pool'}],
+      [edge,{...peer,role:'unknown'}],
+      [{...edge,role:'new-role'}],
+      [{...edge,role:null}],
+      [{...edge,role:'standby'}],
+      [{...edge,role:'required',pool:''}],
+      [{...edge,role:'required',pool:0}],
+      [{...edge,role:'required',pool}],
+      [edge,{...peer,role:'standby',pool}],
+      [{...edge,role:'unspecified',pool},{...peer,role:'standby',pool}],
+      [{...edge,role:'required',pool},{...peer,role:'optional',pool}],
+      [edge,{...peer,role:'required',pool},{...peer,system_id:'another-client',role:'standby',pool}],
+      [edge,{...peer,role:'required',pool},{...peer,depends_on:'third',role:'required',pool},
+        {...peer,depends_on:'fourth',role:'standby',pool}],
+    ];
+    for(const links of invalid)assert.deepEqual(
+      causeProofs(incidents,rows,links as Parameters<typeof causeProofs>[2]),[],JSON.stringify(links));
+  }
+});
+
+test('an optional path still participates in cycle and competing action checks',()=>{
+  const {root,incidents,rows,edges,run}=sample();
+  const primary={...edges[0],role:'required' as const};
+  const optional={...edges[0],depends_on:'other',role:'optional' as const};
+  const links=[primary,optional];
+  assert.deepEqual(causeProofs(incidents,rows,links),run());
+  assert.deepEqual(causeProofs(incidents,rows,[...links,
+    {system_id:'other',depends_on:primary.system_id,role:'required'}]),[]);
+  const second={...root,id:randomUUID(),system_id:'other',evidence:[]};
+  assert.deepEqual(causeProofs([...incidents,second],rows,links),[]);
+  const plain=untraced();
+  assert.deepEqual(causeProofs(plain.incidents,plain.rows,[...plain.edges,
+    {...optional,system_id:plain.edges[0].system_id}]),[]);
+});
+
+test('a disputed witness blocks only the candidate using it, never independent systems',()=>{
+  const {incidents,run,root}=sample();
+  const expected=run();
+  assert.equal(expected.length,1);
+  for(const id of ['independent-1','independent-2'])
+    incidents.push({...root,id,system_id:'other',evidence:['same-observation']});
+  assert.deepEqual(run(),expected);
+  incidents.at(-1)!.evidence=[root.evidence[0]];
+  assert.deepEqual(run(),[]);
+});
