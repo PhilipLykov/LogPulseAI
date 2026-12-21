@@ -1,5 +1,7 @@
 import {bumpEpoch,epoch,parseConfirmation,parseRoleEdit,roleKey} from './topologyRoles.js';
 import {observedHost} from './incidents.js';
+import { maskedReturns } from './maskedReturns.js';
+import { repeatedActions } from './repeatedActions.js';
 import {historyKey} from './topologyHistory.js';
 import {decideCause,topologyView,updateRoles} from './topology.js';
 import {dependencyReview} from './dependencyReview.js';
@@ -233,7 +235,18 @@ export async function incidentBoard(db:Knex,allowLinks=true) {
   return db.transaction(async t=>{
     await t.raw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
     const rows=await boardRows(t);
+    const repeated=await repeatedActions(t,rows);
+    const hidden=allowLinks?await maskedReturns(t,rows):new Set<string>();
     const incidents=rows.map(({data,...r})=>{
+      const count=repeated.get(r.id);
+      if(count) {
+        r.level='action';
+        r.detail='Repeated at '+count+' distinct times on this resource. '+r.detail;
+      }
+      if(hidden.has(r.id)){
+        r.title=r.kind==='link'?'Link status unconfirmed':'Availability unconfirmed';
+        r.detail='Current Mark as OK rules exclude matching return signals. Check the resource and review the rules. Recovery is unconfirmed.';
+      }
       const host=allowLinks && observedHost(data?.observedHost);
       return incident(host?{...r,observed_host:host}:r);
     });

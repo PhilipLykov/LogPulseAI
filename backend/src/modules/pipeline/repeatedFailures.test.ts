@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import knex from 'knex';
+import { maskedReturns } from '../attention/maskedReturns.js';
+import { repeatedActions } from '../attention/repeatedActions.js';
+import { reduceWindow } from '../attention/incidents.js';
 import { repeatedFailures, repeatedFailuresSQL } from './repeatedFailures.js';
 import { recalcEffectiveScores } from '../events/recalcScores.js';
 import { normalizeEntry } from '../ingest/normalize.js';
@@ -488,4 +491,125 @@ test('repeatedFailures on stored events', async t => {
     await update({acknowledged_at:new Date()});
     await checkDeadline(false);
   });
+});
+
+test('board attributes a sustained system floor only to a matching open resource',async t=>{
+  const {db,pg}=await fixture(t);
+  await pg.exec(`
+    CREATE TABLE monitored_systems(id uuid PRIMARY KEY, event_source text);
+    INSERT INTO monitored_systems SELECT DISTINCT system_id,'postgresql' FROM windows;
+    ALTER TABLE windows ADD COLUMN trigger text DEFAULT 'time';
+    ALTER TABLE events ADD COLUMN service text;
+    CREATE TABLE effective_scores(window_id uuid,system_id uuid,criterion_id int,effective_value real,
+      max_event_score real,meta_score real);
+  `);
+  const now=Date.now()-90000;
+  const date=(offset:number)=>new Date(now+offset);
+  await db('windows').where({id:windowId}).update({from_ts:date(0),to_ts:date(60000)});
+  const assessment={system_id:system,window_id:windowId,effective_value:.8,max_event_score:.75,meta_score:.5};
+  await db('effective_scores').insert([1,6].map(criterion_id=>({...assessment,criterion_id})));
+  async function add(ms:number,message:string,axis:number,service='main'){
+    const row={...event(ms,message),id:randomUUID(),service,
+      timestamp:date(ms),scored_at:date(ms+1)};
+    const score=axis===1 ? .75 : .65;
+    await db('events').insert(row);
+    await db('event_scores').insert({event_id:row.id,score_type:'event',criterion_id:axis,score});
+    return {...row,score,axis};
+  }
+  const old=await add(-320000,port(),1);
+  const prior=await add(-3000,port(),1);
+  const hit=await add(12000,port(),1);
+  const different=await add(12000,port('Gi2/3'),1);
+  const mixed=await add(12000,port(),1,'unrelated');
+  const failed=await add(2000,unit(),6);
+  await add(3000,unit(),6);
+  const latest=await add(32000,unit(),6);
+  function card(first:typeof hit,last:typeof hit) {
+    const [item]=reduceWindow([], [first,last],windowId,+date(60000));
+    assert.equal(item.level,'review');
+    return item;
+  }
+  const portCard=card(old,hit),other=card(different,different),foreign=card(mixed,mixed),unitCard=card(failed,latest);
+  const check=async()=>repeatedActions(db,[portCard,other,foreign,unitCard]);
+  const both=await check();
+  assert.equal(both.get(portCard.id),3);
+  assert.equal(both.get(unitCard.id),3);
+  assert.equal(both.size,2);
+  assert.equal(portCard.level,'review');
+  assert.equal((await db('events')).length,8);
+  await db('events').where({id:prior.id}).update({acknowledged_at:new Date()});
+  assert.deepEqual([...(await check()).keys()],[unitCard.id]);
+  await db('events').where({id:prior.id}).update({acknowledged_at:null});
+  await db('events').where({id:failed.id}).update({timestamp:date(2000).toISOString().replace('Z','500Z')});
+  assert.deepEqual([...(await check()).keys()],[portCard.id]); // 29.9995 seconds
+  await db('normal_behavior_templates').insert({pattern_regex:'PSECURE_VIOLATION',system_id:system});
+  assert.equal((await check()).size,0);
+  await db('normal_behavior_templates').del();
+  for(const change of [{state:'acknowledged' as const},{level:'history' as const},
+    {incident_key:foreign.incident_key,resource:other.resource},{system_id:otherSystem},
+    {first_seen:date(-5000)},{evidence:[prior.id]},{data:{...portCard.data,mode:'expected' as const}}]) {
+    assert.equal((await repeatedActions(db,[{...portCard,...change}])).size,0);
+  }
+  await db('effective_scores').where({criterion_id:1}).update({max_event_score:.85});
+  assert.equal((await check()).size,0);
+  await db('effective_scores').where({criterion_id:1}).update({max_event_score:.75});
+  await db('windows').where({id:windowId}).update({trigger:'manual'});
+  assert.equal((await check()).size,0);
+  await db('windows').where({id:windowId}).update({trigger:'time'});
+  await db('monitored_systems').update({event_source:'elasticsearch'});
+  assert.equal((await check()).size,0);
+  await db('monitored_systems').update({event_source:'postgresql'});
+  await db('events').whereIn('id',[prior.id,old.id]).update({service:'other'});
+  assert.equal((await check()).size,0);
+  await db.transaction(async trx=>{
+    await trx.raw('DROP TABLE effective_scores');
+    assert.equal((await repeatedActions(trx,[portCard])).size,0);
+    assert.equal((await trx('windows')).length,2);
+  });
+});
+
+test('the board explains a masked return without declaring recovery or revealing excluded rows',async t=>{
+  const {db,pg}=await fixture(t);
+  await pg.exec(`
+    ALTER TABLE events ADD COLUMN service text;
+    CREATE TABLE monitored_systems(id uuid PRIMARY KEY,event_source text);
+    INSERT INTO monitored_systems SELECT DISTINCT system_id,'postgresql' FROM windows;
+  `);
+  const link=(layer:string,state:string)=>'%'+layer+'-3-UPDOWN: '+(layer==='LINK'?'':'Line protocol on ')+
+    'Interface Gi0/8, changed state to '+state;
+  function line(ms:number,message:string) {
+    return {...event(ms,message),id:randomUUID(),program:'switch',service:'edge',score:.2,axis:6};
+  }
+  const [card]=reduceWindow([],['LINK','LINEPROTO'].map(l=>line(0,link(l,'down'))),windowId,+new Date(at(1000)));
+  assert.deepEqual(card.data.layers?.sort(),['LINEPROTO','LINK']);
+  const before=JSON.stringify(card);
+  async function add(ms:number,message:string,host='edge-a') {
+    const {score,axis,...row}=line(ms,message);
+    await db('events').insert({...row,host});
+    return row.id;
+  }
+  const check=async()=>[...await maskedReturns(db,[card])];
+  await db('normal_behavior_templates').insert({pattern_regex:'changed state to up$',system_id:system});
+  await add(3000,link('LINK','up'));
+  await add(3000,link('LINEPROTO','up'),'edge-b');
+  await add(4000,link('LINEPROTO','up').replace('Gi0/8','Gi0/9'));
+  await add(901000,link('LINEPROTO','up'));
+  assert.deepEqual(await check(),[]);
+  const proto=await add(3000,link('LINEPROTO','up'));
+  assert.deepEqual(await check(),[card.id]);
+  assert.equal(JSON.stringify(card),before);
+  await db('events').where({id:proto}).update({acknowledged_at:at(6000)});
+  assert.deepEqual(await check(),[]);
+  await db('events').where({id:proto}).update({acknowledged_at:null});
+  await db('normal_behavior_templates').update({enabled:false});
+  assert.deepEqual(await check(),[]);
+  await db('normal_behavior_templates').update({enabled:true});
+  await add(5000,link('LINK','down'));
+  assert.deepEqual(await check(),[]);
+  const [endpoint]=reduceWindow([],[line(0,'Endpoint worker is unavailable')],windowId,+new Date(at(1000)));
+  await db('normal_behavior_templates').insert({pattern_regex:'is available$',system_id:system});
+  await add(3000,'Endpoint worker is available');
+  assert.deepEqual([...await maskedReturns(db,[endpoint])],[endpoint.id]);
+  assert.equal(endpoint.state,'open');
+  assert.equal(endpoint.evidence.length,1);
 });

@@ -10,7 +10,7 @@ export const portEntitySQL = `(regexp_match(regexp_replace(rtrim(e.message,'.'),
   '^%PORT_SECURITY-2-PSECURE_VIOLATION: Security violation occurred, caused by MAC address ${mac} on port ([A-Za-z0-9][A-Za-z0-9/._:-]*)$'))[4]`;
 
 /** Pull only named, unacknowledged and non-routine outcomes from this system. */
-function evidenceQuery(portsOnly: boolean, sinceClose:boolean) {
+function evidenceQuery(portsOnly: boolean, sinceClose:boolean, attribution=false) {
   const range = portsOnly
     ? "e.timestamp>=w.to_ts-interval '30 minutes' AND e.timestamp<w.from_ts"
     : "e.timestamp>=w.from_ts AND e.timestamp<w.to_ts";
@@ -36,6 +36,7 @@ function evidenceQuery(portsOnly: boolean, sinceClose:boolean) {
   const payload = `regexp_replace(e.message,'${unitPrefix}','')`;
   return `
     SELECT e.host, e.source_ip, e.log_source_id, e.connector_id, e.timestamp,
+      ${attribution ? 'e.id,e.system_id,e.message,e.service,e.program,' : ''}
       CASE WHEN ${port} THEN 'port' WHEN ${unit} THEN 'unit'
            WHEN ${capacityDeadlineSQL} THEN 'deadline' ELSE 'unavailable' END AS kind,
       CASE WHEN ${port} THEN ${portEntitySQL}
@@ -85,6 +86,14 @@ function repeatedSql(sinceClose=false) {return `
   ) bursts`;}
 
 export const repeatedFailuresSQL = repeatedSql();
+
+// Use the same recognizers, source constraints, exclusions and half-open
+// intervals as scoring. The board separately requires one exact incident key.
+export const repeatWitnessSQL = `
+  ${evidenceQuery(false,false,true)}
+  UNION ALL
+  ${evidenceQuery(true,false,true)} AND w.criterion_id=1
+`;
 
 // A manual close changes the evidence for a future channel opening, never
 // the historical assessment. Use event time, including in the lookback.

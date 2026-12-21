@@ -26,7 +26,7 @@ export interface ScorePolicy {
 // PG stores per-event scores as REAL. Compare using its precision so a stored
 // 0.90 (0.899999976...) receives the same treatment as the model's 0.90.
 const VERY_HIGH = Math.fround(0.90);
-const HIGH_FLOOR = 0.80;
+export const HIGH_FLOOR = 0.80;
 
 // Both SQL paths bind evidence to the same event and criterion. Never let a
 // low-scoring violation boost an unrelated high-scoring event in the window.
