@@ -127,6 +127,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
         if (error.status === 401) { onAuthError(); return; }
         if (error.status === 404 || error.status === 403) {
           setFeed(undefined);
+          setShowMap(false);
           setWarning('');
           return;
         }
@@ -180,7 +181,9 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
     const root = row.parent_id && byId.get(row.parent_id);
     // Legacy parent IDs are not proof of a cross-system relationship.
     // Do not sweep unrelated local siblings into a cross-system group.
-    if (root && !links.claimed.has(row.id) && !links.claimed.has(root.id) &&
+    // The board expands one level only. A cycle, self-link or deeper
+    // parent chain must not hide a card outside the rendered list.
+    if (root && !root.parent_id && !links.claimed.has(row.id) && !links.claimed.has(root.id) &&
         row.state==='open' && root.state==='open' && root.system_id===row.system_id && root.level===row.level) {
       const family=siblings.get(root.id) ?? [];
       family.push(row);siblings.set(root.id,family);
@@ -262,6 +265,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
             </div>
             {members.map(row => <div key={row.id} data-level={row.level}>
               <p className="attention-signal">{row.title}{row.resource && ' · ' + row.resource}
+                {row.observed_host && <small> · Host {row.observed_host}</small>}
                 <span>{labels[row.level]}</span>
               </p>
               {details(row,true,calls ? 'endpoint reports' : 'events')}
@@ -285,8 +289,15 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
           </svg> Service map
         </button>}
       </div>
-      {canViewMap && showMap && <ServiceMap canManage={canManageMap} sessionCurrent={sessionCurrent}
-        onAuthError={onAuthError} onChange={() => setRetry(n => n + 1)} close={() => setShowMap(false)} />}
+      {canViewMap && showMap && <ServiceMap key={canManageMap ? 'manage' : 'read'} canManage={canManageMap}
+        sessionCurrent={sessionCurrent} onAuthError={onAuthError} close={() => setShowMap(false)}
+        onChange={() => {
+          // A rejection or a lost response can also make a badge stale.
+          // Drop the old proof now, before a new board request completes.
+          serial.current++;
+          setFeed(prev => prev && { incidents: prev.incidents });
+          setRetry(n => n + 1);
+        }} />}
       <div role="group" aria-label="Filter incidents" className="attention-filters">
         {(['action','review','history'] as const).map(group =>
           <button key={group} type="button" data-level={group} aria-pressed={current === group}
@@ -316,8 +327,9 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
         <button type="button" className="attention-summary" aria-expanded={show} onClick={() => setExpanded(show ? undefined : row.id)}>
           <span className="attention-system">{system?.name || 'Unknown system'}</span>
           <span className="attention-title">{row.title}{row.resource && ' · ' + row.resource}
+            {row.observed_host && <small>Host · {row.observed_host}</small>}
             {row.state !== 'open' && <span className="attention-state">{row.state === 'resolved' ? 'closed' : row.state}</span>}
-            {parent && parent.system_id === row.system_id && <small>Related to {names.get(parent.system_id)?.name || 'another system'} · {parent.title}</small>}
+            {parent && !parent.parent_id && parent.system_id === row.system_id && <small>Related to {names.get(parent.system_id)?.name || 'another system'} · {parent.title}</small>}
             {related.length>0 && <small>{related.length+1} related signals · {total.toLocaleString()} events on one sender</small>}
           </span>
           <span className="attention-count">{row.count.toLocaleString()} {row.kind === 'instability' ? 'interruptions' : row.count === 1 ? 'event' : 'events'}{duration && ' · ' + duration}</span>

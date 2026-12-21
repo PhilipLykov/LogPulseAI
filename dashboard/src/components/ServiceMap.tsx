@@ -39,15 +39,44 @@ function roleError(providers: RoleSetting[]) {
   }
 }
 
-function verifiedChange(data: Topology, change: TopologyWrite) {
+// A saved edge is context, not automatically a sole path. Withhold
+// decisions if a read mixes a former cause with a newly optional or
+// redundant route. Leave the graph available to inspect and repair.
+function checkedSnapshot(data: Topology): Topology {
+  if (data.status !== 'ready' || !data.incidents.length) return data;
+  const eligible = new Set<string>();
+  const blocked = new Set<string>();
+  for (const e of data.edges) {
+    if (e.review_roles) blocked.add(e.system_id);
+    if (!e.pool && (e.role === 'required' || e.role === 'unspecified')) {
+      eligible.add(e.system_id + '/' + e.depends_on);
+    }
+  }
+  if (data.incidents.some(i => i.affected.some(client =>
+    blocked.has(client) || !eligible.has(client + '/' + i.cause_system_id)))) {
+    return { ...data, status: 'partial', incidents: [] };
+  }
+  return data;
+}
+
+function verifiedChange(data: Topology, change: TopologyWrite, previous: Topology) {
   if ('providers' in change) {
     const saved = new Map(data.edges.filter(e => e.system_id === change.system_id).map(e => [e.depends_on, e]));
     return saved.size === change.providers.length && change.providers.every(p => {
       const e = saved.get(p.depends_on);
-      return e && e.role === p.role && e.pool === p.pool;
+      return e && !e.review_roles && e.role === p.role && e.pool === p.pool;
     });
   }
-  return data.status === 'ready' && data.incidents.some(i => i.id === change.id && i.confirmed === change.confirmed);
+  // A cause ID is stable across changes to evidence and affected services.
+  // In particular, a new unconfirmed episode is not proof of withdrawal.
+  const prior = previous.incidents.find(i => i.id === change.id);
+  const current = data.incidents.find(i => i.id === change.id);
+  if (!prior || !current || data.status !== 'ready' || data.version !== previous.version ||
+      current.confirmed !== change.confirmed || current.token === change.token ||
+      prior.cause_system_id !== current.cause_system_id || prior.observations !== current.observations ||
+      prior.first_seen !== current.first_seen || prior.last_seen !== current.last_seen) return false;
+  const affected = new Set(prior.affected);
+  return current.affected.length === affected.size && current.affected.every(id => affected.has(id));
 }
 
 function RoleEditor({ draft, canSave, update, name, system, busy, cancel, apply }: {
@@ -314,7 +343,7 @@ export function ServiceMap({ canManage, sessionCurrent, close, onChange, onAuthE
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const writing = useRef(false);
-  const committed = useRef<TopologyWrite | null>(null);
+  const committed = useRef<{ change: TopologyWrite; previous: Topology } | null>(null);
   const active = useRef(false);
   const mounted = () => active.current && sessionCurrent();
   useEffect(() => {
@@ -331,12 +360,14 @@ export function ServiceMap({ canManage, sessionCurrent, close, onChange, onAuthE
     if (!sessionCurrent()) return;
     const ctrl = new AbortController();
     const current = () => !ctrl.signal.aborted && sessionCurrent();
-    void fetchTopology(ctrl.signal).then(result => {
+    void fetchTopology(ctrl.signal).then(snapshot => {
       if (!current()) return;
-      const change = committed.current;
+      const result = checkedSnapshot(snapshot);
+      const receipt = committed.current;
       committed.current = null;
-      if (change) {
-        setNotice(verifiedChange(result, change)
+      if (receipt) {
+        const { change, previous } = receipt;
+        setNotice(verifiedChange(result, change, previous)
           ? 'providers' in change ? 'Provider roles saved.' : change.confirmed ? 'Cause confirmed.' : 'Confirmation withdrawn.'
           : 'Evidence or settings changed. Review the latest snapshot before acting.');
       }
@@ -344,6 +375,7 @@ export function ServiceMap({ canManage, sessionCurrent, close, onChange, onAuthE
       setId(previous => result.systems.some(s => s.id === previous) ? previous : defaultFocus(result));
     }).catch(err => {
       if (!current()) return;
+      committed.current = null;
       if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
       setError(err instanceof ApiResponseError && [403,404].includes(err.status)
         ? 'Service map unavailable for this account or server version.'
@@ -370,12 +402,13 @@ export function ServiceMap({ canManage, sessionCurrent, close, onChange, onAuthE
     try {
       await changeTopology(change);
       if (!mounted()) return;
-      committed.current = change;
+      committed.current = { change, previous: data };
       onChange();
       refresh();
     } catch (err) {
       if (!mounted()) return;
       if (err instanceof ApiResponseError && err.status === 401) { onAuthError(); return; }
+      onChange();
       setLocked(false);
       setData(undefined);
       setError(err instanceof ApiResponseError && err.status === 409

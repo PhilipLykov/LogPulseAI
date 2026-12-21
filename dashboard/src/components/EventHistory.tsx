@@ -61,8 +61,8 @@ function History({anchor,close,onAuthError,sessionCurrent}:Access & {anchor:Refe
   });
   const [answer,setAnswer]=useState<{query:HistoryQuery;data:HistoryResult}>();
   const [failure,setFailure]=useState<{query:HistoryQuery;message:string}>();
-  const data=answer?.query===query ? answer.data : undefined;
   const error=failure?.query===query ? failure.message : '';
+  const data=!error && answer?.query===query ? answer.data : undefined;
   const directory=answer?.data;
   const system=directory?.systems.find(s=>s.id===anchor.system_id)?.name;
   const activeSystems=query.systems?.length === 0 ? 'All systems' : query.systems?.length===1 ?
@@ -95,6 +95,13 @@ function History({anchor,close,onAuthError,sessionCurrent}:Access & {anchor:Refe
         }
       } catch (err) {
         if (controller.signal.aborted || !sessionCurrent()) return;
+        // A poll may fail after a partial result has already been drawn.
+        // Never leave its rows, totals or a revoked source picker on screen.
+        jumpTo.current=null;
+        setScopeOpen(false);
+        if (!(err instanceof ApiResponseError) || ![400,413,422,429,503].includes(err.status)) {
+          setAnswer(undefined);
+        }
         if (err instanceof ApiResponseError && err.status===401) {onAuthError();return;}
         setFailure({query,message:explain(err)});
       }
@@ -165,7 +172,7 @@ function History({anchor,close,onAuthError,sessionCurrent}:Access & {anchor:Refe
             onClick={()=>change({period:id})} title={stats?'From '+date(stats.from):undefined}>
             <span>{ranges[id]}{short && <em>Limited history</em>}</span>
             <strong>{stats ? stats.total.toLocaleString()+(data?.partial?'+':'') : '—'}</strong>
-            <small>{stats ? stats.exact.toLocaleString()+' exact · '+(stats.total-stats.exact).toLocaleString()+' similar':'Counting…'}</small>
+            <small>{stats ? stats.exact.toLocaleString()+' exact · '+(stats.total-stats.exact).toLocaleString()+' similar':error?'Unavailable':'Counting…'}</small>
           </button>;
         })}
       </div>

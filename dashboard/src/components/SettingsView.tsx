@@ -608,7 +608,8 @@ export function SettingsView({ onAuthError, currentUser, dashboardSystems, initi
           canManage={hasPermission(currentUser ?? null, 'ai_config:manage')}
         />
       ) : activeTab === 'dashboard' ? (
-        <DashboardConfigSection onAuthError={onAuthError} />
+        <DashboardConfigSection onAuthError={onAuthError}
+          canManage={hasPermission(currentUser ?? null, 'ai_config:manage')} />
       ) : activeTab === 'notifications' ? (
         <NotificationsSection onAuthError={onAuthError} />
       ) : activeTab === 'database' ? (

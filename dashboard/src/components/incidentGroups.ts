@@ -17,15 +17,22 @@ export function incidentGroups(
   const empty = { groups: [], claimed: new Set<string>() };
   if (!data || data.correlation_status === undefined && data.groups === undefined) return empty;
   const fallback = { ...empty, notice: 'Cross-system links could not be verified. Showing individual incidents.' };
-  if (data.correlation_status === 'unavailable') return fallback;
-  if (data.correlation_status !== 'ready' && data.correlation_status !== 'partial') return fallback;
-  if (!Array.isArray(data.groups) || byId.size !== data.incidents.length) return fallback;
+  if (data.correlation_status === 'partial') {
+    return { ...empty, notice: 'Only part of the evidence was available. Showing individual incidents.' };
+  }
+  if (data.correlation_status !== 'ready' || !Array.isArray(data.groups) || byId.size !== data.incidents.length) return fallback;
+  if (!data.groups.length) return empty;
+  const owners = new Map<string, string | null>();
+  for (const row of data.incidents) {
+    for (const ref of row.evidence) owners.set(ref, owners.has(ref) ? null : row.id);
+  }
   const claimed = new Set<string>();
   const seenGroups = new Set<string>();
   const witnesses = new Set<string>();
   const groups: Combined[] = [];
   for (const group of data.groups) {
-    if (!group || !validId(group.id) || seenGroups.has(group.id) || byId.has(group.id) ||
+    if (!group || (group.confirmed !== undefined && typeof group.confirmed !== 'boolean') ||
+        (group.confirmed && group.basis !== 'dependency') || !validId(group.id) || seenGroups.has(group.id) || byId.has(group.id) ||
         !validTime(group.first_seen) || !validTime(group.last_seen) || Date.parse(group.first_seen)>Date.parse(group.last_seen) ||
         typeof group.reason !== 'string' || !group.reason.trim() ||
         !Number.isSafeInteger(group.observations) || group.observations < 1 ||
@@ -44,8 +51,11 @@ export function incidentGroups(
       } else if (group.basis === 'dependency') {
         if (!member.incident_ids.length || member.role !== (member.system_id === group.cause_system_id ? 'cause' : 'affected')) return fallback;
       } else return fallback;
+      const membership = new Set(member.incident_ids);
       for (const id of member.evidence) {
-        if (!validId(id) || witnesses.has(id)) return fallback;
+        const owner = owners.get(id);
+        if (!validId(id) || witnesses.has(id) || owner === null ||
+            (owner !== undefined && !membership.has(owner))) return fallback;
         witnesses.add(id);
       }
       const covered = new Set<string>();
@@ -79,6 +89,5 @@ export function incidentGroups(
     groups.push({ ...group, cause, level, systems: [...group.systems].sort((a,b) =>
       Number(b.role === 'cause') - Number(a.role === 'cause')) });
   }
-  return { groups, claimed, notice: data.correlation_status === 'partial'
-    ? 'Only part of the evidence was available. Other incidents are shown separately.' : undefined };
+  return { groups, claimed };
 }

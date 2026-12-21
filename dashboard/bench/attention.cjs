@@ -66,7 +66,7 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
     await app.register(attentionRoutes,{prefix:'/api/attention'});
     await db('attention_incidents').insert({
       id:parent, system_id:B, incident_key:'outage',resource:'storage',kind:'failure',level:'action',state:'open',
-      title:'Write failure', detail:'Cannot persist reports',count:9,evidence:JSON.stringify(['evt']),
+      data:JSON.stringify({observedHost:'archive-7.example'}),title:'Write failure', detail:'Cannot persist reports',count:9,evidence:JSON.stringify(['evt']),
     });
     await db('attention_incidents').insert([
       { id:sibling, system_id:B, incident_key:'second',resource:'reports',kind:'failure',level:'action',state:'open',
@@ -124,6 +124,7 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
     const page=await login(rights);
     const region=page.getByRole('region',{name:'Incidents'});
     await button(region,/Show related signals/).waitFor();
+    assert.match(await region.innerText(),/Host · archive-7.example/);
     assert.match(await region.innerText(),/2 related signals · 12 events on one sender/);
     assert.equal(await button(region,/Secondary interruption/).count(),0);
     await button(region,'Show related signals').click();

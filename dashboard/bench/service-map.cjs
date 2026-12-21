@@ -77,7 +77,8 @@ function board(confirmed){
           }
           if(path.endsWith('/confirmation')){
             state.data.incidents[0].confirmed=input.confirmed;
-            state.data.incidents[0].token='2'.repeat(64);
+            state.data.incidents[0].token=(input.confirmed?'2':'3').repeat(64);
+            if(state.replaced)state.data.incidents[0].observations++;
           }
           return route.fulfill({json:{ok:true}});
         }
@@ -161,6 +162,28 @@ function board(confirmed){
       await page.close();
       console.log('PASS directed links, incident membership, history, navigation, role edits and reversible confirmation at '+width);
     }
+    // A new unconfirmed observation can replace the group's proof between
+    // the operator click and the readback. The group id alone is stable.
+    const race=await open(1370);
+    await button(race.map,'Confirm cause').click();
+    await button(race.map,'Confirm verified cause').click();
+    await text(race.map,'Cause confirmed.').waitFor();
+    race.state.replaced=true;
+    await button(race.map,'Undo confirmation').click();
+    await button(race.map,'Withdraw confirmation').click();
+    await race.map.getByText(/Evidence or settings changed/).waitFor();
+    assert.equal(await text(race.map,'Confirmation withdrawn.').count(),0);
+    assert.equal(race.state.writes.length,2);
+    // A concurrent edit invalidates a visible cause, even if the current
+    // user did not manage to save the stale map.
+    race.state.force=409;
+    await button(race.map,'Confirm cause').click();
+    race.state.data.incidents[0].confirmed=true;
+    await button(race.map,'Confirm verified cause').click();
+    await race.map.getByText(/evidence changed/).waitFor();
+    await race.close.click();
+    await button(race.panel,/Confirmed cause/).waitFor();
+    await race.page.close();
     const reader=await open(390,read);
     await text(reader.map,'Review link').waitFor();
     assert.equal(await button(reader.map,'Edit roles').count(),0);
@@ -205,7 +228,16 @@ function board(confirmed){
     await map.getByText(/Invalid roles may appear/).waitFor();
     assert.ok(await button(map,'Save roles').isEnabled());
     await button(map,'Cancel').click();
-    state.data={...original,incidents:[incident,{...incident,id:randomUUID(),confirmed:true,affected:[C]}]};
+    // Do not show a cause on a route that does not establish sole impact.
+    for(const [role,pool] of [['optional',null],['standby','another'],['required','another']]){
+      state.data={...original,edges:edges.map(e=>e.system_id===B?{...e,role,pool}:e)};
+      await refresh.click();
+      await map.getByText(/Some evidence is unavailable/).waitFor();
+      assert.equal(await button(map,'Confirm cause').count(),0);
+      assert.equal(await map.locator('.sm-node[data-linked=true]').count(),0);
+    }
+    state.data={...original,edges:edges.map(e=>e.system_id===C?{...e,role:'required'}:e),
+      incidents:[incident,{...incident,id:randomUUID(),confirmed:true,affected:[C]}]};
     await refresh.click();
     await text(map,'Multiple incidents').waitFor();
     assert.equal(await map.locator('.sm-node[data-linked=true]').count(),2);
@@ -223,6 +255,6 @@ function board(confirmed){
     assert.equal(state.writes.length,2);
     await page.close();
     assert.deepEqual(errors,[]);
-    console.log('PASS access, conflicts, partial evidence, pool repair, empty, invalid owners and older servers');
+    console.log('PASS access, conflicts, changed proof, optional and redundant routes, partial evidence, pool repair, invalid owners and older servers');
   }finally{await browser.close();fixture.close();}
 })().catch(err=>{console.error(err);process.exitCode=1});

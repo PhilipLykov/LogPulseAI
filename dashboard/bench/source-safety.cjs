@@ -272,6 +272,21 @@ const {normalizeEntry}=local('./src/modules/ingest/normalize.ts');
     await reject('512',pattern(1,1),true);
     assert.equal((await owner()).log_source_id,other.json.id);
     console.log('PASS: Paste preserves all 519 characters. No silent truncation on POST, PUT or Enter. Exactly 512 is valid.');
+    // The collector strips transport labels and ports. A CIDR pasted into
+    // a regex input would be stored literally and never match an address.
+    await click('+ Add Source');await label.fill('Network selector');
+    await field(1,1).selectOption('source_ip');
+    const prior=writes.length;
+    for(const value of ['192.0.2.0/24','2001:db8::/48','udp://192.0.2.7','tcp://[2001:db8::8]']){
+      await pattern(1,1).fill(value);await click('Save');
+      assert.equal(await pattern(1,1).getAttribute('aria-invalid'),'true',value);
+      assert.equal(writes.length,prior);
+    }
+    await pattern(1,1).fill('192.0.2.');
+    assert.equal((await save()).out.json.selector.source_ip,'^192\\.0\\.2\\.');
+    assert.equal(await target({source_ip:'192.0.2.5'}),'A');
+    assert.equal(await target({source_ip:'192.0.20.5'}),'B');
+    console.log('PASS unsupported network notation cannot create an inactive source, valid IP prefix stays scoped.');
     assert.deepEqual(errors,[]);
   }finally{
     if(browser)await browser.close();fixture.close();await closeDb();await pg.close();

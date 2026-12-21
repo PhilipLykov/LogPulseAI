@@ -164,6 +164,9 @@ const region = node => node.getByRole('region',{name:'Incidents',exact:true});
       {...group,systems:[sym,null]},
       {...group,last_seen:'bad'},
       {...mirror,cause_system_id:A},
+      {...mirror,confirmed:true},
+      {...group,confirmed:'true'},
+      {...mirror,systems:[{...mirror.systems[0],evidence:root.evidence},mirror.systems[1]]},
     ]){
       await refresh({...current(),groups:[invalid]});
       await board.getByText(/could not be verified/).waitFor();
@@ -179,8 +182,16 @@ const region = node => node.getByRole('region',{name:'Incidents',exact:true});
     await board.getByText(/could not be verified/).waitFor();
     await refresh({...current(),correlation_status:'partial'});
     await board.getByText(/Only part of the evidence/).waitFor();
+    await button(board,/Writes blocked/).waitFor();
+    assert.doesNotMatch(await board.innerText(),/Probable cause/);
     await refresh({...current(),correlation_status:'unavailable'});
     await board.getByText(/could not be verified/).waitFor();
+    const other=row(A,'action','Second failure');
+    await refresh({incidents:[{...root,parent_id:other.id},{...other,parent_id:root.id}]});
+    await button(board,/Needs action 2/).waitFor();
+    await button(board,/Writes blocked/).waitFor();
+    await button(board,/Second failure/).waitFor();
+    assert.doesNotMatch(await board.innerText(),/Related to/);
     await refresh({incidents:[root,{...symptom,parent_id:root.id}]});
     await board.getByText(/could not be verified/).waitFor({state:'hidden'});
     assert.doesNotMatch(await board.innerText(),/Linked systems|Probable cause/);

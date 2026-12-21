@@ -76,6 +76,19 @@ function hasSourcePort(value: string): boolean {
   return !!bracketed && isLiteralIpv6(bracketed[1]);
 }
 
+// A pasted network or transport endpoint looks plausible as a regex but
+// cannot match the normalized IP. Keep existing stored expressions intact.
+function invalidAddressFormat(row: SelectorRow): string | undefined {
+  const value = row.pattern.trim();
+  if (row.saved === value || row.regex || (row.field !== 'source_ip' && row.field !== 'host')) return;
+  if (/^(?:tcp|udp):\/\//i.test(value)) return 'Enter the address without the transport prefix or port.';
+  const network = /^(.+)\/\d+$/.exec(value)?.[1];
+  if (network && (/^(?:\d{1,3}\.){3}\d{1,3}$/.test(network) ||
+      isLiteralIpv6(/^\[([^\]]+)\]$/.exec(network)?.[1] ?? network))) {
+    return 'CIDR is not supported here. Enter an individual address or a matching regex.';
+  }
+}
+
 function exactPattern(name: string): string {
   return '^' + name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '$';
 }
@@ -262,6 +275,7 @@ export function SourceForm({
         const row = groups[gi].rows[ri];
         const pattern = row.pattern.trim();
         const submitted = submittedPattern(row);
+        const invalidAddress = invalidAddressFormat(row);
         const key = 'pattern-' + gi + '-' + ri;
         if (!pattern) errs[key] = 'Enter a pattern or remove this condition.';
         else if (submitted.length > 512) {
@@ -272,6 +286,8 @@ export function SourceForm({
           errs[key] = fieldName === 'source_ip'
             ? 'Enter the source IP address without a port.'
             : 'Enter the host IP address without a port.';
+        } else if (invalidAddress) {
+          errs[key] = invalidAddress;
         } else if (fieldName === 'program' && /^\^?\d+\$?$/.test(pattern)) {
           errs[key] = 'A numeric process ID can change. Match the host or source IP instead.';
         } else if (fieldName === 'program' && /^[\p{L}\p{N}_.@:-]+\[\d+\]$/u.test(pattern)) {

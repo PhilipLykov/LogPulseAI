@@ -1774,6 +1774,7 @@ export interface DashboardConfig {
 }
 
 export interface DashboardConfigResponse {
+  version?: string;
   config: DashboardConfig;
   defaults: DashboardConfig;
 }
@@ -1782,10 +1783,10 @@ export async function fetchDashboardConfig(): Promise<DashboardConfigResponse> {
   return apiFetch('/api/v1/dashboard-config');
 }
 
-export async function updateDashboardConfig(data: Partial<DashboardConfig>): Promise<{ config: DashboardConfig; defaults: DashboardConfig }> {
+export async function updateDashboardConfig(data: Partial<DashboardConfig>, expectedVersion?: string): Promise<DashboardConfigResponse> {
   return apiFetch('/api/v1/dashboard-config', {
     method: 'PUT',
-    body: JSON.stringify(data),
+    body: JSON.stringify({ ...data, expected_version: expectedVersion }),
   });
 }
 
@@ -2566,6 +2567,7 @@ export interface AttentionConfig {
   dependencies: Dependency[];
 }
 export interface Incident {
+  observed_host?: string;
   id: string;
   system_id: string;
   incident_key: string;

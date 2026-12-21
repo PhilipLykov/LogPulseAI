@@ -8,7 +8,7 @@ await new Promise((resolve,reject)=>server.once('error',reject).listen(0,'127.0.
 const url='http://127.0.0.1:'+server.address().port+'/';
 const shot=async name=>{if(process.env.UI_SHOTS)await p.screenshot({path:path.join(process.env.UI_SHOTS,name+'.png')});};
 const snap=async()=>{const s=await p.locator('body').ariaSnapshot();console.log(s.slice(0,1600))};
-const click=async (name)=>{const a=p.getByRole('button',{name,exact:true});assert.equal(await a.count(),1,name);await a.click()};
+const click=async (name)=>{const a=p.getByRole('button',{name,exact:true});await a.first().waitFor();assert.equal(await a.count(),1,name);await a.click()};
 const wait=async s=>p.getByText(s,{exact:false}).first().waitFor();
 await p.route('**/*',route=>route.request().url().startsWith(url)?route.continue():route.abort());
 try{

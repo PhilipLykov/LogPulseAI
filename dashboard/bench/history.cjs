@@ -9,6 +9,7 @@ const local=require('node:module').createRequire(path.resolve(__dirname,'../../b
 const fixture=require('./fixture.cjs');
 const {PGlite}=local('@electric-sql/pglite');
 const {getDb,closeDb}=local('./src/db/index.ts');
+const {invalidateRoleCache}=local('./src/middleware/permissions.ts');
 const {historyRoutes}=local('./src/modules/history/routes.ts');
 const fastify=local('fastify');
 
@@ -60,7 +61,7 @@ const fastify=local('fastify');
     await app.register(historyRoutes);
     await new Promise(resolve=>fixture.listen(0,'127.0.0.1',resolve));
     const origin='http://127.0.0.1:'+fixture.address().port;
-    let invalid=false;
+    let invalid=false,revoke=false;
     page.setDefaultTimeout(7500);
     page.on('pageerror',e=>errors.push(e.message));
     await page.route('**/*',async route=>{
@@ -75,7 +76,12 @@ const fastify=local('fastify');
         queries.push(body);
         const response=await app.inject({method:'POST',url:url.pathname,payload:body,headers:{authorization:req.headers().authorization}});
         const json=response.json();
-        if(response.statusCode!==200)errors.push(json.error);
+        if(revoke && response.statusCode===200) {
+          Object.assign(json,{running:true,progress:27,partial:true});
+          await db('role_permissions').where({role_name:'reader',permission:'events:view'}).delete();
+          invalidateRoleCache('reader');
+        } else if(revoke && response.statusCode===403) revoke=false;
+        else if(response.statusCode!==200)errors.push(json.error);
         else if(invalid) json.anchor.system_id=B;
         else if(queries.length===1)Object.assign(json,{running:true,progress:27,partial:true});
         return route.fulfill({status:response.statusCode,json});
@@ -173,10 +179,26 @@ const fastify=local('fastify');
     assert.ok(await overflow()<=1);
     await page.locator('.eh-body').evaluate(el=>{el.scrollTop=0;});
     await shot('mobile');
+    // Permission can disappear between two reads of the same search.
+    // Do not leave the partial chart, reference or source picker visible.
+    revoke=true;
+    await button('Refresh').click();
+    await page.locator('.eh-status').waitFor();
+    await page.locator('.eh-rows').waitFor();
+    await button(/Systems & sources/).click();
+    await page.getByText(/cannot read the requested event history/).waitFor();
+    assert.equal(await page.locator('.eh-rows,.eh-heat,.eh-original,.eh-scope').count(),0);
+    assert.deepEqual(await totals(),['—','—','—','—']);
+    assert.ok(await button(/Systems & sources/).isDisabled());
+    await db('role_permissions').insert({role_name:'reader',permission:'events:view'});
+    invalidateRoleCache('reader');
+    await button('Retry').click();
+    await ready();
+    assert.equal(await page.locator('.eh-scope').count(),0);
     invalid=true;
     await button('Refresh').click();
     await page.getByText(/Could not verify/).waitFor();
-    assert.equal(await page.locator('.eh-rows').count(),0);
+    assert.equal(await page.locator('.eh-rows,.eh-original').count(),0);
     await page.keyboard.press('Escape');
     await page.locator('.eh-dialog').waitFor({state:'detached'});
     await button('Event history').waitFor();
