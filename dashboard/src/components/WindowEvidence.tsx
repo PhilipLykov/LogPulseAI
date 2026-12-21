@@ -1,3 +1,4 @@
+import { EventHistoryButton } from './EventHistory';
 import { useEffect, useState } from 'react';
 import { ApiResponseError, fetchReportEvidence, type ReportEvidence } from '../api';
 
@@ -68,6 +69,7 @@ function EvidenceRows({ systemId, windowId, onAuthError }: Props) {
               <span>{[e.host, e.program].filter(Boolean).join(' · ')}</span>
             </div>
             <div className="window-evidence-log">{e.message}</div>
+            <EventHistoryButton event={e}/>
           </li>
         ))}
       </ol>

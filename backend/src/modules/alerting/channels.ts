@@ -18,7 +18,7 @@ export interface AlertPayload {
   link?: string;
   system_name?: string;
   criterion?: string;
-  observation?: { score: number; threshold: number; windowEnd: string; storageFull: boolean; impact?: string };
+  observation?: { score: number; threshold: number; windowEnd: string; storageFull: boolean; impact?: string; origin?: string; delayedAt?: string; returnObserved?: boolean };
 }
 
 export interface ChannelConfig {
@@ -266,9 +266,11 @@ export function formatTelegramMessage(payload: AlertPayload): string {
   const name = oneLine(payload.system_name || 'LogPulse', 64);
   const criterion = oneLine(payload.criterion || 'Score', 48);
   const lines = [
-    `${state} · ${name}`,
+    `${state} · ${name}` + (info.origin ? ' · ' + oneLine(info.origin,96) : ''),
     `${criterion}${pct.score ? ' ' + pct.score : ''} · threshold ${pct.threshold}${stamp}`,
   ];
+  if (info.returnObserved) lines.push('Matching return observed. Verify service health.');
+  if (info.delayedAt) lines.push('Delayed observation · '+oneLine(info.delayedAt,32));
   if (firing && info.impact) lines.push(oneLine(info.impact, 110));
   else if (firing && info.storageFull) lines.push('Repeated storage-full reports (errno 28) in this window. Check sender space and quotas.');
   return lines.join('\n');

@@ -1,3 +1,4 @@
+import { EventHistoryButton } from './EventHistory';
 import { useEffect, useRef, useState } from 'react';
 import {
   acknowledgeIncident, ApiResponseError, fetchEventsByIds, fetchIncidents,
@@ -78,6 +79,7 @@ function Evidence({ row, sessionCurrent, onAuthError }: Pick<Props, 'sessionCurr
     {data.map(e => <div key={e.id}>
       <span>{date(e.timestamp)} · {e.host || e.program || 'Unknown sender'} · {e.severity || 'Unknown level'}</span>
       <pre>{e.message}</pre>
+      <EventHistoryButton event={e}/>
     </div>)}
     <button type="button" className="btn btn-xs btn-outline" onClick={() => setData(undefined)}>Hide events</button>
   </div>;

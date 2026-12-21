@@ -32,9 +32,21 @@ An episode uses system, source, connector, service, host, sender IP, process, co
 
 Unambiguous coincident symptoms can point to a configured upstream service with current strong operational evidence. Multiple possible parents, independent security findings and direct failures stay separate. Correlation uses direct links and a 15-minute overlap. It never grants permission to silence a dependent.
 
-An expected match can hold an opening only when the qualifying scores on that axis are all explained by low-priority evidence and the summary remains below threshold. Independent high scores still count even where a different criterion leads. Security, audit and prediction have no such hold. A new confirmed impact on an already firing criterion may produce another notification. Channel cooldown, thresholds, recipient protections, pending delivery and maintenance silences still apply. Multiple new causes can share a notification in a single window. A below-threshold notification reports a score change, not verified restoration.
+An expected match can hold an opening only when the qualifying scores on that axis are all explained by low-priority evidence and the summary remains below threshold. Independent high scores still count even where a different criterion leads. Security, audit and prediction have no such hold. A new confirmed impact on an already firing criterion may produce another notification. Channel cooldown, thresholds, recipient protections, pending delivery and maintenance silences still apply. Multiple new causes can share a notification in a single window. A below-threshold notice describes a score change. See the evidence rules below.
+
+## Telegram and delayed reports
+
+For scheduled PostgreSQL windows in guarded mode, Telegram rechecks evidence for a return both when queuing a message and before delivering it. A later low score, an unrelated quiet window, a manual close and expiry do not qualify. A return needs a matching incident and an eligible observed transition for the original owner. If related incidents remain active, a low score alone cannot retire them. Operators should still verify end-to-end service health. Other channels and blend mode retain their threshold behavior.
+
+For Telegram rules that send only on state changes, a performance, anomaly or operations symptom at a threshold of at least 0.75 and with all three scores below 0.90 can stay on the incident board without a page. A second eligible observation of the same sender, condition and resource can confirm it. The event and its summary count once. Confirmation uses event time, a minimum spacing of 30 seconds and an age of at most 15 minutes at the window end. Late arrivals beyond that allowance do not count as fresh confirmation. These are initial operating choices. Review them against independently verified incidents and missed alerts when changing window length or producer cadence.
+
+Strong direct failures, important policies and independent high scores retain their priority. Incomplete evidence, including an overfull candidate set, preserves the threshold decision for opening an alert. The confirmation rule applies to openings with a qualifying threshold score. It does not page on every recurrence visible in [Event history](event-history.md).
+
+A notification can show the host, service, program and affected object. For reported loss it can include the validated event class. Identifiers pass privacy checks. The sender comes from the contributing event, including when other services share the window. Do not infer which producer lost data from the name of an aggregate system. A missing or excluded witness can leave an alert without a label. Delayed observations include their event time when available. The notification timestamp on the score line is the window end.
 
 ## Resource measurements
+
+The measurements describe the monitored sender's resource. The LogPulse host participates only if it also reports its own measurements as a source. A log about a failed write is evidence of a failure, not a time series for forecasting.
 
 Use a named emitter, an identifiable sender, a stable source and a stable resource name. Send a flat JSON object as the message. Each line below is a separate example.
 

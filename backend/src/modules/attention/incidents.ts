@@ -23,6 +23,7 @@ export type Incident = {
 };
 export type Observation = {
   key:string; kind:string; resource:string; title:string; detail:string; recovery:boolean;
+  lossClass?:string;
   strong:boolean; axis:number; score:number; at:number; fact:Fact; layer?:string; family?:string; impact?:'storage'|'data_loss';
 };
 
@@ -139,7 +140,7 @@ export function observe(f:Fact): Observation | undefined {
   if (storage) detail='Storage operation failed. Check available capacity, inodes and quotas on the reporting host.';
   if (dropped) detail='Sender reported actual data loss. Verify the consumer, queue capacity and missing interval.';
   const strong = storage || dropped || !!impact || !!denial || axis===1 && score>=0.75 || score>=Math.fround(0.9);
-  return { key, kind, resource:name, family, impact:storage?'storage':dropped?'data_loss':undefined, layer:port?.[1].split('-')[0], title:transition?.endsWith('/stale')?'Health data stale':transition?'Service health changed':dropped?'Data loss reported':storage?'Storage operation failed':(kind==='check' ? axisNames[axis]+' signal' :
+  return { key, kind, resource:name, family, lossClass, impact:storage?'storage':dropped?'data_loss':undefined, layer:port?.[1].split('-')[0], title:transition?.endsWith('/stale')?'Health data stale':transition?'Service health changed':dropped?'Data loss reported':storage?'Storage operation failed':(kind==='check' ? axisNames[axis]+' signal' :
     labels[kind] ?? 'Protocol down'), detail, recovery, strong, axis, score, at, fact:f };
 }
 

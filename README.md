@@ -48,6 +48,11 @@ Migration 042 adds a prioritized incident board, five Mark as OK modes, explicit
 system dependencies and measured resource deadlines. See the [operator guide](docs/attention.md)
 for the upgrade order, telemetry inputs, evidence limits and acknowledgement workflow.
 
+Open [Event history](docs/event-history.md) from an event to compare exact and
+similar messages across systems. Use the timeline, weekday heatmap and arrival
+time to investigate recurrence and delayed reports. The [Telegram guide](docs/attention.md#telegram-and-delayed-reports)
+explains corroboration, sender attribution and evidence of a return.
+
 ## Why LogPulse AI?
 
 ### AI-Powered Analysis

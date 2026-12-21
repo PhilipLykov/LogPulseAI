@@ -1,3 +1,4 @@
+import { EventHistoryButton } from './EventHistory';
 import { useEffect, useState, useCallback } from 'react';
 import { type LogEvent, type TraceEventsResponse, traceEvents } from '../api';
 
@@ -245,6 +246,7 @@ export function TracePanel({ value, anchorTime, onClose, onAuthError }: Props) {
 
                     {expandedEvent === evt.id && (
                       <div className="trace-event-detail">
+                        <EventHistoryButton event={evt}/>
                         <div className="ee-detail-grid">
                           <div className="ee-detail-field">
                             <strong>Event ID:</strong> <code>{evt.id}</code>

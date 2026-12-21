@@ -1,3 +1,4 @@
+import { EventHistoryButton } from './EventHistory';
 import { useEffect, useState, useCallback, useRef, Fragment } from 'react';
 import {
   type LogEvent,
@@ -518,20 +519,21 @@ export function EventExplorerView({ onAuthError }: Props) {
               </tr>
             </thead>
             <tbody>
-              {result.events.map((e) => (
-                <Fragment key={e.id}>
+              {result.events.map((e) => {
+                const eventKey=e.system_id+'/'+e.id+'/'+e.timestamp;
+                return <Fragment key={eventKey}>
                   {/* Main row */}
                   <tr
-                    className={`event-row ${expandedRow === e.id ? 'expanded' : ''}${e.acknowledged_at ? ' event-row-acked' : ''}`}
-                    onClick={() => toggleRow(e.id)}
+                    className={`event-row ${expandedRow === eventKey ? 'expanded' : ''}${e.acknowledged_at ? ' event-row-acked' : ''}`}
+                    onClick={() => toggleRow(eventKey)}
                     tabIndex={0}
                     onKeyDown={(ev) => {
                       if (ev.key === 'Enter' || ev.key === ' ') {
                         ev.preventDefault();
-                        toggleRow(e.id);
+                        toggleRow(eventKey);
                       }
                     }}
-                    aria-expanded={expandedRow === e.id}
+                    aria-expanded={expandedRow === eventKey}
                   >
                     <td style={{ whiteSpace: 'nowrap' }}>
                       {formatEuDate(e.timestamp)}
@@ -584,13 +586,13 @@ export function EventExplorerView({ onAuthError }: Props) {
                     >
                       <span className={e.program ? 'ee-clickable-value' : ''}>{e.program ?? '\u2014'}</span>
                     </td>
-                    <td className={expandedRow === e.id ? 'message-expanded' : 'message-truncated'}>
+                    <td className={expandedRow === eventKey ? 'message-expanded' : 'message-truncated'}>
                       {renderMessage(e.message)}
                     </td>
                   </tr>
 
                   {/* Expanded detail row */}
-                  {expandedRow === e.id && (
+                  {expandedRow === eventKey && (
                     <tr className="ee-detail-row">
                       <td colSpan={7}>
                         <div className="ee-detail-content">
@@ -663,6 +665,7 @@ export function EventExplorerView({ onAuthError }: Props) {
                           )}
 
                           <div className="ee-detail-actions">
+                            <EventHistoryButton event={e}/>
                             <button
                               className={`btn btn-sm ${copiedId === e.id ? 'btn-success-outline' : 'btn-outline'}`}
                               onClick={(ev) => { ev.stopPropagation(); handleCopyEvent(e); }}
@@ -689,8 +692,8 @@ export function EventExplorerView({ onAuthError }: Props) {
                       </td>
                     </tr>
                   )}
-                </Fragment>
-              ))}
+                </Fragment>;
+              })}
             </tbody>
           </table>
         </div>

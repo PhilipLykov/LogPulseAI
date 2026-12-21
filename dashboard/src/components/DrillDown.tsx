@@ -1,5 +1,6 @@
 import { useEffect, useLayoutEffect, useState, useRef, useCallback, Fragment } from 'react';
 import { skippedEventNote, useManualReport } from './useManualReport';
+import { EventHistoryButton } from './EventHistory';
 import { WindowEvidence } from './WindowEvidence';
 import { RuleImpact } from './RuleImpact';
 import {
@@ -1870,6 +1871,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
               </div>
             ) : null}
             <div className="modal-actions">
+              {proofEvent?.timestamp && system.event_source==='postgresql' && <EventHistoryButton event={proofEvent}/>}
               <button className="btn btn-outline" onClick={closeProof}>Close</button>
             </div>
           </div>
@@ -1905,6 +1907,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
               <p className="text-secondary">Could not verify this event for the selected system.</p>
             )}
             <div className="modal-actions">
+              {detailEvent && system.event_source==='postgresql' && <EventHistoryButton event={detailEvent}/>}
               {detailEvent && (
                 <button
                   className={`btn ${copiedId === `detail-${detailEvent.id}` ? 'btn-success-outline' : 'btn-outline'}`}

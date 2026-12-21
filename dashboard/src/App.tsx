@@ -12,6 +12,7 @@ import {
   logout as apiLogout,
   fetchCurrentUser,
 } from './api';
+import { EventHistoryProvider } from './components/EventHistory';
 import { IncidentPanel } from './components/IncidentPanel';
 import { SystemCard } from './components/SystemCard';
 import { DrillDown, type ScoreNotice } from './components/DrillDown';
@@ -218,6 +219,7 @@ function Dashboard({ session, handleLogout }: {
   const roleLabel = currentUser?.role?.replace(/_/g, ' ') ?? '';
 
   return (
+    <EventHistoryProvider allowed={hasPermission(currentUser, 'events:view')} sessionCurrent={sessionCurrent} onAuthError={handleLogout}>
     <div className="app">
       <header className="header">
         <div className="header-left">
@@ -381,5 +383,6 @@ function Dashboard({ session, handleLogout }: {
         </>
       )}
     </div>
+    </EventHistoryProvider>
   );
 }

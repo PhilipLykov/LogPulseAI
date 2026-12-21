@@ -1514,6 +1514,95 @@ export async function unacknowledgeEventGroup(params: AckGroupParams): Promise<{
 
 // ── Fetch events by IDs ───────────────────────────────────────
 
+// Read-only event comparison. The server obtains reference text from the
+// selected event, never from a free-form pattern or a shortened display row.
+export const historyPeriods = ['24h', '7d', 'month', 'year'] as const;
+export type HistoryPeriod = typeof historyPeriods[number];
+export interface HistoryQuery {
+  event_id: string;
+  system_id: string;
+  systems?: string[];
+  sources?: string[];
+  period: HistoryPeriod;
+  threshold: number;
+  timezone: string;
+  clock: 'event' | 'received';
+  as_of?: string;
+  offset?: number;
+  bucket?: string;
+  weekday?: number;
+  hour?: number;
+}
+
+export type HistoryCounts = { total: number; exact: number };
+export interface HistoryExample {
+  id: string;
+  system_id: string;
+  log_source_id: string | null;
+  timestamp: string;
+  received_at: string;
+  message: string;
+  host: string | null;
+  program: string | null;
+  service: string | null;
+  severity: string | null;
+  changes: number;
+  percent: number;
+}
+
+export interface HistoryResult {
+  as_of: string;
+  anchor: Pick<LogEvent, 'id' | 'system_id' | 'timestamp' | 'message'>;
+  periods: Array<HistoryCounts & { period: HistoryPeriod; from: string }>;
+  timeline: Array<HistoryCounts & { start: string; end: string }>;
+  heatmap: Array<HistoryCounts & { weekday: number; hour: number }>;
+  breakdown: Array<HistoryCounts & { system_id: string; name: string }>;
+  systems: Array<{ id: string; name: string }>;
+  sources: Array<{ id: string; system_id: string; name: string }>;
+  examples: HistoryExample[];
+  filtered: number;
+  partial: boolean;
+  reason?: string;
+  coverage_from: string | null;
+  scanned: number;
+  running?: boolean;
+  progress?: number;
+}
+
+export async function fetchEventHistory(query: HistoryQuery, signal: AbortSignal) {
+  const data = await apiFetch<HistoryResult>('/api/v1/events/history', {
+    method: 'POST', body: JSON.stringify(query), signal,
+  });
+  const numeric = (n: number) => Number.isSafeInteger(n) && n >= 0;
+  const stamp = (s: string) => typeof s === 'string' && Number.isFinite(Date.parse(s));
+  const counts = (r: HistoryCounts) => numeric(r?.total) && numeric(r?.exact) && r.exact <= r.total;
+  const permitted = query.systems ?? [query.system_id];
+  const owner = (id: string) => typeof id === 'string' && !!id && (!permitted.length || permitted.includes(id));
+  if (!data || data.anchor?.id !== query.event_id || data.anchor.system_id !== query.system_id ||
+      !stamp(data.anchor.timestamp) || typeof data.anchor.message !== 'string' ||
+      !stamp(data.as_of) || (query.as_of && Date.parse(data.as_of) !== Date.parse(query.as_of)) ||
+      !numeric(data.filtered) || !numeric(data.scanned) || typeof data.partial !== 'boolean' ||
+      (data.running !== undefined && typeof data.running !== 'boolean') ||
+      (data.progress !== undefined && (!Number.isFinite(data.progress) || data.progress<0 || data.progress>100)) ||
+      (data.coverage_from != null && !stamp(data.coverage_from)) ||
+      !Array.isArray(data.systems) || !Array.isArray(data.sources) ||
+      [...data.systems, ...data.sources].some(row => !row?.id || typeof row.name !== 'string') ||
+      !Array.isArray(data.periods) || data.periods.length !== 4 ||
+      !historyPeriods.every(id => data.periods.some(p => p?.period === id && stamp(p.from) && counts(p))) ||
+      !Array.isArray(data.timeline) || data.timeline.some(t => !counts(t) || !stamp(t.start) || !stamp(t.end)) ||
+      !Array.isArray(data.heatmap) || data.heatmap.some(h => !counts(h) || !numeric(h.weekday) ||
+        h.weekday < 1 || h.weekday > 7 || !numeric(h.hour) || h.hour > 23) ||
+      !Array.isArray(data.breakdown) || data.breakdown.some(b => !counts(b) || !owner(b.system_id) || typeof b.name !== 'string') ||
+      !Array.isArray(data.examples) || data.examples.length > 20 ||
+      data.examples.some(row => !row?.id || !owner(row.system_id) || !stamp(row.timestamp) ||
+        typeof row.message !== 'string' || !numeric(row.changes) || !Number.isFinite(row.percent) ||
+        row.percent < 0 || row.percent > query.threshold || (query.clock==='received' && !stamp(row.received_at)) ||
+        (query.sources?.length && (!row.log_source_id || !query.sources.includes(row.log_source_id))))) {
+    throw new Error('Unverified event history');
+  }
+  return data;
+}
+
 export interface EventDetail {
   id: string;
   timestamp: string;

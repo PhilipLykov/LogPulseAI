@@ -145,3 +145,10 @@ The owner requested that mistakes from the review become project rules. Follow t
 - Separate messages for the same interruption, changing counters and repeated process starts inflated the incident count. Verify identity, distinct causes and recovery evidence across windows. Keep independent high scores visible even beyond the displayed sample.
 - A successful test command followed a failed compilation, and a browser check overlapped a rebuild. Check each exit status and test the exact completed artifact before a rollout.
 - Smaller incident lists and cheaper adjacent intervals cannot establish better detection or sustained savings. Record the actual baseline, scope, coverage, costs and unresolved uncertainty.
+
+## 2026-12-21 — Event history and Telegram evidence
+
+- Distinguish event time, receipt time, processing time, window end and notification time. A retry duration inside a message describes the producer's operation. Verify it separately from ingestion delay.
+- Treat exact matches, similar texts, retries, incident identity and corroboration as different quantities. Test a changed state, a different service in the same window, rotated evidence, missing history, late delivery and a confirmed return. Require the same affected object for return messages.
+- Check [Event history](docs/event-history.md) counts across charts, detail pages and system filters. Respect receipt cutoffs, mixed retention, daylight saving and incomplete scans. Measure cold and cached queries separately.
+- Explain which emitter supplies any resource measurements. Distinguish a forecast supported by actual telemetry from an available parser or a direct failure report.

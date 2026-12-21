@@ -18,6 +18,7 @@ import { registerApiKeyRoutes } from './modules/auth/apiKeyRoutes.js';
 import { registerAuditRoutes } from './modules/auth/auditRoutes.js';
 import { registerRoleRoutes } from './modules/roles/routes.js';
 import { registerElasticsearchRoutes } from './modules/elasticsearch/routes.js';
+import { historyRoutes } from './modules/history/routes.js';
 import { attentionRoutes } from './modules/attention/routes.js';
 import { registerNormalBehaviorRoutes } from './modules/normalBehavior/routes.js';
 import { registerDiscoveryRoutes } from './modules/discovery/routes.js';
@@ -82,6 +83,7 @@ export async function buildApp(): Promise<FastifyInstance> {
   await registerConnectorRoutes(app);
   await registerFeaturesRoutes(app);
   await registerEventRoutes(app);
+  await app.register(historyRoutes);
   await registerElasticsearchRoutes(app);
   await registerNormalBehaviorRoutes(app);
   await app.register(attentionRoutes, { prefix: '/api/attention' });
