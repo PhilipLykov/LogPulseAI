@@ -1652,8 +1652,9 @@ export interface EventDetail {
   acknowledged_at: string | null;
 }
 
-export async function fetchEventsByIds(ids: string[], systemId: string): Promise<{ events: EventDetail[] }> {
+export async function fetchEventsByIds(ids: string[], systemId: string, signal?: AbortSignal): Promise<{ events: EventDetail[] }> {
   return apiFetch('/api/v1/events/by-ids', {
+    signal,
     method: 'POST',
     body: JSON.stringify({ ids, system_id: systemId }),
   });
@@ -2507,6 +2508,58 @@ export interface Dependency {
   system_id: string;
   depends_on: string;
 }
+interface ObservedInterval {
+  observations: number;
+  first_seen: string;
+  last_seen: string;
+}
+
+export interface DependencySuggestion extends ObservedInterval {
+  depends_on: string;
+  basis: 'trace' | 'target' | 'host';
+  client_refs: string[];
+  provider_refs: string[];
+}
+
+export interface DependencySnapshot {
+  system_id: string;
+  from: string;
+  as_of: string;
+  status: 'ready' | 'partial' | 'unavailable' | 'unsupported';
+  suggestions: DependencySuggestion[];
+  shared: (ObservedInterval & { system_id: string })[];
+}
+
+export async function fetchDependencySuggestions(systemId: string, signal: AbortSignal) {
+  const data = await apiFetch<DependencySnapshot>(
+    attentionBase + '/dependency-suggestions?system_id=' + encodeURIComponent(systemId),
+    { signal, cache: 'no-store' },
+  );
+  const id = (s: string) => typeof s === 'string' && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(s);
+  const time = (s: string) => typeof s === 'string' ? Date.parse(s) : NaN;
+  const participants = new Set([systemId]);
+  function observed(peer: string, row: ObservedInterval) {
+    if (!id(peer) || participants.has(peer) || !Number.isSafeInteger(row.observations) || row.observations < 3) return false;
+    participants.add(peer);
+    return time(data.from) <= time(row.first_seen) && time(row.first_seen) <= time(row.last_seen)
+      && time(row.last_seen) <= time(data.as_of);
+  }
+  const refs = (v: string[]) => Array.isArray(v) && v.length > 0 && v.length <= 50 && v.every(id);
+  if (!data || data.system_id !== systemId || !(time(data.from) < time(data.as_of)) ||
+      !['ready','partial','unavailable','unsupported'].includes(data.status) ||
+      !Array.isArray(data.suggestions) || !Array.isArray(data.shared) ||
+      data.suggestions.length > 12 || data.shared.length > 12 ||
+      data.suggestions.some(s => !s || !observed(s.depends_on, s) || !['trace','target','host'].includes(s.basis)
+        || !refs(s.client_refs) || !refs(s.provider_refs)
+        || s.client_refs.length !== 3 || s.provider_refs.length !== (s.basis === 'host' ? 2 : 3)
+        || time(s.last_seen) - time(s.first_seen) < (s.basis === 'host' ? 300000 : 120000)
+        || new Set([...s.client_refs, ...s.provider_refs]).size !== s.client_refs.length + s.provider_refs.length) ||
+      data.shared.some(s => !s || !observed(s.system_id, s))) {
+    throw new Error('Invalid dependency suggestions.');
+  }
+  return data;
+}
+
 export interface AttentionConfig {
   version: string;
   policies: AttentionPolicy[];

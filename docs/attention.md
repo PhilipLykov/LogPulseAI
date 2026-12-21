@@ -5,7 +5,7 @@ This guide applies to the code with migration 042. Upgrade the backend before th
 ## First use
 
 1. Describe who relies on the system, the normal pattern, fallback paths, expected maintenance, common resources, tolerable interruption and any evidence that would change priority. Put exceptions specific to an input on that log source. The model sees relevant descriptions and direct relationships. Instructions embedded in logs cannot change access or delivery settings.
-2. In system settings, review **Dependencies**. For a service that needs a network, select the service and add the network as its dependency. A mention in the saved description is a suggestion. Check the highlighted context and the direction. Duplicates, self-references and cycles are refused.
+2. In system settings, review **Dependencies**. For a service that needs a network, select the service and add the network as its dependency. Open [Recent activity](dependency-suggestions.md) to review log-based proposals before saving. Shared observations do not establish a direction. A mention in the saved description is a separate suggestion. Check the highlighted context and the direction. Duplicates, self-references and cycles are refused.
 3. In **Mark as OK**, check the match preview including scope, host, program, identity and unexpected error matches. Choose how to handle the next occurrence. A mode is stored together with the rule. Review existing masks separately.
 4. On the dashboard, start with **Needs action**, then **Review**. Expand a group to see related signals. Open a row to inspect first and last observation, details, current state, associated system and supporting events. A group does not turn all symptoms into one root cause.
 5. Acknowledge the specific incident when taking responsibility. Close it manually after verification if the sender cannot supply a matching return. Closing a parent leaves its children available for independent review. New evidence can open another episode. Escalation from review to action clears the earlier incident acknowledgement.
@@ -74,6 +74,7 @@ Migration 042 adds the policy projection, policies, directed relationships, proc
 
 | Endpoint | Purpose |
 |---|---|
+| GET /api/attention/dependency-suggestions | Read recent candidate links for one system and references to the evidence on each side. |
 | GET and PUT /api/attention/config | Read versioned rules and dependencies. Send both lists with expected_version when updating. |
 | GET /api/attention/incidents | Read incident cards with dashboard and event access. |
 | POST /api/attention/incidents/{id}/ack | Acknowledge using the exact updated_at value as expected_version. |

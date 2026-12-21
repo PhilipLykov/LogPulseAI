@@ -1,3 +1,4 @@
+import {dependencyReview} from './dependencyReview.js';
 import { loadProjection, type Projection } from './correlation.js';
 import type { CauseIncident } from './causeProof.js';
 import { retire } from './customStore.js';
@@ -195,22 +196,33 @@ function incident(row: Record<string, unknown>) {
     ? row.evidence.filter(value => typeof value === 'string') : [] };
 }
 
+async function boardRows(t:Knex) {
+  const query=t('attention_incidents').select(...columns,'data');
+  const combined=t.unionAll([
+    query.clone().whereNot('state','resolved'),
+    query.clone().where('state','resolved').orderBy('last_seen','desc').orderBy('id').limit(100),
+  ],true);
+  const rows=await t.from(combined.as('incidents')).orderByRaw(
+    "state='resolved', CASE level WHEN 'action' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, state='acknowledged', last_seen DESC, id");
+  const owners=new Map(rows.map(r=>[r.id,r.system_id]));
+  // Legacy links crossed systems on timing alone. Expose only local
+  // families via parent_id. Rebuild cross-system proofs from live evidence.
+  for(const r of rows)if(r.parent_id && owners.get(r.parent_id)!==r.system_id)r.parent_id=null;
+  return rows;
+}
+
+export async function suggestionsForSystem(db:Knex,id:string,showShared:boolean) {
+  const result=await dependencyReview(db,id,async(t,at)=>loadProjection(t,await boardRows(t) as CauseIncident[],at));
+  if(result&&!showShared)result.shared=[];
+  return result;
+}
+
 // One MVCC snapshot for visible cards, dependencies, masks, scores and
 // attribution. A timeout on optional evidence must leave all cards usable.
 export async function incidentBoard(db:Knex,allowLinks=true) {
   return db.transaction(async t=>{
     await t.raw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
-    const query=t('attention_incidents').select(...columns,'data');
-    const combined=t.unionAll([
-      query.clone().whereNot('state','resolved'),
-      query.clone().where('state','resolved').orderBy('last_seen','desc').orderBy('id').limit(100),
-    ],true);
-    const rows=await t.from(combined.as('incidents')).orderByRaw(
-      "state='resolved', CASE level WHEN 'action' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, state='acknowledged', last_seen DESC, id");
-    const owners=new Map(rows.map(r=>[r.id,r.system_id]));
-    // Legacy links crossed systems on timing alone. Expose only local
-    // families via parent_id. Rebuild cross-system proofs from live evidence.
-    for(const r of rows)if(r.parent_id && owners.get(r.parent_id)!==r.system_id)r.parent_id=null;
+    const rows=await boardRows(t);
     const incidents=rows.map(({data,...r})=>incident(r));
     if(!allowLinks)return {incidents,groups:[] as Projection['groups'],correlation_status:'ready' as const};
     let projection:Projection;
@@ -244,6 +256,13 @@ export async function attentionRoutes(app: FastifyInstance): Promise<void> {
   const edit=[P.SYSTEMS_VIEW,P.EVENTS_VIEW,P.EVENTS_ACKNOWLEDGE];
   customRoutes(app,db,requireAll(P.SYSTEMS_VIEW,P.EVENTS_VIEW),requireAll(P.SYSTEMS_MANAGE,...edit),
     requireAll(P.SYSTEMS_MANAGE,...edit,P.RAG_USE),actor,busy);
+  app.get('/dependency-suggestions',{preHandler:requireAll(P.SYSTEMS_VIEW,P.EVENTS_VIEW)},async(req,reply)=>{
+    reply.header('Cache-Control','private, no-store');
+    const q=req.query;
+    if(!object(q)||!isId(q.system_id)||Object.keys(q).length!==1)return reply.code(400).send({error:'Choose one system.'});
+    const view=await suggestionsForSystem(db,q.system_id.toLowerCase(),!!req.grantedPermissions?.has(P.DASHBOARD_VIEW));
+    return view??reply.code(404).send({error:'Choose an existing system.'});
+  });
   app.get('/modules',{preHandler:requireAll(P.SYSTEMS_VIEW,P.EVENTS_VIEW)},async(req,reply)=>{
     reply.header('Cache-Control','private, no-store');
     const q=req.query;

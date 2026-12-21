@@ -3,6 +3,7 @@ import {
   ATTENTION_MODES,
   type AttentionConfig, type AttentionMode, type AttentionPolicy, type MonitoredSystem, type NormalBehaviorTemplate,
 } from '../api';
+import { DependencySuggestions } from './DependencySuggestions';
 import { policyDraft, timingError, type PolicyDraft } from '../utils/attention';
 import { modeNames, useAttentionConfig } from './useAttentionConfig';
 
@@ -126,16 +127,23 @@ function wouldCycle(config: AttentionConfig, id: string, other: string) {
   return false;
 }
 
-export function SystemDependencies({ systems, system, onAuthError }: {
+export function SystemDependencies({ systems, system, canManage, onAuthError }: {
+  canManage: boolean;
   systems: MonitoredSystem[];
   system: MonitoredSystem;
   onAuthError: () => void;
 }) {
-  const { config, pending, stale, save, error } = useAttentionConfig(true, onAuthError);
+
   const [selected, setSelected] = useState('');
   const [receipt, setReceipt] = useState('');
+  const provider = useRef<HTMLSelectElement>(null);
+  function select(id: string) {
+    setSelected(id);
+    setReceipt('');
+  }
+  const { config, pending, stale, save, error } = useAttentionConfig(true, onAuthError, () => select(''));
   if (!config) return error || null;
-  const names = new Map(systems.map(s => [s.id, s.name]));
+
   const linked = config.dependencies.filter(e => e.system_id === system.id).map(e => e.depends_on);
   const dependents = config.dependencies.filter(e => e.depends_on === system.id).map(e => e.system_id);
   const choices = systems.filter(s => s.id !== system.id && !linked.includes(s.id));
@@ -145,6 +153,8 @@ export function SystemDependencies({ systems, system, onAuthError }: {
     const name = s.name.toLowerCase();
     frequencies.set(name, (frequencies.get(name) ?? 0) + 1);
   }
+  const names = new Map(systems.map(s => [s.id, frequencies.get(s.name.toLowerCase()) === 1
+    ? s.name : s.name + ' · ' + s.id.slice(0, 8)]));
   const suggestions = choices.flatMap(s => {
     if (!system.description || frequencies.get(s.name.toLowerCase()) !== 1) return [];
     const excerpt = mentionExcerpt(system.description, s.name);
@@ -152,7 +162,7 @@ export function SystemDependencies({ systems, system, onAuthError }: {
   });
   const invalid = !!selected && (!choices.some(s => s.id === selected) || wouldCycle(config, system.id, selected));
   async function update(other: string, add: boolean) {
-    if (!config || pending || stale || !other || (add && invalid)) return;
+    if (!canManage || !config || pending || stale || !other || (add && invalid)) return;
     if (!add && !window.confirm('Remove the dependency of ' + system.name + ' on ' + (names.get(other) || other) + '?')) return;
     const dependencies = add
       ? [...config.dependencies, { system_id: system.id, depends_on: other }]
@@ -170,25 +180,29 @@ export function SystemDependencies({ systems, system, onAuthError }: {
     {dependents.length > 0 && <p>Used by {dependents.map(id => names.get(id) || id).join(', ')}</p>}
     {linked.length > 0 && <div className="attention-links">
       {linked.map(id => <span key={id}>{names.get(id) || id}
-        <button type="button" aria-label={'Remove dependency on ' + (names.get(id) || id)}
-          disabled={pending || stale} onClick={() => void update(id, false)}>×</button>
+        {canManage && <button type="button" aria-label={'Remove dependency on ' + (names.get(id) || id)}
+          disabled={pending || stale} onClick={() => void update(id, false)}>×</button>}
       </span>)}
     </div>}
-    {suggestions.length > 0 && <>
+    {system.event_source !== 'elasticsearch' && <DependencySuggestions key={config.version} systemId={system.id}
+      names={names} selected={selected} reset={() => select('')}
+      choose={canManage ? id => { select(id); provider.current?.focus(); } : undefined}
+      blocked={pending || stale} linked={linked} cyclic={id => wouldCycle(config, system.id, id)} onAuthError={onAuthError} />}
+    {canManage && suggestions.length > 0 && <>
       <p>Mentioned in the saved description. Check the direction before adding a dependency.</p>
       <ul className="attention-mentions">
         {suggestions.map(s => <li key={s.id}>
           <button type="button" className="link-button" disabled={pending || stale} aria-pressed={selected === s.id}
-            onClick={() => { setReceipt(''); setSelected(s.id); }}>{s.name}</button>
+            onClick={() => select(s.id)}>{s.name}</button>
           <q dir="auto">{s.excerpt.before}<mark>{s.excerpt.name}</mark>{s.excerpt.after}</q>
         </li>)}
       </ul>
     </>}
-    {choices.length > 0 && <div className="attention-fields">
+    {canManage && choices.length > 0 && <div className="attention-fields">
       <label>{system.name} depends on
-        <select aria-label="Depends on" value={selected} disabled={pending || stale} onChange={e => { setReceipt(''); setSelected(e.target.value); }}>
+        <select ref={provider} aria-label="Depends on" value={selected} disabled={pending || stale} onChange={e => select(e.target.value)}>
           <option value="">Choose a system</option>
-          {choices.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+          {choices.map(s => <option key={s.id} value={s.id}>{names.get(s.id)}</option>)}
         </select>
       </label>
       <button type="button" className="btn btn-sm btn-outline" disabled={pending || stale || !selected || invalid}

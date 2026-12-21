@@ -297,6 +297,97 @@ test('incident ownership, policies and dependency graph through the authenticate
     assert.equal((await ack(version)).statusCode,409);
   });
 
+  await t.test('dependency discovery requires both read permissions, returns verified references and never changes the graph',async()=>{
+    const review=(system:string,who='reader')=>api('GET','/dependency-suggestions?system_id='+system,undefined,who);
+    assert.equal((await review(a,'dashboard')).statusCode,403);
+    assert.equal((await review('none')).statusCode,400);
+    assert.equal((await review(a+'&days=100')).statusCode,400);
+    assert.equal((await review(randomUUID())).statusCode,404);
+    assert.equal((await review(a)).json().status,'unavailable');
+    await pg.exec(`
+      CREATE TABLE log_sources(id uuid PRIMARY KEY,system_id uuid,selector jsonb,updated_at timestamptz,
+        created_at timestamptz default '2026-01-01');
+      CREATE TABLE event_scores(event_id text,criterion_id int,score real,score_type text,reason_codes jsonb,created_at timestamptz);
+      ALTER TABLE events ADD COLUMN source_ip text, ADD COLUMN trace_id text, ADD COLUMN span_id text,
+        ADD COLUMN service text, ADD COLUMN log_source_id uuid, ADD COLUMN connector_id uuid, ADD COLUMN scored_at timestamptz;
+      ALTER TABLE windows ADD COLUMN system_id uuid, ADD COLUMN trigger text, ADD COLUMN from_ts timestamptz, ADD COLUMN to_ts timestamptz;
+      CREATE TABLE effective_scores(window_id uuid,system_id uuid,criterion_id int,effective_value real,impact jsonb);
+    `);
+    const before=await get();
+    const one=randomUUID(),two=randomUUID(),third=randomUUID(),local=randomUUID();
+    await db('log_sources').insert([one,two,third].map((id,index)=>({
+      id,system_id:[a,b,c][index],selector:JSON.stringify({host:'^worker-'+index+'$'}),
+    })));
+    const target='dispatch.private.internal';
+    const callers:string[]=[],services:string[]=[];
+    const event=async(system_id:string,log_source_id:string,program:string,host:string,source_ip:string,
+      message:string,i:number,service:string|null=null)=>{
+      const timestamp=new Date(Date.now()-1200000+i*180000);
+      const id=randomUUID();
+      await db('events').insert({id,system_id,log_source_id,program,host,source_ip,service,
+        message,timestamp,scored_at:timestamp,received_at:timestamp,acknowledged_at:null});
+      return id;
+    };
+    for(let i=0;i<3;i++){
+      callers.push(await event(a,one,'sender','worker-0','192.0.2.12',JSON.stringify({
+        operation:'store',target,request_id:randomUUID(),outcome:'success',
+      }),i));
+      services.push(await event(b,two,'dispatcher','worker-1','192.0.2.13','secret sample',i,target));
+    }
+    const answer=await review(a);
+    assert.equal(answer.headers['cache-control'],'private, no-store');
+    assert.equal(answer.json().status,'ready');
+    assert.equal(answer.json().suggestions.length,1);
+    const hint=answer.json().suggestions[0];
+    assert.equal(hint.depends_on,b);
+    assert.equal(hint.basis,'target');
+    assert.deepEqual(hint.client_refs,callers);
+    assert.deepEqual(hint.provider_refs,services);
+    assert.doesNotMatch(answer.payload,/192\.0|worker-|private\.internal|secret sample|dispatcher/);
+    const empty=async()=>{
+      const body=(await review(a)).json();
+      assert.equal(body.status,'ready');
+      assert.deepEqual(body.suggestions,[]);
+    };
+    const alt=await event(c,third,'other',target,'192.0.2.14','ordinary unrelated message',2);
+    await empty();await db('events').where({id:alt}).del();
+    await db('system_dependencies').insert(edge(b,a));await empty();
+    await db('system_dependencies').del();
+    await db('events').where({id:callers[1]}).update({acknowledged_at:new Date()});await empty();
+    await db('events').where({id:callers[1]}).update({acknowledged_at:null});
+    await db('log_sources').where({id:two}).update({updated_at:new Date()});await empty();
+    await db('log_sources').where({id:two}).update({updated_at:null});
+    await db('events').where({id:services[0]}).update({message:'x'.repeat(4097)});
+    const limited=(await review(a)).json();
+    assert.equal(limited.status,'partial');
+    assert.deepEqual(limited.suggestions,[]);
+    await db('events').whereIn('id',[...callers,...services]).del();
+    await db('log_sources').where({id:one}).update({selector:JSON.stringify({host:'^server-9$',program:'^collection.*$'})});
+    await db('log_sources').where({id:two}).update({selector:JSON.stringify({source_ip:'192.0.2.93'})});
+    await db('log_sources').insert({id:local,system_id:b,selector:JSON.stringify({source_ip:'127.0.0.1'})});
+    const localLogs:string[]=[],appLogs:string[]=[];
+    for(let i=0;i<3;i++){
+      appLogs.push(await event(a,one,'collection','server-9','127.0.0.1','client '+i,i));
+      localLogs.push(await event(b,local,'agent','server-9','127.0.0.1','private local '+i,i));
+      for(const program of ['kernel','containerd'])await event(b,two,program,'server-9','192.0.2.93','runtime '+i,i);
+    }
+    const host=(await review(a)).json();
+    assert.equal(host.status,'ready');assert.equal(host.suggestions.length,1);
+    const record=host.suggestions[0];
+    assert.equal(record.basis,'host');
+    assert.equal(record.depends_on,b);
+    assert.deepEqual(record.client_refs,appLogs);
+    assert.equal(record.provider_refs.length,2);
+    for(const id of record.provider_refs)assert.ok(!localLogs.includes(id));
+    const mask=randomUUID();
+    await db('normal_behavior_templates').insert({id:mask,system_id:a,enabled:true,pattern_regex:'client 1'});
+    await empty();
+    await db('normal_behavior_templates').where({id:mask}).del();
+    await db('events').whereIn('id',appLogs).update({scored_at:null});
+    await empty();
+    assert.deepEqual(await get(),before);
+  });
+
   await t.test('window idempotence, system deletion, rollback and legacy updated_at compatibility', async () => {
     const window_id = randomUUID();
     await db('windows').insert({id:window_id});

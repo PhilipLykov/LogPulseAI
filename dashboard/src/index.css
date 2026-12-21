@@ -6981,6 +6981,40 @@ dialog.mark-ok-overlay::backdrop { background: transparent; }
 }
 .attention-links button:hover { color: var(--red); }
 .attention-deps .link-button { margin-right: .65em; }
+
+.dep-discovery {
+  border-block: 1px solid var(--border);
+  margin: 12px 0;
+  padding: 10px 0;
+  min-width: 0;
+}
+.dep-discovery small {
+  font-size: .77rem;
+  color: var(--text-muted);
+  display: block;
+}
+.dep-discovery .attention-head .link-button { margin-right: 0; font-size: .81rem; }
+.dep-discovery .attention-head > div { min-width: 0; display: flex; gap: 4px 8px; align-items: center; flex-wrap: wrap; }
+.dep-candidate, .dep-shared {
+  margin-top: 10px;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  padding: 10px 12px;
+}
+.dep-candidate .attention-head span { color: var(--accent); font-size: .78rem; }
+.dep-candidate > small { margin-top: 4px; }
+.dep-review, .dep-shared p { font-size: .81rem; }
+.dep-shared > div { margin-top: 6px; }
+.dep-samples {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  gap: 12px;
+  margin-top: 12px;
+}
+.dep-samples .attention-evidence { max-height: 18rem; overflow-y: auto; }
+.dep-samples .attention-evidence small { margin-top: 4px; }
+.dep-review .attention-tools small { flex: 1 1 180px; }
 .attention-mentions { list-style: none; padding: 0; }
 .attention-mentions li { margin-top: 8px; }
 .attention-mentions button { overflow-wrap: anywhere; max-width: 100%; }

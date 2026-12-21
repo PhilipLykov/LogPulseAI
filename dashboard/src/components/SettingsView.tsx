@@ -758,8 +758,9 @@ export function SettingsView({ onAuthError, currentUser, dashboardSystems, initi
                     </>
                   )}
 
-                  {canConfigureAttention && (
-                    <SystemDependencies key={selectedSystem.id} system={selectedSystem} systems={systems} onAuthError={onAuthError} />
+                  {['systems:view', 'events:view'].every(perm => hasPermission(currentUser ?? null, perm)) && (
+                    <SystemDependencies key={selectedSystem.id + '/' + canConfigureAttention} system={selectedSystem}
+                      systems={systems} canManage={canConfigureAttention} onAuthError={onAuthError} />
                   )}
 
                   {/* Sources section */}
