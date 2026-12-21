@@ -147,6 +147,7 @@ function evidence(row:Witness) {
 
 export async function telegramSignal(
   db:Knex,windowId:string,systemId:string,axis:number,includeOrigin=true,
+  deferred?:{ids:string[];threshold:number},
 ):Promise<TelegramSignal> {
   const current=await witnesses(db,windowId,systemId,axis,false);
   const observations=current.map(evidence).filter((v):v is NonNullable<typeof v>=>!!v);
@@ -190,15 +191,20 @@ export async function telegramSignal(
     // The board retains only the last eight references. Rebuild the
     // incident key from each eligible event in the original owner/window
     // so a delayed send cannot borrow another service's ongoing outage.
-    const openings=await db('attention_incidents as i')
+    const openings:{incident_key:string}[]=await db('attention_incidents as i')
       .where({'i.system_id':systemId})
       .whereRaw("i.data->>'axis'=? AND i.data->>'opened'=?",[String(axis),windowId])
       .whereRaw(`(i.data->>'impact' IN ('data_loss','storage') OR i.kind IN
                   ('write_blocked','service_unavailable','quorum_lost','capacity_deadline'))`)
+      .modify(q=>{
+        if(deferred) q.whereIn('i.id',deferred.ids).where({'i.state':'open','i.level':'action'}).whereNull('i.parent_id');
+      })
       .select('i.incident_key').limit(maximum+1);
     const keys=new Set(openings.map(i=>i.incident_key));
-    const linked=observations.filter(o=>o.impact && o.direct && (o.row.linked || keys.has(o.key)));
-    if (keys.size && !linked.length) return signal;
+    const linked=observations.filter(o=>o.impact && o.direct && (deferred
+      ? !!o.key && keys.has(o.key) && o.row.score>=deferred.threshold
+      : o.row.linked || !!o.key && keys.has(o.key)));
+    if ((deferred||keys.size) && !linked.length) return signal;
     const selected=linked.find(o=>o.impact===impactLabels.data_loss) ?? linked[0] ??
       observations.find(o=>o.row.opening && o.direct) ??
       observations.find(o=>o.impact===impactLabels.data_loss) ??

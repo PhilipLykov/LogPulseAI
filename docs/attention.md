@@ -76,3 +76,11 @@ Migration 042 adds the policy projection, policies, directed relationships, proc
 | POST /api/attention/incidents/{id}/resolve | Close an acknowledged incident using its latest version. |
 
 Restore a previous image that understands migration 042 if rollback is needed. Preserve the database and the incident history. Do not run the down migration on the live system to undo a dashboard deployment.
+
+## Independent Telegram incidents during a cooldown
+
+A second confirmed action can be reported on a system and criterion that already has a delivered alert. If that opening falls inside the channel throttle, the worker retains its original window and schedules delivery after the previous send plus the configured interval. This applies to distinct direct impacts in guarded Telegram windows. Routine repeats, grouped children, silences and already pending transitions do not queue another opening.
+
+The worker stores the incident IDs with the pending delivery. Before each attempt it matches an open action from that exact window to its eligible event and origin. It rechecks the score, channel and current threshold. An operator ACK, closure, exclusion, changed attribution or missing evidence cancels the pending notice. A different ongoing failure cannot replace the original sender. A failed verification query defers the attempt. A delayed message reports the original observation time when the delay exceeds the delivery freshness limit.
+
+To test this behavior, use an isolated Telegram stub with a 300-second cooldown, an existing storage issue, then an independent confirmed loss in a separate queue before the interval ends. Verify the due time, one delivery, the correct second origin and cleanup. Repeat with an event ACK, manual incident closure and a rejected send followed by an ACK.

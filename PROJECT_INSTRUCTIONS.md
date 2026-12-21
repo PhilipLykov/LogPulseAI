@@ -171,3 +171,4 @@ The owner requested that mistakes from the review become project rules. Follow t
 - Recheck both current and peak explanations when a secondary criterion changes. Keep one proof per window and criterion. Confirm that a low threshold cannot promote a review into an alert on a retry or replacement.
 - Check time of manual closure against event time, assessment time and receipt time. Do not reuse a previously closed series as confirmation of a new opening. Preserve independent high evidence, the existing audit trail and later episodes.
 - Include observed coverage and zero-change controls for sparse axes. Keep fault injection isolated and report it separately from measured incidents.
+- Exercise a second independent cause inside a nonzero channel cooldown. Check scheduling, the exact matching sender and cancellation after event or incident ACK. Test that another ongoing issue cannot substitute for a withdrawn cause.
