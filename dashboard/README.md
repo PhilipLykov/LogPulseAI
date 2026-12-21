@@ -20,6 +20,12 @@ Open **Settings → Systems & Sources → Custom modules** on a PostgreSQL syste
 
 Viewing requires `systems:view` and `events:view`. Editing also requires `systems:manage` and `events:acknowledge`. AI drafts additionally require `rag:use`. Run `node bench/custom-modules.cjs` with the same built assets, Playwright and Chrome as above. Its browser scenarios simulate API replies without contacting a provider.
 
+## Operational risk
+
+When multiple items fail or separate senders report the same elevated pattern and raise the operational risk score, the card shows its previous value in the same window, the adjusted value and the number of items or senders involved. Open **Operational Risk** under a system and use **Scored event period** to compare **Latest window** with **Peak window**. The breakdown shows the saved adjustment alongside the original event maximum and meta-analysis. The rate reflects comparable logged outcomes only. A missing rate means the denominator was unavailable. The score is a measure of risk and is independent of any individual notification rule.
+
+Build with an empty `VITE_API_URL` and run `node dashboard/bench/score-impact.cjs` with Playwright and `CHROME_BIN` to check the isolated desktop and mobile scenarios.
+
 ## Event history
 
 Expand an event under **Events**, or open an example in a report, incident or trace. Choose **Event history**. The panel requires `events:view` and a stored PostgreSQL event. It opens with the reference system, the last 24 hours, local time and a 20% character edit limit.

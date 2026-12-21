@@ -380,7 +380,22 @@ export function getAuditExportUrl(params?: { format?: string; from?: string; to?
 
 // ── Types ────────────────────────────────────────────────────
 
+export interface ServiceImpact {
+  version: 1;
+  kind: 'operation' | 'fleet';
+  base: number;
+  floor: number;
+  failures: number;
+  successes: number;
+  subjects: number;
+  instants: number;
+  span_seconds: number;
+  rate: number | null;
+  reason: string;
+}
+
 export interface SystemScoreInfo {
+  impact?: ServiceImpact;
   effective: number;
   meta: number | null;
   max_event: number;

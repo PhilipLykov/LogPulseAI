@@ -44,8 +44,9 @@ import { recordLlmFailure, recordLlmSuccess, ZERO_SCORE_WINDOW_SUMMARY } from '.
 import type { EventSource, WindowEvidence } from '../../services/EventSource.js';
 import { windowOrigins } from '../../services/EventSource.js';
 import { gatewayExample, unchangedGatewayEvidence, verifiedGatewayGroups, gatewayCandidates, gatewayPrefix, sameGateway, updateGatewayGroups, type Groups } from './gatewayGroup.js';
+import { hasImpact, loadImpacts, impactHint } from '../attention/serviceImpact.js';
 import { repeatedFailures } from './repeatedFailures.js';
-import { calculateEffectiveScore, loadScorePolicy, type ScorePolicy } from './systemScore.js';
+import { scoredWindow, loadScorePolicy, type ScorePolicy } from './systemScore.js';
 
 /** Default number of previous window summaries to include as context. */
 const DEFAULT_CONTEXT_WINDOW_SIZE = 5;
@@ -253,6 +254,7 @@ export async function metaAnalyzeWindow(
   const snapshot = await db.transaction(async trx => {
     await trx.raw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
     const revision = await normalRevision(trx, system.id);
+    policy.impactColumn=await hasImpact(trx);
     const source = getEventSource(system, trx);
     if (!source.getWindowEvidence) {
       return { external: true, revision, templates: await loadNormalBehaviorTemplates(trx, system.id) } as const;
@@ -262,6 +264,9 @@ export async function metaAnalyzeWindow(
     });
     if (data.active && !data.pending && policy.mode === 'guarded' && system.event_source !== 'elasticsearch') {
       Object.assign(policy, await repeatedFailures(trx, windowId));
+      if(policy.impactColumn && window.trigger==='time' && data.maxima.operational_risk>=Math.fround(.35)) {
+        policy.impact=(await loadImpacts(trx,[windowId])).get(windowId);
+      }
     }
     return { external: false, revision, data } as const;
   });
@@ -623,10 +628,11 @@ export async function metaAnalyzeWindow(
     const scope = sourceScope(new Map(sources.map(s => [s.id, s])),
       representatives.map(e => e.sourceId), safe);
     const labels = scope.entries.map(s => s.label);
+    const measuredScope=!customPrompts.metaSystemPrompt ? impactHint(policy.impact,representatives) : undefined;
     requestStartedAtMs = Date.now();
     ({ result, usage } = await metaAdapter.metaAnalyze(
       eventsForLlm,
-      [description, ...(boundedAttempt
+      [description, ...(measuredScope?[measuredScope]:[]), ...(boundedAttempt
         ? ['Only one deferred operation accounts for the elevated observations. Check scope, urgency and other independent evidence.'] : []),
         `UTC window [${window.from_ts}, ${window.to_ts}). ${evidence.active} eligible events. Peaks before sampling: ${JSON.stringify(evidence.maxima)}. Numbered entries are representatives.`,
       ].join('\n'),
@@ -1144,15 +1150,20 @@ async function saveWindowScores(
   trx: Knex.Transaction, windowId: string, systemId: string,
   meta: Record<string, number>, maxima: Record<string, number>, policy: ScorePolicy,
 ): Promise<void> {
+  if(policy.impact) {
+    const verified=(await loadImpacts(trx,[windowId])).get(windowId);
+    if(verified?.fingerprint!==policy.impact.fingerprint)
+      throw new WindowNotReadyError('Operation evidence changed during analysis');
+  }
   const updated_at = new Date().toISOString();
   const rows = CRITERIA.map(({ id, slug }) => ({
     window_id: windowId, system_id: systemId, criterion_id: id, updated_at,
     meta_score: meta[slug], max_event_score: maxima[slug],
-    effective_value: calculateEffectiveScore(meta[slug], maxima[slug], { ...policy, criterion: slug }),
+    ...scoredWindow(meta[slug], maxima[slug], { ...policy, criterion: slug }),
   }));
   await trx('effective_scores').insert(rows)
     .onConflict(['window_id', 'system_id', 'criterion_id'])
-    .merge(['effective_value', 'meta_score', 'max_event_score', 'updated_at']);
+    .merge(['effective_value', 'meta_score', 'max_event_score', 'updated_at',...(policy.impactColumn?['impact']:[])]);
 }
 
 /** ES has a finite search result window. Never publish an incomplete assessment. */

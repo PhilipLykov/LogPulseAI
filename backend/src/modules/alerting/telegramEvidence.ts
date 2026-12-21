@@ -1,3 +1,5 @@
+import { v5 as uuidv5 } from 'uuid';
+import { loadImpacts, type ServiceImpact } from '../attention/serviceImpact.js';
 import type { Knex } from 'knex';
 import {enabledModules,delivery} from '../attention/modules.js';
 import { observe, type Fact } from '../attention/incidents.js';
@@ -220,6 +222,63 @@ export type TelegramTransition={
   rule_id:string;system_id:string;channel_id:string;criterion_id:number;
 };
 
+
+// The outbox id is also the committed receipt and webhook idempotency key.
+// Ordinary notifications (including SQL replacement rows) use UUIDv4.
+// Reserve UUIDv5 on axis 6 for a named proof. It remains recognizable after
+// ACK, rescoring, or pruning a window, without storing event text anywhere.
+export const aggregateReceipt = (criterion:number,id?:string)=>
+  criterion===6 && id?.[14]==='5';
+
+export function impactDeliveryId(key:TelegramTransition,windowId:string,fingerprint:string) {
+  return uuidv5(JSON.stringify(['logpulse/service-impact/v1',key.rule_id,key.channel_id,
+    key.system_id,key.criterion_id,windowId,fingerprint]),uuidv5.URL);
+}
+
+export function canPage(impact:ServiceImpact|null|undefined,score:number,end:string|Date,now:Date) {
+  const age=+now-millis(end);
+  return !!impact && impact.version===1 && impact.kind==='operation' &&
+    Number.isFinite(impact.floor) && impact.floor>=.8 && impact.floor<=1 &&
+    Math.fround(impact.floor)===Math.fround(score) &&
+    Number.isFinite(impact.base) && impact.base>=0 && impact.base<impact.floor &&
+    Number.isFinite(impact.failures) && impact.failures>0 && Number.isFinite(impact.successes) && impact.successes>0 &&
+    impact.rate!==null && Number.isFinite(impact.rate) && impact.rate>0 && impact.rate<1 &&
+    typeof impact.fingerprint==='string' && /^[a-f0-9]{64}$/.test(impact.fingerprint) &&
+    age>=0 && age<=300000;
+}
+
+/** Recompute from the whole eligible window. A changed proof cannot borrow a
+ * high score from new evidence or an unrelated incident in the same window. */
+export async function impactNotice(db:Knex,item:TelegramTransition & {
+  id:string;window_id:string;window_end:Date;checked_score:number;impact?:ServiceImpact|null;
+}) {
+  const stored=item.impact;
+  if(!stored||!canPage(stored,item.checked_score,item.window_end,new Date())||
+     item.id!==impactDeliveryId(item,item.window_id,stored.fingerprint)) return;
+  const proof=(await loadImpacts(db,[item.window_id])).get(item.window_id);
+  if(!proof||proof.fingerprint!==stored.fingerprint||
+     !canPage(proof,item.checked_score,item.window_end,new Date())||!proof.refs.length) return;
+  // Never take an origin from another high score. Request only vetted
+  // reference IDs and omit the raw messages even on a failed lookup.
+  const refs=await db('windows as w').join('events as e','e.system_id','w.system_id')
+    .where({'w.id':item.window_id,'w.system_id':item.system_id,'w.trigger':'time'})
+    .whereIn('e.id',proof.refs).whereNull('e.acknowledged_at')
+    .whereRaw('e.timestamp>=w.from_ts AND e.timestamp<w.to_ts')
+    .whereRaw("e.received_at>=e.timestamp-interval '60 seconds' AND e.received_at<=now()+interval '60 seconds'")
+    .whereRaw("e.timestamp>=now()-interval '15 minutes'")
+    .whereRaw(VERIFIED_ASSESSMENT_SQL).whereRaw(NOT_NORMAL_SQL)
+    .orderBy('e.timestamp','desc').limit(proof.refs.length+1)
+    .select('e.id','e.system_id','e.host','e.program','e.service','e.timestamp');
+  if(refs.length!==proof.refs.length||new Set(refs.map(r=>r.id)).size!==refs.length||
+     Date.now()-millis(refs[0].timestamp)>300000) return;
+  const latest=refs[0];
+  const origin=telegramOrigin({...latest,score:0,axis:6,message:''},await loadPrivacyFilterConfig(db))
+    ?? 'Event '+latest.id.slice(0,8);
+  const impact=proof.failures+' of '+(proof.failures+proof.successes)+' recorded operations failed across '+
+    proof.subjects+' items. Check service impact.';
+  return {origin,impact};
+}
+
 // A score drop is not proof of recovery. Hold active incidents through
 // unrelated windows. Manual closure, expiry or missing evidence may retire
 // a score episode silently. Only a matching return can notify a recipient.
@@ -227,7 +286,7 @@ export async function telegramReturn(t:Knex,windowId:string,key:TelegramTransiti
     notice?:{origin?:string; delayedAt?:string}) {
   const {rows}=await t.raw<{rows:{active:boolean; matched:boolean; n:number; last_id:string}[]}>(`
     WITH receipt AS (
-      SELECT h.window_id,h.state FROM alert_history h
+      SELECT h.id,h.window_id,h.state,h.criterion_id FROM alert_history h
       WHERE h.rule_id=? AND h.channel_id=? AND h.system_id=? AND h.criterion_id=?
         AND NOT EXISTS (SELECT FROM app_config b WHERE b.key='alert_recipient:'||h.channel_id
           AND b.value->'since' > to_jsonb(extract(epoch FROM h.created_at)))
@@ -245,6 +304,7 @@ export async function telegramReturn(t:Knex,windowId:string,key:TelegramTransiti
             AND ${VERIFIED_ASSESSMENT_SQL} AND ${NOT_NORMAL_SQL}
         ),false)) AS matched
     FROM windows w JOIN receipt h ON h.state='firing'
+      AND NOT (h.criterion_id=6 AND substring(h.id::text,15,1)='5')
     JOIN windows original ON original.id=h.window_id AND original.system_id=w.system_id
     JOIN attention_incidents i ON i.system_id=w.system_id AND i.kind NOT IN ('custom','specialist')
     WHERE w.id=? AND w.system_id=? AND w.trigger='time'

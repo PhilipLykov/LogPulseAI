@@ -4,7 +4,36 @@ import { calculateEffectiveScore } from '../pipeline/systemScore.js';
 import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
 import { EVENT_OR_SKIP_JOIN, hasNormalSkip, NORMAL_SKIP, VERIFIED_ASSESSMENT_SQL } from '../pipeline/normalSkip.js';
 
-type Value = { effective: number; meta: number | null; max_event: number };
+type Impact = {
+  version: 1;
+  kind: 'operation' | 'fleet';
+  base: number;
+  floor: number;
+  failures: number;
+  successes: number;
+  subjects: number;
+  instants: number;
+  span_seconds: number;
+  rate: number | null;
+  reason: string;
+};
+
+type Value = { effective: number; meta: number | null; max_event: number; impact?: Impact };
+
+// Dashboard access does not imply access to evidence IDs. Keep a positive
+// allowlist and reject a stale adjustment if the score has been replaced.
+function explanation(raw: unknown, axis: number, effective: number): Pick<Value,'impact'> {
+  if (axis !== 6 || !raw || typeof raw !== 'object') return {};
+  const { version, kind, base, floor, failures, successes, subjects, instants, span_seconds, rate, reason } = raw as Impact;
+  if (version !== 1 || (kind !== 'operation' && kind !== 'fleet') ||
+      !Number.isFinite(base) || !Number.isFinite(floor) || base < 0 || base >= floor || floor > 1 ||
+      Math.fround(floor) !== Math.fround(effective) ||
+      ![failures,successes,subjects,instants].every(n => Number.isSafeInteger(n) && n >= 0) ||
+      !Number.isFinite(span_seconds) || span_seconds < 0 ||
+      (rate !== null && (!Number.isFinite(rate) || rate < 0 || rate > 1)) ||
+      typeof reason !== 'string' || reason.length > 256) return {};
+  return { impact: { version, kind, base, floor, failures, successes, subjects, instants, span_seconds, rate, reason } };
+}
 type Peak = Value & { window_id: string; from: Date; to: Date };
 interface SystemScores {
   system_id: string;
@@ -75,12 +104,18 @@ export async function systemScores(db: Knex, since: string, until: string): Prom
       WHERE (NOT w.assessed OR w.empty_meta) AND w.event_source IS DISTINCT FROM 'elasticsearch'
     )
     SELECT w.*, c.criterion_id, s.effective_value, s.meta_score, s.max_event_score,
+      CASE WHEN c.criterion_id=6 THEN to_jsonb(s)->'impact' END AS current_impact,
+      CASE WHEN c.criterion_id=6 THEN to_jsonb(ps)->'impact' END AS peak_impact,
       v.any_active,v.any_pending,v.maxima->>c.criterion_id::text AS maximum,
       p.window_id AS peak_id, p.from_ts AS peak_from, p.to_ts AS peak_to,
       p.effective_value AS peak_effective, p.meta_score AS peak_meta, p.max_event_score AS peak_max
     FROM current_windows w CROSS JOIN unnest(?::int[]) c(criterion_id)
     LEFT JOIN effective_scores s ON s.window_id=w.id AND s.system_id=w.system_id AND s.criterion_id=c.criterion_id
     LEFT JOIN peaks p ON p.system_id=w.system_id AND p.criterion_id=c.criterion_id
+    -- Keep the wide evidence payload out of the peak sort. Fetch only
+    -- the winning operational score, including during a rolling upgrade.
+    LEFT JOIN effective_scores ps ON ps.window_id=p.window_id AND ps.system_id=p.system_id
+      AND ps.criterion_id=p.criterion_id AND ps.criterion_id=6
     LEFT JOIN provisional v ON v.id=w.id
     ORDER BY w.name, w.system_id, c.criterion_id
   `, [since, until, CRITERIA.map(c => c.id)]);
@@ -101,6 +136,7 @@ export async function systemScores(db: Knex, since: string, until: string): Prom
     }
     if (row.peak_id != null) {
       system.peak_scores[criterion.slug] = {
+        ...explanation(row.peak_impact, criterion.id, Number(row.peak_effective)),
         window_id: row.peak_id, from: row.peak_from, to: row.peak_to,
         effective: Number(row.peak_effective), meta: Number(row.peak_meta), max_event: Number(row.peak_max),
       };
@@ -109,6 +145,7 @@ export async function systemScores(db: Knex, since: string, until: string): Prom
     if (row.assessed && !row.empty_meta && row.effective_value != null && (complete || row.event_source === 'elasticsearch')) {
       system.score_status = 'ready';
       system.scores[criterion.slug] = {
+        ...explanation(row.current_impact, criterion.id, Number(row.effective_value)),
         effective: Number(row.effective_value), meta: Number(row.meta_score), max_event: Number(row.max_event_score),
       };
     } else if ((!row.assessed || row.empty_meta) && complete) {

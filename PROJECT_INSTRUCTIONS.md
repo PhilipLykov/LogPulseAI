@@ -160,3 +160,8 @@ The owner requested that mistakes from the review become project rules. Follow t
 - Check the scope of a delayed operation independently from service impact. Match completion to the same sender, target, operation, level and event order. Preserve isolated but consequential failures and keep recommendations distinct from operator actions.
 - Keep custom modules scoped to their log source, program and sender. Require an operator preview of the exact draft before activation. Surface filtered transitions separately, including the direction. An AI suggestion cannot grant permissions, change scope or establish recovery.
 - Compare specialist matching in preview and scheduled windows. Keep model hints, per-item observations and independent Telegram evidence separate. Preserve examples from distinct sources when request identity is uncertain.
+
+## Operational scope across events
+
+- Guarded scoring may raise a system's operational score using corroborated failures across resources. Keep program-specific syntax in decoders, separate senders and preserve roles and fallbacks in the model context.
+- Check the [impact policy](docs/service-impact.md) on the same input in publication, ACK/Undo, rule changes and delivery. An unknown traffic denominator and a drop below a threshold cannot establish a recovery.

@@ -237,3 +237,7 @@ cache semantics](docs/impact-and-upgrade.md).
 ## Shared evidence and specialist analysis
 
 The [module guide](docs/analysis-modules.md) defines optional formats and the guarded single-operation check. Separate event impact from system scope. The event and its generated summary provide one observation. A successful operation can confirm a matching stage. System restoration requires current evidence about the affected service. Use source context at scoring and summary time, including on cache lookups.
+
+## Measured scope in scheduled windows
+
+See [Operational impact across events](docs/service-impact.md). Version 043 retains the original score, event peak and model judgement. Guarded PostgreSQL time windows add a local assessment of scope and duration. A high-confidence, fresh observed failure fraction may trigger an alert after revalidation. Review-only evidence cannot trigger an independent page. Explanations belong to their own latest or peak window.

@@ -1,4 +1,5 @@
-import { useId } from 'react';
+import { Fragment, useId } from 'react';
+import { ScoreImpact } from './ScoreImpact';
 import type { DashboardSystem, SystemScoreInfo } from '../api';
 import { formatEuDateTime } from '../utils/dateTime';
 
@@ -138,24 +139,30 @@ export function SystemScores({ system, historyDays, ...barProps }: SystemScoresP
       {status === 'pending' && <p className="assessment-note">The latest window has no complete scores yet.</p>}
       {status === 'no_data' && <p className="assessment-note">No eligible data is available for a current score.</p>}
       {measured && <ScoreBars scores={system.scores} provisional={status === 'provisional'} {...barProps} />}
+      {status === 'ready' && <ScoreImpact score={system.scores.operational_risk} />}
       {highest && (historyDays != null ? (
         <details className="score-peaks">
           <summary>Peak scores over {historyDays} day{historyDays === 1 ? '' : 's'}</summary>
           <p className="assessment-note">Each date shows when that criterion’s peak window ended.</p>
           {peaks.map(({ slug, score }) => (
-            <div className="score-peak-row" key={slug}>
-              <span>{CRITERIA_LABELS[slug]}</span>
-              <strong>{Math.round(score.effective * 100)}%</strong>
-              <time dateTime={score.to} title={formatEuDateTime(score.from) + ' – ' + formatEuDateTime(score.to)}>
-                {formatEuDateTime(score.to, { includeSeconds: false })}
-              </time>
-            </div>
+            <Fragment key={slug}>
+              <div className="score-peak-row">
+                <span>{CRITERIA_LABELS[slug]}</span>
+                <strong>{Math.round(score.effective * 100)}%</strong>
+                <time dateTime={score.to} title={formatEuDateTime(score.from) + ' – ' + formatEuDateTime(score.to)}>
+                  {formatEuDateTime(score.to, { includeSeconds: false })}
+                </time>
+              </div>
+              {slug === 'operational_risk' && <ScoreImpact score={score} />}
+            </Fragment>
           ))}
         </details>
       ) : (
         <div className="score-peaks">
           <span>Period peak · {CRITERIA_LABELS[highest.slug]} <strong>{Math.round(highest.score.effective * 100)}%</strong></span>
           <time dateTime={highest.score.to}>{formatEuDateTime(highest.score.to, { includeSeconds: false })}</time>
+          {highest.slug === 'operational_risk' && (status !== 'ready' || highest.score.window_id !== system.latest_window?.id) &&
+            <ScoreImpact score={highest.score} />}
         </div>
       ))}
     </div>

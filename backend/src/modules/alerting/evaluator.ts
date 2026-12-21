@@ -1,4 +1,5 @@
-import { boundedEvidence, telegramSignal, telegramReturn } from './telegramEvidence.js';
+import type { ServiceImpact } from '../attention/serviceImpact.js';
+import { aggregateReceipt, canPage, impactDeliveryId, impactNotice, boundedEvidence, telegramSignal, telegramReturn } from './telegramEvidence.js';
 import { attentionForAlert } from '../attention/windows.js';
 import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'node:crypto';
@@ -41,6 +42,9 @@ interface Observation {
   system_id: string;
   criterion_id: number;
   effective_value: number;
+  impact_score?: number;
+  impact?: ServiceImpact|null;
+  pending_impact?: boolean;
   max_event_score?: number;
   meta_score?: number;
   guarded?: boolean;
@@ -96,8 +100,19 @@ async function lastReceipt(trx: Knex, key: {rule_id:string; system_id:string; cr
   return trx('alert_history as h').where({ ...key, channel_id: channel })
     .whereRaw(`NOT EXISTS (SELECT 1 FROM app_config b WHERE b.key='alert_recipient:'||h.channel_id
       AND b.value->'since' > to_jsonb(extract(epoch FROM h.created_at)))`)
-    .orderBy('created_at','desc').orderBy('id','desc').first('state','created_at');
+    .orderBy('created_at','desc').orderBy('id','desc').first('state','created_at','id');
 }
+
+
+// A service review must never satisfy a channel threshold by accident,
+// including retries and replacement rows. Keep PG REAL round trips identical
+// to a normal score. Older schemas have no impact column.
+const baseScore=`CASE WHEN es.criterion_id=6 AND to_jsonb(es)->>'impact' IS NOT NULL THEN
+  CASE WHEN to_jsonb(es)->'impact'->'base' BETWEEN '0'::jsonb AND '1'::jsonb
+    AND es.effective_value BETWEEN 0 AND 1
+    THEN least((to_jsonb(es)->'impact'->>'base')::real,es.effective_value) END
+  ELSE es.effective_value END`;
+const namedOpening="q.criterion_id=6 AND q.state='firing' AND substring(q.id::text,15,1)='5'";
 
 // The alias is always supplied by our SQL. Recheck silences on retries, too.
 function silenceSql(alias: 'es' | 'q'): string {
@@ -173,7 +188,10 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
              r.send_recovery AND r.enabled AND c.enabled AS send_recovery,
              CASE WHEN c.type='telegram' THEN c.config->>'chat_id' END AS chat_ref,
              binding.value->>'recipient' AS previous_recipient,
-             es.system_id, es.criterion_id, es.effective_value, es.max_event_score, es.meta_score,
+             es.system_id, es.criterion_id, ${baseScore} AS effective_value, es.max_event_score, es.meta_score,
+             es.effective_value AS impact_score, to_jsonb(es)->'impact' AS impact,
+             es.criterion_id=6 AND EXISTS (SELECT FROM alert_outbox q WHERE q.rule_id=r.id
+               AND q.system_id=es.system_id AND ${namedOpening}) AS pending_impact,
              w.to_ts::text AS window_end, now() AS observed_at,
              a.state, a.last_firing_at, (NOT r.enabled OR NOT c.enabled OR ${silenceSql('es')}) AS silenced,
              EXISTS (SELECT 1 FROM alert_outbox q WHERE q.rule_id = r.id
@@ -216,10 +234,13 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
           row.pending=false;
         }
       }
+      if (row.effective_value==null) continue;
       let retain = guarded;
       let unconfirmed = false;
+      const receipt = row.state==='firing' && (row.pending || row.criterion_id===6 && row.last_firing_at)
+        ? await lastReceipt(trx,key,row.channel_id) : undefined;
+      const aggregateEpisode=row.pending_impact || aggregateReceipt(row.criterion_id,receipt?.id);
       if (row.pending && row.state === 'firing') {
-        const receipt = await lastReceipt(trx,key,row.channel_id);
         if (!row.last_firing_at && receipt?.state === 'firing') {
           // The timer may not have reconciled a muted low followed by a
           // muted high. Never remove an attempted or in-flight transition.
@@ -248,12 +269,27 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
         // outage, security finding or critical symptom from another sender.
         || guardedTelegram && (i.data.strong || i.kind==='availability' || i.data.mode==='important')
       ));
-      let next = decideAlert({ ...row, silenced:row.silenced || held, guarded: retain, distinctImpact });
+      const aggregate = row.criterion_id===6 && guarded && owner.evidence && row.impact &&
+        row.effective_value<limit && row.impact_score!=null && row.impact_score>=limit &&
+        canPage(row.impact,row.impact_score,row.window_end,row.observed_at) ? row.impact : undefined;
+      if(aggregate) {
+        // One notification per episode, even when ordinary reminders are enabled.
+        row.effective_value=row.impact_score!;
+        row.notify_only_on_state_change=true;
+      } else if(aggregateEpisode && !row.pending && row.effective_value>=limit) {
+        // A named aggregate receipt cannot silence an independent direct high.
+        row.last_firing_at=null;
+      }
+      let next = decideAlert({ ...row, silenced:row.silenced || held, guarded: retain,
+        distinctImpact:aggregate ? false : distinctImpact });
       if (!next) continue;
+      // The aggregate is evidence for one period. A lower score or an unrelated
+      // incident return never authorizes a recovery for that period.
+      if (aggregateEpisode && next.state==='resolved') next={...next,enqueue:false};
       // A follow-up may be promoted to an opening if ACK revokes the
-      // outstanding retry. Apply the same evidence gate before recording it.
-      let followup=unconfirmed && !row.silenced && next.state==='firing' && !next.enqueue;
-      if ((next.enqueue || followup) && guardedTelegram) {
+      // outstanding retry. Only a direct high can replace a cancelled opening.
+      let followup=!aggregate && unconfirmed && !row.silenced && next.state==='firing' && !next.enqueue;
+      if ((next.enqueue || followup) && guardedTelegram && !aggregate) {
         if (next.state==='firing' && row.notify_only_on_state_change && [2,4,6].includes(row.criterion_id)
             && limit>=.75 && row.effective_value<.9 && (row.max_event_score??0)<Math.fround(.9)
             && (row.meta_score??0)<Math.fround(.9) && !distinctImpact) {
@@ -304,7 +340,8 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
       updates.push({ ...key, observed_until: row.window_end, state: next.state, last_firing_at: next.last_firing_at });
       if (next.enqueue) {
         deliveries.push({
-          ...key, id: uuidv4(), channel_id: row.channel_id, window_id: windowId, window_end: row.window_end,
+          ...key, id: aggregate?impactDeliveryId({...key,channel_id:row.channel_id},windowId,aggregate.fingerprint):uuidv4(),
+          channel_id: row.channel_id, window_id: windowId, window_end: row.window_end,
           state: next.state, score: row.effective_value, threshold: next.threshold,
         });
       }
@@ -335,6 +372,7 @@ interface Delivery {
   criterion_id: number;
   score: number;
   checked_score: number;
+  impact?: ServiceImpact|null;
   threshold: number;
   window_end: Date;
   channel_type: string;
@@ -353,7 +391,8 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
   const { rows } = await db.raw<{ rows: Claim[] }>(`
     WITH claim AS (
       SELECT q.*, a.state AS current_state, a.last_firing_at, a.observed_until,
-             binding.value->>'recipient' AS recipient, es.effective_value AS checked_score,
+             binding.value->>'recipient' AS recipient, checked.score AS checked_score,
+             to_jsonb(es)->'impact' AS impact,
              (c.type='telegram' AND to_jsonb(m)->>'event_source'='postgresql'
                AND to_regclass('public.attention_windows') IS NOT NULL AND EXISTS (
                  SELECT 1 FROM windows w WHERE w.id=q.window_id AND w.system_id=q.system_id
@@ -363,9 +402,9 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
              -- the same measurement below both limits. Compare decimal values
              -- as read by the evaluator: a double threshold can sit between REALs.
              (q.state='resolved' AND (
-                es.effective_value IS NULL OR es.effective_value NOT BETWEEN 0 AND 1
-                OR to_jsonb(es.effective_value) >= to_jsonb(q.threshold)
-                OR to_jsonb(es.effective_value) >= limits.active
+                checked.score IS NULL OR checked.score NOT BETWEEN 0 AND 1
+                OR to_jsonb(checked.score) >= to_jsonb(q.threshold)
+                OR to_jsonb(checked.score) >= limits.active
                 -- Mirror decideAlert's hold after a guarded score change.
                 OR (es.criterion_id IN (1,6) AND es.max_event_score >= 0.9::real
                   AND es.meta_score >= 0.4::real AND limits.active <= '0.8'::jsonb
@@ -377,10 +416,12 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
              (r.trigger_config->>'criterion_id' IS NOT NULL
                AND r.trigger_config->>'criterion_id' <> q.criterion_id::text) OR
              (q.state='resolved' AND NOT r.send_recovery) OR
+             (${namedOpening} AND (policy.guarded IS NOT TRUE OR a.observed_until>q.window_end
+                OR now()-q.window_end>interval '5 minutes' OR to_jsonb(es)->>'impact' IS NULL)) OR
              (q.state='firing' AND (
-                es.effective_value IS NULL OR es.effective_value NOT BETWEEN 0 AND 1
-                OR to_jsonb(es.effective_value) < to_jsonb(q.threshold)
-                OR to_jsonb(es.effective_value) < limits.active
+                checked.score IS NULL OR checked.score NOT BETWEEN 0 AND 1
+                OR to_jsonb(checked.score) < to_jsonb(q.threshold)
+                OR to_jsonb(checked.score) < limits.active
              )) AS obsolete,
              c.type AS channel_type, c.config AS channel_config, m.name AS system_name
       FROM alert_outbox q
@@ -395,6 +436,9 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
       ) policy
       LEFT JOIN effective_scores es ON es.window_id=q.window_id
         AND es.system_id=q.system_id AND es.criterion_id=q.criterion_id
+      CROSS JOIN LATERAL (
+        SELECT CASE WHEN ${namedOpening} THEN es.effective_value ELSE ${baseScore} END AS score
+      ) checked
       JOIN notification_channels c ON c.id = q.channel_id AND c.enabled
       LEFT JOIN app_config binding ON binding.key='alert_recipient:'||c.id
       JOIN monitored_systems m ON m.id = q.system_id
@@ -459,14 +503,14 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
       -- its own key and re-run normal delivery checks, including ACK waits.
       INSERT INTO alert_outbox(id,rule_id,system_id,criterion_id,channel_id,window_id,window_end,state,score,threshold)
       SELECT gen_random_uuid(),old.rule_id,old.system_id,old.criterion_id,old.channel_id,
-             w.id,w.to_ts,'firing',es.effective_value::text::double precision,old.threshold
+             w.id,w.to_ts,'firing',(${baseScore})::text::double precision,old.threshold
       FROM recipient old JOIN followup f ON f.id=old.id
       JOIN windows w ON w.system_id=old.system_id AND w.to_ts=old.observed_until AND to_jsonb(w.id)=f.value
       JOIN effective_scores es ON es.window_id=w.id AND es.system_id=w.system_id AND es.criterion_id=old.criterion_id
       WHERE old.state='firing' AND old.obsolete AND old.next_id IS NULL AND old.current_state='firing'
         AND old.delivered IS DISTINCT FROM 'firing' AND old.observed_until>old.window_end
-        AND to_jsonb(w)->>'trigger'='time' AND es.effective_value BETWEEN 0 AND 1
-        AND to_jsonb(es.effective_value)>=to_jsonb(old.threshold)
+        AND to_jsonb(w)->>'trigger'='time' AND (${baseScore}) BETWEEN 0 AND 1
+        AND to_jsonb((${baseScore}))>=to_jsonb(old.threshold)
       RETURNING id
     ), revoked AS (
       SELECT * FROM recipient
@@ -484,13 +528,13 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
       -- Give it its own id and recheck it as a fresh head before delivery.
       INSERT INTO alert_outbox(id,rule_id,system_id,criterion_id,channel_id,window_id,window_end,state,score,threshold)
       SELECT gen_random_uuid(),old.rule_id,old.system_id,old.criterion_id,old.channel_id,
-             w.id,w.to_ts,'resolved',es.effective_value::text::double precision,old.threshold
+             w.id,w.to_ts,'resolved',(${baseScore})::text::double precision,old.threshold
       FROM revoked old
       JOIN windows w ON w.system_id=old.system_id AND w.to_ts=old.observed_until
       JOIN effective_scores es ON es.window_id=w.id AND es.system_id=w.system_id AND es.criterion_id=old.criterion_id
       WHERE old.next_id IS NULL AND old.current_state='resolved' AND old.observed_until>old.window_end
         AND to_jsonb(w)->>'trigger'='time'
-        AND es.effective_value BETWEEN 0 AND 1 AND to_jsonb(es.effective_value)<to_jsonb(old.threshold)
+        AND (${baseScore}) BETWEEN 0 AND 1 AND to_jsonb((${baseScore}))<to_jsonb(old.threshold)
         AND NOT EXISTS (SELECT 1 FROM windows peer
           WHERE peer.system_id=w.system_id AND peer.to_ts=w.to_ts AND peer.id<>w.id)
       RETURNING id
@@ -526,10 +570,26 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
       FROM decision d WHERE q.id=d.id AND NOT d.retired
       RETURNING q.*
     )
-    SELECT l.*, d.retired, d.channel_type, d.channel_config, d.system_name, d.recipient, d.checked_score, d.evidence, d.guarded
+    SELECT l.*, d.retired, d.channel_type, d.channel_config, d.system_name, d.recipient, d.checked_score, d.evidence, d.guarded, d.impact
     FROM decision d LEFT JOIN leased l ON l.id=d.id WHERE d.retired OR l.id IS NOT NULL
   `, [mode === 'blend' || mode === 'guarded' ? mode : null]);
   return rows[0];
+}
+
+// A named opening that lost its evidence is not a receipt. Retire just
+// this lease and leave the next independently verified high eligible.
+async function withdrawImpact(db:Knex,item:Delivery) {
+  await db.transaction(async t=>{
+    await t('monitored_systems').where({id:item.system_id}).forNoKeyUpdate().first('id');
+    const key={rule_id:item.rule_id,system_id:item.system_id,criterion_id:item.criterion_id};
+    if(!await t('alert_outbox').where({id:item.id,attempts:item.attempts}).del()) return;
+    await t('app_config').where({key:'alert-followup:'+item.id}).del();
+    if(await t('alert_outbox').where(key).first('id')) return;
+    const last=await lastReceipt(t,key,item.channel_id);
+    await t('alert_state').where({...key,state:'firing'}).update({
+      last_firing_at:last?.state==='firing'?last.created_at:null,
+    });
+  });
 }
 
 /**
@@ -564,11 +624,34 @@ export async function drainAlertOutbox(db: Knex): Promise<number> {
     // Telegram reports the current evidence from the lease snapshot. Do not
     // rewrite a webhook body already associated with an idempotency key.
     const score = item.channel_type === 'telegram' ? item.checked_score : item.score;
+    let measured:Awaited<ReturnType<typeof impactNotice>>;
+    if(firing && aggregateReceipt(item.criterion_id,item.id)) {
+      const window_id=item.window_id;
+      if(window_id) {
+        try {
+          measured=await boundedEvidence(db,sub=>impactNotice(sub,{...item,window_id}));
+        } catch {
+          logger.warn('Aggregate alert verification deferred. Will recheck after lease expiry.');
+          continue;
+        }
+      }
+      if(!measured) {
+        await withdrawImpact(db,item);
+        continue;
+      }
+    }
+    if(!firing && item.criterion_id===6) {
+      const last=await lastReceipt(db,{rule_id:item.rule_id,system_id:item.system_id,criterion_id:6},item.channel_id);
+      if(aggregateReceipt(6,last?.id)) {
+        await db('alert_outbox').where({id:item.id,attempts:item.attempts}).delete();
+        continue;
+      }
+    }
     const severity = firing ? scoreSeverity(score) : 'resolved';
     const criterion = CRITERIA.find((c) => c.id === item.criterion_id)?.name ?? 'Score';
     const title = `[${severity.toUpperCase()}] ${criterion}${firing ? ' alert' : ''} — ${item.system_name}`;
-    let explanation = '';
-    if (firing && item.channel_type!=='telegram' && item.criterion_id === 6 && item.window_id) {
+    let explanation = measured?' '+measured.origin+'. '+measured.impact:'';
+    if (!measured && firing && item.channel_type!=='telegram' && item.criterion_id === 6 && item.window_id) {
       try {
         explanation = await storageExplanation(db, item.system_id, item.window_id);
       } catch {
@@ -601,7 +684,10 @@ export async function drainAlertOutbox(db: Knex): Promise<number> {
           continue;
         }
       }
-      if (item.evidence && firing && item.window_id) {
+      if(measured) {
+        payload.observation.impact=measured.impact;
+        payload.observation.origin=measured.origin;
+      } else if (item.evidence && firing && item.window_id) {
         try {
           const signal=await boundedEvidence(db,sub=>telegramSignal(sub,item.window_id!,item.system_id,item.criterion_id));
           payload.observation.impact=signal.impact;

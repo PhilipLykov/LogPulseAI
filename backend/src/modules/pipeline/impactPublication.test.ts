@@ -1,0 +1,106 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { PGlite } from '@electric-sql/pglite';
+import { metaAnalyzeWindow, WindowNotReadyError } from './metaAnalyze.js';
+import { recalcEffectiveScores } from '../events/recalcScores.js';
+import { getDb, closeDb } from '../../db/index.js';
+import { CRITERIA } from '../../types/index.js';
+
+test('publish and revalidate full-window operation scope despite a one-item prompt', async t => {
+  const pg = new PGlite();
+  const db = getDb();
+  const mode = process.env.LOGPULSE_SCORE_MODE;
+  process.env.LOGPULSE_SCORE_MODE = 'guarded';
+  t.after(async () => {
+    if (mode === undefined) delete process.env.LOGPULSE_SCORE_MODE;
+    else process.env.LOGPULSE_SCORE_MODE = mode;
+    await closeDb();
+    await pg.close();
+  });
+  db.client.acquireConnection = async () => ({
+    query({ text, values }: any, cb: any) {
+      pg.query(text, values).then((res: any) => cb(null, {
+        // pg tags a row-returning CTE by its outer SELECT, not by WITH.
+        ...res, command: /^\s*WITH\b/i.test(text) && res.fields?.length
+          ? 'SELECT' : text.trim().split(/\s/)[0].toUpperCase(), rowCount: res.affectedRows,
+      }), cb);
+    },
+  });
+  db.client.releaseConnection = async () => {};
+  await pg.exec(`
+    CREATE TABLE app_config(key text PRIMARY KEY,value jsonb);
+    INSERT INTO app_config VALUES ('pipeline_config','{"effective_score_meta_weight":0.8}');
+    CREATE TABLE monitored_systems(id text PRIMARY KEY, name text, event_source text);
+    INSERT INTO monitored_systems VALUES ('a','A','postgresql');
+    CREATE TABLE log_sources(id text,system_id text,label text);
+    CREATE TABLE normal_behavior_templates(id text,system_id text,enabled boolean,pattern text,pattern_regex text,host_pattern text,program_pattern text);
+    CREATE TABLE windows(id uuid PRIMARY KEY,system_id text,from_ts timestamptz,to_ts timestamptz,trigger text DEFAULT 'time',created_at timestamptz DEFAULT now());
+    CREATE TABLE events(id text PRIMARY KEY,system_id text,timestamp timestamptz,message text,severity text,template_id text,
+      acknowledged_at timestamptz,scored_at timestamptz,host text,program text,service text,source_ip text,log_source_id text,facility text,connector_id uuid,received_at timestamptz);
+    CREATE TABLE event_scores(event_id text,criterion_id int,score real,score_type text DEFAULT 'event',reason_codes jsonb,created_at timestamptz DEFAULT now());
+    CREATE TABLE es_event_metadata(system_id text,es_event_id text,event_timestamp timestamptz,scored_at timestamptz,acknowledged_at timestamptz);
+    CREATE TABLE effective_scores(window_id uuid,system_id text,criterion_id int,meta_score real,max_event_score real,
+      effective_value real,updated_at timestamptz,PRIMARY KEY(window_id,system_id,criterion_id));
+    CREATE TABLE meta_results(id text,window_id uuid,meta_scores jsonb,analysis_confidence real,summary text,
+      findings jsonb,recommended_action text,key_event_ids jsonb);
+    CREATE TABLE llm_usage(id text,run_type text,model text,system_id text,window_id uuid,event_count int,token_input int,
+      token_output int,request_count int,cost_estimate real);
+    CREATE TABLE findings(id text,system_id text,status text,severity text,text text,criterion_slug text,confidence real,
+      mitre_techniques jsonb,fingerprint text,occurrence_count int,consecutive_misses int,created_at timestamptz,last_seen_at timestamptz,
+      reopen_count int,is_flapping bool,meta_result_id text,key_event_ids jsonb);
+  `);
+  const calls: any[] = [];
+  const llm = {
+    async metaAnalyze(events: any[], description: string, labels: string[], context: any, options?: {sourceScope?:unknown}) {
+      calls.push({ events, description, labels, context, scope:options?.sourceScope });
+      return {
+        result: {
+          meta_scores: Object.fromEntries(CRITERIA.map(c => [c.slug, 0.25])),
+          summary: 'assessed', findings: [], findingsFlat: [], resolvedFindingIndices: [],
+          resolvedFindings: [], stillActiveFindingIndices: [],
+        },
+        usage: { model: '', token_input: 12, token_output: 3, request_count: 1 },
+      };
+    },
+  } as any;
+  const {randomUUID}=await import('node:crypto');
+  const {up,down}=await import('../../db/migrations/043_service_impact.js');
+  await db.transaction(up);
+  const id=randomUUID(),sourceId=randomUUID(),template=randomUUID();
+  const start=Date.now()-650000;
+  await db('windows').insert({id,system_id:'a',from_ts:new Date(start),to_ts:new Date(start+300000)});
+  await db('log_sources').insert({id:sourceId,system_id:'a',label:'Queue metrics'});
+  const rows=Array.from({length:10},(_,i)=>({
+    id:randomUUID(),system_id:'a',timestamp:new Date(start+15000+i*25000),program:'worker',host:'node',
+    message:JSON.stringify({operation:'dispatch',target:'zone',item_id:'part'+i,request_id:'request'+i,outcome:'failed'}),
+    scored_at:new Date(),received_at:new Date(start+15000+i*25000),log_source_id:sourceId,template_id:template,severity:'error'
+  }));
+  await db('events').insert(rows);
+  await db('event_scores').insert(rows.map(r=>({event_id:r.id,criterion_id:6,score:.45})));
+  const scores=()=>db('effective_scores').where({window_id:id,criterion_id:6}).first();
+  const provider=llm.metaAnalyze;
+  llm.metaAnalyze=async(...params:unknown[])=>{
+    const r=await provider(...params);
+    await db('events').where({id:rows[1].id}).update({host:'elsewhere'});
+    return r;
+  };
+  await assert.rejects(metaAnalyzeWindow(db,llm,id,{maxEvents:1}),WindowNotReadyError);
+  assert.equal(await scores(),undefined);
+  await db('events').where({id:rows[1].id}).update({host:'node'});
+  llm.metaAnalyze=provider;
+  await metaAnalyzeWindow(db,llm,id,{maxEvents:1});
+  assert.match(calls.at(-1).description,/10 distinct items/);
+  const before=await scores();
+  assert.equal(before.impact.floor,.75);
+  assert.equal(before.impact.subjects,10);
+  assert.equal(before.effective_value,.75);
+  assert.equal(before.meta_score,.25);
+  assert.equal(before.impact.rate,null);
+  assert.equal((await db('effective_scores').where({window_id:id})).length,6);
+  await recalcEffectiveScores(db,'a');
+  const after=await scores();
+  assert.equal(after.impact.fingerprint,before.impact.fingerprint);
+  assert.equal(after.effective_value,before.effective_value);
+  await db.transaction(down);
+  assert.ok(Math.abs((await scores()).effective_value-before.impact.base)<.00001);
+});

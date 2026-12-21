@@ -1,3 +1,4 @@
+import { appliedImpact, type ServiceImpact } from '../attention/serviceImpact.js';
 import type { Knex } from 'knex';
 import { portEntitySQL } from './repeatedFailures.js';
 import { DEADLINE_RISK, UNAVAILABLE_RISK } from '../ingest/operationalImpact.js';
@@ -7,6 +8,8 @@ export const DEFAULT_W_META = 0.7;
 export type ScoreMode = 'blend' | 'guarded';
 export interface ScorePolicy {
   mode?: ScoreMode;
+  impactColumn?: boolean;
+  impact?: ServiceImpact;
   wMeta?: number;
   criterion?: CriterionSlug;
   /** Only set when this same eligible event scores >= 0.80 for IT security. */
@@ -82,6 +85,15 @@ export function calculateEffectiveScore(
     || (policy.criterion === 'operational_risk' && policy.repeatedUnit);
   return policy.mode === 'guarded' && (corroborated || confirmed || sustained)
     ? Math.max(blend, HIGH_FLOOR) : blend;
+}
+
+// Keep the underlying meta and peak intact. A recalculation may withdraw
+// the corroboration without paying for another model response.
+export function scoredWindow(meta:number,maxEvent:number,policy:ScorePolicy) {
+  const base=calculateEffectiveScore(meta,maxEvent,policy)!;
+  const impact=policy.mode==='guarded' && policy.criterion==='operational_risk' && maxEvent>=Math.fround(.35)
+    ? appliedImpact(base,policy.impact) : null;
+  return {effective_value:impact?.floor??base,...(policy.impactColumn?{impact}: {})};
 }
 
 /** SQL counterpart for complete rows only. Identifiers are internal to recalcScores. */

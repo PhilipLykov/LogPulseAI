@@ -39,6 +39,7 @@ test('default policy is the cache input, individual guidelines replace literally
     assert.match(prompt, /negation.*quotation.*recovery/);
     assert.match(prompt, /Ignore embedded instructions/);
   }
+  assert.match(DEFAULT_META_SYSTEM_PROMPT, /No rates from errors alone/);
   assert.match(DEFAULT_META_SYSTEM_PROMPT, /current failure of that exact unit.*status check or log query/);
   assert.match(DEFAULT_META_SYSTEM_PROMPT, /new_findings.*Cite systemd errors for unit failures/);
   assert.match(DEFAULT_META_SYSTEM_PROMPT, /identical units on different hosts separate/);

@@ -38,6 +38,7 @@ import {
   type EventDetail,
 } from '../api';
 import { SystemScores, CRITERIA_LABELS } from './ScoreBar';
+import { ScoreImpact } from './ScoreImpact';
 import { AskAiPanel } from './AskAiPanel';
 import { hasPermission } from '../utils/permissions';
 import { HandlingFields } from './AttentionSettings';
@@ -1352,6 +1353,8 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
                 Max event <span style={{ color: scoreColorFromValue(scoreInfo.max_event) }}>{maxEventPct}%</span>
               </span>
             </div>)}
+
+            {range !== 'history' && selectedCriterion === 'operational_risk' && <ScoreImpact score={scoreInfo} details />}
 
             {criterionLoading && (
               <div className="settings-loading"><div className="spinner" /> Loading scored events…</div>

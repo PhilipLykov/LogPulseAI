@@ -1,3 +1,5 @@
+import type { Knex } from 'knex';
+import { appliedImpact, hasImpact, loadImpacts } from '../attention/serviceImpact.js';
 import type { getDb } from '../../db/index.js';
 import type { AckScope } from '../../services/PgEventSource.js';
 import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
@@ -56,6 +58,41 @@ export async function recalcEffectiveScores(
   }
 }
 
+type ImpactCandidate = { window_id: string; system_id: string; new_max: number; value: number };
+
+// A whole-window classifier can include successful attempts whose sparse
+// zeroes do not appear in the maxima query. Reuse the live classifier in
+// the same snapshot, with bounded inputs per call and no model requests.
+async function recalcImpacts(trx: Knex.Transaction, candidates: ImpactCandidate[]): Promise<number> {
+  let updated = 0;
+  const batchSize = 8;
+  for (let i = 0; i < candidates.length; i += batchSize) {
+    const batch = candidates.slice(i, i + batchSize);
+    const impacts = await loadImpacts(trx, batch.map(row => row.window_id));
+    const values = batch.map(row => {
+      const impact = appliedImpact(row.value, impacts.get(row.window_id));
+      return {
+        window_id: row.window_id, system_id: row.system_id, max_event_score: row.new_max,
+        effective_value: impact?.floor ?? row.value, impact,
+      };
+    });
+    // Cast through the target row type so REAL scores and UUIDs use the
+    // same precision and index operators as they do during publication.
+    const result = await trx.raw(`
+      UPDATE effective_scores eff
+      SET max_event_score = m.max_event_score, effective_value = m.effective_value,
+          impact = m.impact, updated_at = NOW()
+      FROM jsonb_populate_recordset(NULL::effective_scores, ?::jsonb) m
+      WHERE eff.window_id = m.window_id AND eff.system_id = m.system_id AND eff.criterion_id = 6
+        AND (eff.max_event_score IS DISTINCT FROM m.max_event_score
+          OR eff.effective_value IS DISTINCT FROM m.effective_value
+          OR eff.impact IS DISTINCT FROM m.impact)
+    `, [JSON.stringify(values)]);
+    updated += Number(result.rowCount ?? 0);
+  }
+  return updated;
+}
+
 /** Recompute materialized rows only. A provisional score has no meta result
  * and belongs to the dashboard, never to a previous or unrelated interval. */
 async function _recalcImpl(
@@ -75,7 +112,6 @@ async function _recalcImpl(
 
   const since = new Date(Date.now() - windowDays * 86_400_000).toISOString();
 
-  const policy = await loadScorePolicy(db);
   const params: Array<string> = [since];
   if (systemId) params.push(systemId);
   // A port-security witness can also influence the following 30 minutes.
@@ -91,7 +127,7 @@ async function _recalcImpl(
   // Only the dashboard asks about all incomplete windows. An ACK still
   // tracks just the affected ones, even when the two requests share a run.
   const inspect = !!options?.onSkipped;
-  const remember = track ? `
+  const remember = (guarded: boolean) => track ? `
     ${options?.ack ? `, requests AS MATERIALIZED (
       SELECT * FROM jsonb_to_recordset(?::jsonb) AS r("groupKey" text,"from" timestamptz,"to" timestamptz,"ackAt" timestamptz)
     )` : ''}
@@ -101,7 +137,7 @@ async function _recalcImpl(
              jsonb_build_object('lo',min(p.lo),'hi',max(p.hi),'generation',gen_random_uuid(),'due',now())
       FROM per_window p WHERE p.lo IS NOT NULL
         ${options?.ack ? `AND CASE WHEN p.event_source='elasticsearch'
-          THEN ${systemId ? affected(true) : 'false'} ELSE ${affected(false,policy.mode==='guarded')} END` : ''}
+          THEN ${systemId ? affected(true) : 'false'} ELSE ${affected(false,guarded)} END` : ''}
       GROUP BY p.system_id ORDER BY p.system_id
       ON CONFLICT (key) DO UPDATE SET value=excluded.value || jsonb_build_object(
         'lo',greatest(now()-interval '7 days',least((a.value->>'lo')::timestamptz,(excluded.value->>'lo')::timestamptz)),
@@ -115,16 +151,21 @@ async function _recalcImpl(
     AND CASE WHEN e.scored_at IS NULL THEN true WHEN s.score > 0 THEN NOT ${hasNormalSkip('e')} ELSE false END
     AND ${NOT_NORMAL_SQL}`;
 
-  // Scan each interval once for all criteria. No per-criterion rescan, no
-  // period-wide fallback, no writes when both values are unchanged.
+  // Read the revision, maxima and operation evidence in one snapshot.
+  // Never commit a temporary baseline followed by a separate correction.
   return db.transaction(async trx => {
+    await trx.raw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
     // Bound waits on DDL or concurrent maintenance. A SQL error aborts the
     // whole recalculation, and the queue can continue with the next batch.
     await trx.raw("SET LOCAL lock_timeout = '5s'");
     await trx.raw("SET LOCAL statement_timeout = '90s'");
+    const policy = await loadScorePolicy(trx);
+    const column = await hasImpact(trx);
+    const checkImpact = column && policy.mode === 'guarded';
+    const report = track || inspect || checkImpact;
     const result = await trx.raw(`
     WITH scoped AS (
-      SELECT w.id, w.system_id, w.from_ts, w.to_ts, ms.event_source
+      SELECT w.id, w.system_id, w.from_ts, w.to_ts, w.trigger, ms.event_source
       FROM windows w JOIN monitored_systems ms ON ms.id = w.system_id
       WHERE w.to_ts >= ? AND w.to_ts <= NOW() AND w.trigger <> 'manual' ${systemId ? 'AND w.system_id = ?' : ''}
         ${bounds}
@@ -132,13 +173,14 @@ async function _recalcImpl(
     -- PG can inline a single-use CTE and put the evidence scan after
     -- the join to all six stored criteria. Evaluate each window once.
     ), per_window AS MATERIALIZED (
-      SELECT ${options?.ack ? 'w.*' : 'w.id, w.system_id'}, agg.*, sustained.*
+      SELECT ${options?.ack || checkImpact ? 'w.*' : 'w.id, w.system_id'}, agg.*, sustained.*
       FROM scoped w
       CROSS JOIN LATERAL (
         SELECT COALESCE(BOOL_OR(hit), FALSE) AS confirmed_security,
                COALESCE(BOOL_OR(pending), FALSE) AS has_pending,
                ${track ? `MIN(stamp) FILTER(WHERE pending AND stamp>=now()-interval '7 days') AS lo,
                MAX(stamp) FILTER(WHERE pending AND stamp>=now()-interval '7 days') AS hi,` : ''}
+               ${checkImpact ? 'COUNT(*) FILTER (WHERE criterion_id = 6 AND score >= 0.35::real) AS potential,' : ''}
                MAX(score) FILTER (WHERE criterion_id = 1) AS c1,
                MAX(score) FILTER (WHERE criterion_id = 2) AS c2,
                MAX(score) FILTER (WHERE criterion_id = 3) AS c3,
@@ -172,31 +214,40 @@ async function _recalcImpl(
     ), maxima AS (
       SELECT eff.window_id, eff.system_id, eff.criterion_id, eff.meta_score AS orig_meta,
              p.confirmed_security, p.repeated_port, p.repeated_unit,
+             ${checkImpact ? `(p.trigger='time' AND p.event_source='postgresql' AND p.potential >= 3) IS TRUE AS candidate,` : ''}
              COALESCE((ARRAY[p.c1,p.c2,p.c3,p.c4,p.c5,p.c6])[eff.criterion_id], 0) AS new_max
       FROM per_window p JOIN effective_scores eff ON eff.window_id = p.id AND eff.system_id = p.system_id
       WHERE p.has_pending IS FALSE
-    ), computed AS (
+    ), baseline AS (
       SELECT *, (${effectiveScoreSql(policy)})::real AS value FROM maxima
+    ), computed AS (
+      SELECT *, ${checkImpact ? 'candidate AND criterion_id = 6 AND new_max >= 0.35::real AND value < 0.80::real' : 'false'} AS examine
+      FROM baseline
     )
-    ${remember}
-    ${track || inspect ? ', changed AS (' : ''}
+    ${remember(policy.mode === 'guarded')}
+    ${report ? ', changed AS (' : ''}
     UPDATE effective_scores eff SET max_event_score = m.new_max,
-      effective_value = m.value, updated_at = NOW()
+      effective_value = m.value, updated_at = NOW() ${column ? ', impact = NULL' : ''}
     FROM computed m
     WHERE eff.window_id = m.window_id AND eff.system_id = m.system_id
-      AND eff.criterion_id = m.criterion_id
+      AND eff.criterion_id = m.criterion_id AND NOT m.examine
       AND (eff.max_event_score IS DISTINCT FROM m.new_max
-           OR eff.effective_value::real IS DISTINCT FROM m.value)
-    ${track || inspect ? `RETURNING 1)
+           OR eff.effective_value::real IS DISTINCT FROM m.value
+           ${column ? 'OR eff.impact IS NOT NULL' : ''})
+    ${report ? `RETURNING 1)
     SELECT count(*) AS updated
+      ${checkImpact ? `, (SELECT jsonb_agg(jsonb_build_object(
+        'window_id',window_id, 'system_id',system_id, 'new_max',new_max, 'value',value)
+        ORDER BY system_id,window_id) FROM computed WHERE examine) AS candidates` : ''}
       ${track ? ', EXISTS(SELECT FROM saved) AS waiting' : ''}
       ${inspect ? ', EXISTS(SELECT FROM per_window WHERE has_pending) AS skipped' : ''}
     FROM changed` : ''}
     `, params);
-    if (track || inspect) {
+    if (report) {
+      const extra = await recalcImpacts(trx, result.rows[0].candidates ?? []);
       if (result.rows[0].skipped) options?.onSkipped?.();
       if (result.rows[0].waiting) options?.onPending?.();
-      return Number(result.rows[0].updated);
+      return Number(result.rows[0].updated) + extra;
     }
     return Number(result.rowCount ?? 0);
   });
