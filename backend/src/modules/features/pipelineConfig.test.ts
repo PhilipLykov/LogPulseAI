@@ -208,4 +208,36 @@ test('pipeline settings through the authenticated API', async t => {
     assert.equal(recalcs(), 3);
     assert.equal(await effective(), 0.8);
   });
+
+  await t.test('dashboard edits use the current version, reject invalid input and preserve unrelated settings', async () => {
+    const dash = { ...req, url: '/api/v1/dashboard-config' };
+    const load = async () => (await app.inject({ ...dash, method:'GET' })).json();
+    const save = async (payload:object, status=200) => {
+      const response = await app.inject({ ...dash, method:'PUT', payload });
+      assert.equal(response.statusCode, status, response.body);
+      return response.json();
+    };
+    const first=await load();
+    const auditCount=await audits();
+    assert.match(first.version,/^[0-9a-f]{64}$/);
+    for (const invalid of [true, [50], 70.5, '50.5', null, -1, 10001]) {
+      await save({reeval_max_events:invalid},400);
+    }
+    await save({reeval_window_days:true},400);
+    await save({reeval_window_days:0.5},400);
+    await save({reeval_window_days:1,expected_version:[]},400);
+    await save({unknown:1},400);
+    const write=await save({expected_version:first.version,reeval_window_days:'12'});
+    assert.notEqual(first.version,write.version);
+    assert.equal(write.config.reeval_window_days,12);
+    await save({expected_version:first.version,reeval_window_days:7},409);
+    assert.deepEqual(await load(),write);
+    assert.equal((await app.inject({...req,url:'/api/v1/config',method:'PUT',
+      payload:{key:'dashboard_config',value:first.defaults}})).statusCode,400);
+    const partial=await save({reeval_max_events:100});
+    assert.equal(partial.config.reeval_window_days,12);
+    await save({expected_version:partial.version,reeval_max_events:100});
+    assert.equal(await audits(),auditCount+2);
+    assert.deepEqual((await save({...first.defaults,expected_version:partial.version})).config,first.defaults);
+  });
 });

@@ -230,4 +230,203 @@ test('guarded Telegram uses event witnesses and incident returns across schedule
     assert.equal(sent.length,after);
     assert.equal((await db('alert_outbox').where({rule_id})).length,0);
   });
+  // Give each case an independent rule. An old delivery for a different
+  // recipient is not evidence, and a close applies to this rule only.
+  const freshRule=async(id=randomUUID())=>{
+    await db('notification_rules').update({enabled:false});
+    await db('notification_rules').insert({id,channel_id,trigger_type:'threshold',
+      trigger_config:{min_score:.8,criterion_id:2},notify_only_on_state_change:true,
+      send_recovery:true,throttle_interval_seconds:0});
+    return id;
+  };
+  const fence=async(rule:string,when:number)=>{
+    await db('app_config').insert({key:'alert-followup:closed:'+rule+':'+system_id+':2',value:{since:+at(when)/1000}});
+    await db('alert_state').insert({system_id,criterion_id:2,rule_id:rule,state:'resolved',observed_until:at(when)});
+  };
+  for(const [start,cut] of [[7200,7200],[8100,8150]]) {
+    await t.test('operator closure at '+cut+' separates prior and current corroboration',async()=>{
+      const open=await freshRule();
+      await fence(open,cut);
+      const host='edge-'+start;
+      // A report from an old episode can be received after manual closure.
+      await log(cut===start?cut-30:cut,2,.8,delay,{host,received_at:at(cut+5)});
+      await log(start+150,2,.8,delay,{host});
+      const original=await window(start,2,.8);
+      const count=sent.length;
+      assert.equal(await evaluateAlerts(db,original),0);
+      assert.equal(sent.length,count);
+      assert.equal((await db('alert_state').where({rule_id:open}).first()).last_firing_at,null);
+      await log(start+325,2,.8,delay,{host});
+      assert.equal(await evaluateAlerts(db,await window(start+300,2,.8)),1);
+      assert.match(sent.at(-1)!,new RegExp(host));
+    });
+  }
+  await t.test('operator closure cannot mute a separate rule for the same axis',async()=>{
+    const first='10000000-0000-4000-8000-000000000001';
+    const second='10000000-0000-4000-8000-000000000002';
+    await freshRule(first);
+    await freshRule(second);
+    await db('notification_rules').where({id:first}).update({enabled:true});
+    await fence(first,9000);
+    const host='edge-multi';
+    await log(8970,2,.8,delay,{host});
+    await log(9110,2,.8,delay,{host});
+    assert.equal(await evaluateAlerts(db,await window(9000,2,.8)),1);
+    assert.equal((await db('alert_history').where({rule_id:first})).length,0);
+    assert.equal((await db('alert_history').where({rule_id:second})).length,1);
+  });
+  for(const mode of ['ack','exclude','keep','replace']) {
+    await t.test('retry revalidation of corroboration after '+mode,async()=>{
+      const offset=['ack','exclude','keep','replace'].indexOf(mode);
+      const start=9900+offset*1200,rule=await freshRule();
+      const host='batch-'+mode;
+      const prior=await log(start-60,2,.8,delay,{host});
+      await log(start+50,2,.8,delay,{host});
+      const w=await window(start,2,.8);
+      const count=sent.length;
+      rejectNext=true;
+      assert.equal(await evaluateAlerts(db,w),0);
+      assert.equal(rejectNext,false);
+      const pending=await db('alert_outbox').where({rule_id:rule}).first();
+      assert.equal(pending.attempts,1);
+      let latest:string|undefined;
+      if(mode==='replace'){
+        await log(start+350,2,.95,'Independent serious error',{host:'independent'});
+        latest=await window(start+300,2,.95);
+        assert.equal(await evaluateAlerts(db,latest),0);
+      }
+      if(mode==='ack') {
+        // A second sender in the original window cannot inherit the first sender's alert.
+        await log(start+90,2,.8,delay,{host:'unrelated'});
+        await log(start+140,2,.8,delay,{host:'unrelated'});
+      }
+      if(mode==='exclude') {
+        await db('normal_behavior_templates').insert({id:randomUUID(),system_id,enabled:true,
+          pattern_regex:'^delay=132966',host_pattern:'^batch-exclude$'});
+      } else if(mode!=='keep')await db('events').where({id:prior}).update({acknowledged_at:at(start+315)});
+      await db('alert_outbox').where({id:pending.id}).update({due_at:new Date(0)});
+      const expected=Number(mode==='keep'||mode==='replace');
+      assert.equal(await drainAlertOutbox(db),expected);
+      assert.equal(sent.length,count+expected);
+      assert.equal(await db('alert_outbox').where({rule_id:rule}).first(),undefined);
+      if(mode==='replace'){
+        assert.match(sent.at(-1)!,/independent/);
+        assert.equal((await db('alert_history').where({rule_id:rule}).first()).window_id,latest);
+      }else if(!expected) {
+        assert.equal((await db('alert_state').where({rule_id:rule}).first()).last_firing_at,null);
+        await log(start+350,2,.95,'Independent serious error',{host:'different'});
+        assert.equal(await evaluateAlerts(db,await window(start+300,2,.95)),1);
+      }
+    });
+  }
+  await t.test('a noisy episode closed by the operator cannot overflow history for the next opening',async()=>{
+    const start=15300,rule=await freshRule();
+    await fence(rule,start);
+    for(let i=0;i<129;i++) await log(start-250+i,2,.8,delay,{host:'closed'});
+    await log(start+180,2,.8,delay,{host:'fresh'});
+    const w=await window(start,2,.8);
+    assert.equal(await evaluateAlerts(db,w),0);
+    assert.equal((await db('alert_state').where({rule_id:rule}).first()).last_firing_at,null);
+  });
+  await t.test('the minimum recurrence gap includes PostgreSQL submillisecond precision',async()=>{
+    const start=16200,host='exact';
+    const plusHalf=(seconds:number)=>db.raw("?::timestamptz+interval '500 microseconds'",[at(seconds)]);
+    await log(start+10,2,.8,delay,{host,timestamp:plusHalf(start+10)});
+    const newer=await log(start+40,2,.8,delay,{host});
+    const w=await window(start,2,.8);
+    assert.equal((await telegramSignal(db,w,system_id,2)).confirmation,'unconfirmed');
+    await db('events').where({id:newer}).update({timestamp:plusHalf(start+40)});
+    assert.equal((await telegramSignal(db,w,system_id,2)).confirmation,'repeat');
+  });
+  await t.test('promoted successor retains its independent corroboration after a second rejection',async()=>{
+    const start=17100,rule=await freshRule(),count=sent.length;
+    const first=await log(start-60,2,.8,delay,{host:'first'});
+    await log(start+60,2,.8,delay,{host:'first'});
+    rejectNext=true;
+    assert.equal(await evaluateAlerts(db,await window(start,2,.8)),0);
+    const second=await log(start+360,2,.8,delay,{host:'second'});
+    await log(start+420,2,.8,delay,{host:'second'});
+    const successor=await window(start+300,2,.8);
+    assert.equal(await evaluateAlerts(db,successor),0);
+    await db('events').where({id:first}).update({acknowledged_at:at(start+620)});
+    await db('alert_outbox').where({rule_id:rule}).update({due_at:new Date(0)});
+    rejectNext=true;
+    assert.equal(await drainAlertOutbox(db),0);
+    assert.equal(rejectNext,false);
+    const promoted=await db('alert_outbox').where({rule_id:rule}).first();
+    assert.equal(promoted.window_id,successor);
+    const marker='alert-followup:'+promoted.id;
+    const context=(await db('app_config').where({key:marker}).first()).value;
+    assert.match(context.repeat.scope,/^[a-f0-9]{64}$/);
+    assert.doesNotMatch(JSON.stringify(context),/first|second|PRIVATE/);
+    await db('events').where({id:second}).update({acknowledged_at:at(start+650)});
+    await db('alert_outbox').where({rule_id:rule}).update({due_at:new Date(0)});
+    assert.equal(await drainAlertOutbox(db),0);
+    assert.equal(sent.length,count);
+    assert.equal(await db('alert_outbox').where({rule_id:rule}).first(),undefined);
+    assert.equal(await db('app_config').where({key:marker}).first(),undefined);
+    assert.equal((await db('alert_state').where({rule_id:rule}).first()).last_firing_at,null);
+  });
+  await t.test('a noisy episode ending in this window cannot overflow its current witnesses',async()=>{
+    const start=18000,rule=await freshRule();
+    await fence(rule,start+160);
+    for(let i=0;i<129;i++) await log(start+i,2,.8,delay,{host:'old'});
+    await log(start+180,2,.8,delay,{host:'next'});
+    const w=await window(start,2,.8);
+    assert.equal(await evaluateAlerts(db,w),0);
+    assert.equal((await db('alert_state').where({rule_id:rule}).first()).last_firing_at,null);
+  });
+  for(const mode of ['same','later','acknowledged','reopened','withdrawn']) {
+    await t.test('return evidence for two affected services in '+mode+' windows',async()=>{
+      const start=18900+['same','later','acknowledged','reopened','withdrawn'].indexOf(mode)*1500;
+      const id=await freshRule();
+      await db('notification_rules').where({id}).update({trigger_config:{min_score:.8,criterion_id:6}});
+      const host='pool-'+mode;
+      await log(start+25,6,.8,'Service alpha is down',{host});
+      await log(start+65,6,.8,'Service beta is down',{host});
+      assert.equal(await evaluateAlerts(db,await window(start,6,.8)),1);
+      const alpha=await log(start+310,6,0,'Service alpha is up',{host});
+      if(mode!=='same'){
+        assert.equal(await evaluateAlerts(db,await window(start+300,6,0)),0);
+        assert.equal((await db('alert_state').where({rule_id:id}).first()).state,'firing');
+      }
+      if(mode==='acknowledged')await db('events').where({id:alpha}).update({acknowledged_at:at(start+612)});
+      const low=start+(mode==='same'?300:600);
+      if(mode==='reopened')await log(low+10,6,.67,'Service alpha is down',{host});
+      await log(low+90,6,0,'Service beta is up',{host,received_at:at(low+1150)});
+      if (mode==='withdrawn') rejectNext=true;
+      const send=mode==='same'||mode==='later';
+      assert.equal(await evaluateAlerts(db,await window(low,6,mode==='reopened' ? .67 : 0)),Number(send));
+      if (mode==='withdrawn') {
+        assert.equal(rejectNext,false);
+        const count=sent.length;
+        await db('events').where({id:alpha}).update({acknowledged_at:at(low+600)});
+        await db('alert_outbox').where({rule_id:id}).update({due_at:new Date(0)});
+        assert.equal(await drainAlertOutbox(db),0);
+        assert.equal(await db('alert_outbox').where({rule_id:id}).first(),undefined);
+        assert.equal(sent.length,count);
+      }
+      if(send){
+        assert.match(sent.at(-1)!,/Matching return observed/);
+        assert.match(sent.at(-1)!,/worker \/ beta/);
+        if(mode==='same') assert.match(sent.at(-1)!,/worker \/ alpha/);
+        assert.match(sent.at(-1)!,/Delayed observation/);
+        assert.ok(sent.at(-1)!.includes(at(low+90).toISOString().slice(0,16).replace('T',' ')+' UTC'));
+      }
+    });
+  }
+  for(const reason of ['old','late']){
+    await t.test('an ineligible historical burst cannot confirm a single symptom when '+reason,async()=>{
+      const start=reason==='old'?26700:28200;
+      const rule=await freshRule();
+      for(let i=0;i<129;i++){
+        const time=start-(reason==='old'?800:250)+i;
+        await log(time,2,.8,delay,{host:'backlog',received_at:at(time+(reason==='old'?1:901))});
+      }
+      await log(start+99,2,.8,delay,{host:'backlog'});
+      const w=await window(start,2,.8);
+      assert.equal(await evaluateAlerts(db,w),0);
+      assert.equal((await db('alert_state').where({rule_id:rule}).first()).last_firing_at,null);
+    });
+  }
 });

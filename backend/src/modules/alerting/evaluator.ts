@@ -1,5 +1,5 @@
 import type { ServiceImpact } from '../attention/serviceImpact.js';
-import { aggregateReceipt, canPage, currentReceipt, impactDeliveryId, impactNotice, boundedEvidence, telegramSignal, telegramReturn } from './telegramEvidence.js';
+import { type RepeatProof, aggregateReceipt, canPage, currentReceipt, impactDeliveryId, impactNotice, boundedEvidence, telegramSignal, telegramReturn } from './telegramEvidence.js';
 import { attentionForAlert } from '../attention/windows.js';
 import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'node:crypto';
@@ -220,9 +220,10 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
     if (!rows.length) return false;
     const guarded = (await loadScorePolicy(trx)).mode === 'guarded';
     const updates = [];
-    const signals=new Map<number,Awaited<ReturnType<typeof telegramSignal>>['confirmation']>();
+    // Rules on the same axis can have different operator closure times.
+    const signals=new Map<string,Awaited<ReturnType<typeof telegramSignal>>>();
     const deliveries = [];
-    const deferred:{key:string;value:{opening_ids:string[]}}[]=[];
+    const contexts:{key:string;value:{opening_ids:string[]}|{repeat:RepeatProof}}[]=[];
     const bound = new Set<string>();
     for (const row of rows) {
       const key = { rule_id: row.rule_id, system_id: row.system_id, criterion_id: row.criterion_id };
@@ -304,7 +305,8 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
       // incident return never authorizes a recovery for that period.
       if (aggregateEpisode && next.state==='resolved') next={...next,enqueue:false};
       // A follow-up may be promoted to an opening if ACK revokes the
-      // outstanding retry. Only a direct high can replace a cancelled opening.
+      // outstanding retry. A weak replacement must pass its own checks.
+      let repeat:RepeatProof|undefined;
       let followup=!aggregate && unconfirmed && !row.silenced && next.state==='firing' && !next.enqueue;
       if ((next.enqueue || followup) && guardedTelegram && !aggregate) {
         if (next.state==='firing' && row.notify_only_on_state_change && [2,4,6].includes(row.criterion_id)
@@ -312,18 +314,20 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
             && (row.meta_score??0)<Math.fround(.9) && !distinctImpact) {
           // A lone symptom remains visible in the incident board. A subsequent
           // independent observation can confirm it without keeping a paid job.
-          let confirmation=signals.get(row.criterion_id);
-          if (!confirmation) {
+          const cacheKey=JSON.stringify([row.criterion_id,row.manual_close]);
+          let signal=signals.get(cacheKey);
+          if (!signal) {
             try {
-              const result=await boundedEvidence(trx,sub=>telegramSignal(sub,windowId,owner.id,row.criterion_id,false));
-              confirmation=result.confirmation;
+              signal=await boundedEvidence(trx,sub=>telegramSignal(sub,windowId,owner.id,row.criterion_id,
+                false,undefined,{after:row.manual_close}));
             } catch {
               logger.warn('Telegram corroboration unavailable. Retaining threshold decision.');
-              confirmation='incomplete';
+              signal={confirmation:'incomplete'};
             }
-            signals.set(row.criterion_id,confirmation);
+            signals.set(cacheKey,signal);
           }
-          if (confirmation==='unconfirmed') {
+          repeat=signal.repeat;
+          if (signal.confirmation==='unconfirmed') {
             followup=false;
             next={...next,enqueue:false,last_firing_at:row.last_firing_at};
           }
@@ -344,16 +348,23 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
         // A watermark alone cannot tell us if this high was muted.
         await trx.raw(`
           INSERT INTO app_config(key,value)
-          SELECT 'alert-followup:'||q.id,to_jsonb(?::uuid)
+          SELECT 'alert-followup:'||q.id,?::jsonb
           FROM alert_outbox q
           WHERE q.rule_id=? AND q.system_id=? AND q.criterion_id=? AND q.channel_id=?
             AND q.state='firing' AND q.threshold=? AND q.window_end<?::timestamptz
             AND NOT EXISTS (SELECT FROM alert_outbox peer
               WHERE peer.rule_id=q.rule_id AND peer.system_id=q.system_id
                 AND peer.criterion_id=q.criterion_id AND peer.id<>q.id)
-          ON CONFLICT(key) DO UPDATE SET value=excluded.value
-            WHERE jsonb_typeof(app_config.value)='string'
-        `,[windowId,row.rule_id,row.system_id,row.criterion_id,row.channel_id,next.threshold,row.window_end]);
+          ON CONFLICT(key) DO UPDATE SET value=CASE
+            WHEN app_config.value->'repeat' IS NOT NULL THEN
+              jsonb_build_object('repeat',app_config.value->'repeat') ||
+              CASE WHEN jsonb_typeof(excluded.value)='string'
+                THEN jsonb_build_object('successor',excluded.value) ELSE excluded.value END
+            ELSE excluded.value END
+            WHERE jsonb_typeof(app_config.value)='string' OR app_config.value->'successor' IS NOT NULL
+              OR app_config.value->'repeat' IS NOT NULL
+        `,[JSON.stringify(repeat?{successor:windowId,next_repeat:repeat}:windowId),
+          row.rule_id,row.system_id,row.criterion_id,row.channel_id,next.threshold,row.window_end]);
       }
       updates.push({ ...key, observed_until: row.window_end, state: next.state, last_firing_at: next.last_firing_at });
       // An independent action may land just inside the previous cause's
@@ -368,14 +379,16 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
         ).map(i=>i.id);
         if(ids.length && +due>+new Date(row.observed_at)) {
           const id=uuidv4();
-          deferred.push({key:'alert-followup:'+id,value:{opening_ids:ids}});
+          contexts.push({key:'alert-followup:'+id,value:{opening_ids:ids}});
           deliveries.push({...key,id,due_at:due,channel_id:row.channel_id,window_id:windowId,window_end:row.window_end,
             state:'firing',score:row.effective_value,threshold:next.threshold});
         }
       }
       if (next.enqueue) {
+        const id=aggregate?impactDeliveryId({...key,channel_id:row.channel_id},windowId,aggregate.fingerprint):uuidv4();
+        if (repeat) contexts.push({key:'alert-followup:'+id,value:{repeat}});
         deliveries.push({
-          ...key, id: aggregate?impactDeliveryId({...key,channel_id:row.channel_id},windowId,aggregate.fingerprint):uuidv4(),
+          ...key, id,
           channel_id: row.channel_id, window_id: windowId, window_end: row.window_end,
           state: next.state, score: row.effective_value, threshold: next.threshold,
         });
@@ -387,7 +400,7 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
         .merge(['observed_until', 'state', 'last_firing_at']);
     }
     if (deliveries.length) await trx('alert_outbox').insert(deliveries);
-    if (deferred.length) await trx('app_config').insert(deferred);
+    if (contexts.length) await trx('app_config').insert(contexts);
     return deliveries.length > 0;
   });
   // Previously queued deliveries already have an independent retry timer.
@@ -409,6 +422,7 @@ interface Delivery {
   score: number;
   checked_score: number;
   opening_ids?: string[] | null;
+  repeat_proof?: RepeatProof | null;
   checked_threshold: number;
   impact?: ServiceImpact|null;
   threshold: number;
@@ -420,7 +434,7 @@ interface Delivery {
 
 type Claim = (Delivery & { retired: false }) | { retired: true };
 
-async function claimDelivery(db: Knex): Promise<Claim | undefined> {
+async function claimDelivery(db: Knex,revoke?:Pick<Delivery,'id'|'attempts'>): Promise<Claim | undefined> {
   // Lease one row at a time. A delayed opening blocks only its own subsequent
   // transitions. A crashed worker's lease expires without a separate repair job.
   // Reconcile only a due head. A send already in progress must first close
@@ -431,6 +445,7 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
       SELECT q.*, a.state AS current_state, a.last_firing_at, a.observed_until,
              binding.value->>'recipient' AS recipient, checked.score AS checked_score,
              context.value->'opening_ids' AS opening_ids,
+             context.value->'repeat' AS repeat_proof,
              CASE WHEN limits.active BETWEEN '0'::jsonb AND '1'::jsonb
                THEN greatest(q.threshold,limits.active::text::double precision) END AS checked_threshold,
              to_jsonb(es)->'impact' AS impact,
@@ -451,7 +466,7 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
                   AND es.meta_score >= 0.4::real AND limits.active <= '0.8'::jsonb
                   AND policy.guarded)
              )) AS revoked_drop,
-             limits.active NOT BETWEEN '0'::jsonb AND '1'::jsonb OR
+             ${revoke?'TRUE OR ':''}limits.active NOT BETWEEN '0'::jsonb AND '1'::jsonb OR
              (r.filters->'system_ids' IS NOT NULL AND r.filters->'system_ids' <> '[]'::jsonb
                AND NOT (r.filters->'system_ids' @> jsonb_build_array(q.system_id))) OR
              (r.trigger_config->>'criterion_id' IS NOT NULL
@@ -484,7 +499,8 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
       LEFT JOIN app_config binding ON binding.key='alert_recipient:'||c.id
       LEFT JOIN app_config context ON context.key='alert-followup:'||q.id
       JOIN monitored_systems m ON m.id = q.system_id
-      WHERE q.due_at <= now() AND NOT ${silenceSql('q')}
+      WHERE ${revoke?"q.id=? AND q.attempts=? AND q.state='firing' AND context.value->'repeat' IS NOT NULL":"q.due_at <= now()"}
+        AND NOT ${silenceSql('q')}
         -- A retry can still see a pre-ACK maximum while scoring is
         -- incomplete. Leave this head untouched until the recorded range
         -- is refreshed. Include the same lookback as repeatedFailuresSQL.
@@ -546,13 +562,19 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
       SELECT gen_random_uuid(),old.rule_id,old.system_id,old.criterion_id,old.channel_id,
              w.id,w.to_ts,'firing',(${baseScore})::text::double precision,old.threshold
       FROM recipient old JOIN followup f ON f.id=old.id
-      JOIN windows w ON w.system_id=old.system_id AND w.to_ts=old.observed_until AND to_jsonb(w.id)=f.value
+      JOIN windows w ON w.system_id=old.system_id AND w.to_ts=old.observed_until AND to_jsonb(w.id)=coalesce(f.value->'successor',f.value)
       JOIN effective_scores es ON es.window_id=w.id AND es.system_id=w.system_id AND es.criterion_id=old.criterion_id
       WHERE old.state='firing' AND old.obsolete AND old.next_id IS NULL AND old.current_state='firing'
         AND old.delivered IS DISTINCT FROM 'firing' AND old.observed_until>old.window_end
         AND to_jsonb(w)->>'trigger'='time' AND (${baseScore}) BETWEEN 0 AND 1
         AND to_jsonb((${baseScore}))>=to_jsonb(old.threshold)
       RETURNING id
+    ), fresh_context AS (
+      -- A replacement must keep its own corroboration requirement.
+      INSERT INTO app_config(key,value)
+      SELECT 'alert-followup:'||n.id,jsonb_build_object('repeat',f.value->'next_repeat')
+      FROM fresh_opening n CROSS JOIN followup f
+      WHERE jsonb_typeof(f.value->'next_repeat')='object'
     ), revoked AS (
       SELECT * FROM recipient
       WHERE revoked_drop AND NOT obsolete AND delivered='firing'
@@ -562,7 +584,10 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
       DELETE FROM alert_outbox high USING revoked old
       WHERE high.id=old.next_id AND high.channel_id=old.channel_id
         AND high.state='firing' AND high.attempts=0
-      RETURNING high.window_end
+      RETURNING high.id,high.window_end
+    ), cleared_duplicate AS (
+      DELETE FROM app_config m USING duplicate d
+      WHERE m.key='alert-followup:'||d.id
     ), replacement AS (
       -- A second low while waiting did not enqueue another notification.
       -- Use only an unambiguous observation at the exact latest watermark.
@@ -611,9 +636,9 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
       FROM decision d WHERE q.id=d.id AND NOT d.retired
       RETURNING q.*
     )
-    SELECT l.*, d.retired, d.channel_type, d.channel_config, d.system_name, d.recipient, d.checked_score, d.evidence, d.guarded, d.impact, d.opening_ids, d.checked_threshold
+    SELECT l.*, d.retired, d.channel_type, d.channel_config, d.system_name, d.recipient, d.checked_score, d.evidence, d.guarded, d.impact, d.opening_ids, d.repeat_proof, d.checked_threshold
     FROM decision d LEFT JOIN leased l ON l.id=d.id WHERE d.retired OR l.id IS NOT NULL
-  `, [mode === 'blend' || mode === 'guarded' ? mode : null]);
+  `, [mode === 'blend' || mode === 'guarded' ? mode : null,...(revoke?[revoke.id,revoke.attempts]:[])]);
   return rows[0];
 }
 
@@ -666,6 +691,27 @@ export async function drainAlertOutbox(db: Knex): Promise<number> {
     // rewrite a webhook body already associated with an idempotency key.
     const score = item.channel_type === 'telegram' ? item.checked_score : item.score;
     let deferredSignal:Awaited<ReturnType<typeof telegramSignal>>|undefined;
+    if (item.repeat_proof) {
+      // A rejected request or channel pause may outlive an ACK, exclusion
+      // or correction to either witness. Recheck the same stream before
+      // every attempt. An unrelated signal cannot inherit the lease.
+      const w=item.window_id, proof=item.repeat_proof;
+      if (firing && w && item.evidence && item.guarded && /^[0-9a-f]{64}$/.test(proof.scope)) {
+        try {
+          deferredSignal=await boundedEvidence(db,sub=>telegramSignal(sub,w,item.system_id,item.criterion_id,
+            true,undefined,proof));
+        } catch {
+          logger.warn('Telegram corroboration unavailable. Will recheck after lease expiry.');
+          continue;
+        }
+      }
+      if (deferredSignal?.confirmation!=='repeat' && deferredSignal?.confirmation!=='direct') {
+        // Apply the same cancellation, successor promotion and receipt
+        // rules as a revoked score. The attempt number fences old leases.
+        await claimDelivery(db,item);
+        continue;
+      }
+    }
     if(item.opening_ids) {
       const windowId=item.window_id;
       if(firing && windowId && item.evidence && item.guarded && Array.isArray(item.opening_ids)) {

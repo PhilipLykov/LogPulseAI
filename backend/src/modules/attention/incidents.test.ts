@@ -300,3 +300,11 @@ test('two subsequent oneshot completions archive a review but cannot announce re
   const [critical]=reduceWindow([],[fail(1,.9),done(2),done(125)],'critical',t0+180000);
   assert.equal(critical.state,'open');assert.equal(critical.level,'action');
 });
+
+test('show the reporting host without using text or a collector relay as the host',()=>{
+  for(const host of ['node-7.local','edge01','unknown','localhost','-','token=private','', 'a\\nb']){
+    const sample={...fact(down,0),host,source_ip:'192.0.2.1'};
+    const rows=reduceWindow([], [sample], 'one', t0+15000);
+    assert.equal(rows[0].data.observedHost, ['node-7.local','edge01'].includes(host)?host:undefined);
+  }
+});

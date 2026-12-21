@@ -242,6 +242,9 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     async (request, reply) => {
       const { key, value } = request.body ?? {} as any;
 
+      if (key === 'dashboard_config') {
+        return reply.code(400).send({ error: 'Use the dashboard settings endpoint for this change.' });
+      }
       if (key === 'pipeline_config' || key === 'openai_api_key' || key === 'llm_provider_health') {
         return reply.code(400).send({ error: 'Use the pipeline or provider settings endpoint for this change.' });
       }
@@ -1146,20 +1149,21 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     reeval_max_events: 500,
   };
 
-  /** GET /api/v1/dashboard-config — return current dashboard config with defaults. */
+  const dashboardKeys = Object.keys(DASHBOARD_CONFIG_DEFAULTS);
+  const dashboardSnapshot = (value: unknown) => {
+    const stored = typeof value === 'string' ? JSON.parse(value) : value;
+    const config = { ...DASHBOARD_CONFIG_DEFAULTS, ...(stored && typeof stored === 'object' ? stored : {}) };
+    const version = createHash('sha256').update(JSON.stringify(dashboardKeys.map(k => config[k]))).digest('hex');
+    return { config, defaults: DASHBOARD_CONFIG_DEFAULTS, version };
+  };
+
   app.get(
     '/api/v1/dashboard-config',
     { preHandler: requireAuth(PERMISSIONS.AI_CONFIG_VIEW) },
     async (_req, reply) => {
       try {
         const row = await db('app_config').where({ key: 'dashboard_config' }).first('value');
-        let parsed: Record<string, unknown> = {};
-        if (row) {
-          const raw = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
-          if (raw && typeof raw === 'object') parsed = raw as Record<string, unknown>;
-        }
-        const config = { ...DASHBOARD_CONFIG_DEFAULTS, ...parsed };
-        return reply.send({ config, defaults: DASHBOARD_CONFIG_DEFAULTS });
+        return reply.header('Cache-Control', 'private, no-store').send(dashboardSnapshot(row?.value));
       } catch (err: any) {
         app.log.error(`[${localTimestamp()}] Failed to fetch dashboard config: ${err.message}`);
         return reply.code(500).send({ error: 'Failed to fetch config.' });
@@ -1167,65 +1171,52 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
     },
   );
 
-  /** PUT /api/v1/dashboard-config — update dashboard config with validation. */
   app.put(
     '/api/v1/dashboard-config',
     { preHandler: requireAuth(PERMISSIONS.AI_CONFIG_MANAGE) },
     async (request, reply) => {
-      const body = (request.body as any) ?? {};
-
-      if (body.score_display_window_days !== undefined) {
-        const v = Number(body.score_display_window_days);
-        if (!Number.isFinite(v) || v < 1 || v > 90) {
-          return reply.code(400).send({ error: 'score_display_window_days must be 1–90.' });
-        }
+      const body = request.body as Record<string, unknown>;
+      if (!body || typeof body !== 'object' || Array.isArray(body) ||
+          Object.keys(body).some(k => k !== 'expected_version' && !dashboardKeys.includes(k)) ||
+          !dashboardKeys.some(k => Object.hasOwn(body, k)) ||
+          (body.expected_version !== undefined && (typeof body.expected_version !== 'string' ||
+            !/^[0-9a-f]{64}$/.test(body.expected_version)))) {
+        return reply.code(400).send({ error: 'Invalid dashboard settings or version.' });
       }
-      if (body.reeval_window_days !== undefined) {
-        const v = Number(body.reeval_window_days);
-        if (!Number.isFinite(v) || v < 1 || v > 90) {
-          return reply.code(400).send({ error: 'reeval_window_days must be 1–90.' });
+      const patch: Record<string,number> = {};
+      for (const key of dashboardKeys) {
+        const raw = body[key];
+        if (raw === undefined) continue;
+        const value = typeof raw === 'string' && /^\d+$/.test(raw) ? Number(raw) : raw;
+        const [min,max] = key === 'reeval_max_events' ? [50,10000] : [1,90];
+        if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+          return reply.code(400).send({ error: `${key} must be an integer from ${min} to ${max}.` });
         }
+        patch[key] = value;
       }
-      if (body.reeval_max_events !== undefined) {
-        const v = Number(body.reeval_max_events);
-        if (!Number.isFinite(v) || v < 50 || v > 10000) {
-          return reply.code(400).send({ error: 'reeval_max_events must be 50–10000.' });
-        }
-      }
-
       try {
-        const existing = await db('app_config').where({ key: 'dashboard_config' }).first('value');
-        let current: Record<string, unknown> = { ...DASHBOARD_CONFIG_DEFAULTS };
-        if (existing) {
-          const raw = typeof existing.value === 'string' ? JSON.parse(existing.value) : existing.value;
-          if (raw && typeof raw === 'object') current = { ...current, ...(raw as Record<string, unknown>) };
-        }
-
-        const allowedKeys = Object.keys(DASHBOARD_CONFIG_DEFAULTS);
-        for (const key of allowedKeys) {
-          if (body[key] !== undefined) {
-            current[key] = body[key];
-          }
-        }
-
-        await db.raw(`
-          INSERT INTO app_config (key, value) VALUES ('dashboard_config', ?::jsonb)
-          ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value
-        `, [JSON.stringify(current)]);
-
-        await writeAuditLog(db, {
-          actor_name: getActorName(request),
-          action: 'config_update',
-          resource_type: 'dashboard_config',
-          ip: request.ip,
-          user_id: request.currentUser?.id,
-          session_id: request.currentSession?.id,
+        const result = await db.transaction(async t => {
+          // Serialize the first write too, before there is a row to lock.
+          await t.raw("SET LOCAL lock_timeout='1500ms'");
+          await t.raw('SELECT pg_advisory_xact_lock(54017,62)');
+          const row = await t('app_config').where({key:'dashboard_config'}).forUpdate().first('value');
+          const current = dashboardSnapshot(row?.value);
+          if (body.expected_version !== undefined && current.version !== body.expected_version) return;
+          const next = dashboardSnapshot({ ...current.config, ...patch });
+          if (next.version === current.version) return current;
+          await t('app_config').insert({key:'dashboard_config',value:JSON.stringify(next.config)})
+            .onConflict('key').merge(['value']);
+          await writeAuditLog(t, {
+            actor_name: getActorName(request), action: 'config_update', resource_type: 'dashboard_config',
+            ip: request.ip, user_id: request.currentUser?.id, session_id: request.currentSession?.id,
+            details: { fields: Object.keys(patch), previous_version: current.version },
+          });
+          return next;
         });
-
-        app.log.info(`[${localTimestamp()}] Dashboard config updated`);
-
-        return reply.send({ config: current, defaults: DASHBOARD_CONFIG_DEFAULTS });
+        if (!result) return reply.code(409).send({ error: 'Dashboard settings changed. Reload before saving.' });
+        return reply.send(result);
       } catch (err: any) {
+        if (err?.code === '55P03') return reply.code(503).send({error:'Dashboard settings are busy. Reload to retry.'});
         app.log.error(`[${localTimestamp()}] Failed to update dashboard config: ${err.message}`);
         return reply.code(500).send({ error: 'Failed to update config.' });
       }

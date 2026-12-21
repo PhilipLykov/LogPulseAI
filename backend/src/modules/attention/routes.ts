@@ -1,4 +1,5 @@
 import {bumpEpoch,epoch,parseConfirmation,parseRoleEdit,roleKey} from './topologyRoles.js';
+import {observedHost} from './incidents.js';
 import {historyKey} from './topologyHistory.js';
 import {decideCause,topologyView,updateRoles} from './topology.js';
 import {dependencyReview} from './dependencyReview.js';
@@ -232,7 +233,10 @@ export async function incidentBoard(db:Knex,allowLinks=true) {
   return db.transaction(async t=>{
     await t.raw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
     const rows=await boardRows(t);
-    const incidents=rows.map(({data,...r})=>incident(r));
+    const incidents=rows.map(({data,...r})=>{
+      const host=allowLinks && observedHost(data?.observedHost);
+      return incident(host?{...r,observed_host:host}:r);
+    });
     if(!allowLinks)return {incidents,groups:[] as Projection['groups'],correlation_status:'ready' as const};
     let projection:Projection;
     try {

@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { v5 as uuidv5 } from 'uuid';
 import { loadImpacts, type ServiceImpact } from '../attention/serviceImpact.js';
 import type { Knex } from 'knex';
@@ -13,9 +14,18 @@ type Witness = Fact & {
   opening: boolean;
   important: boolean;
   linked: boolean;
+  after_close: boolean;
+  age_us: number|string;
+  timely: boolean;
 };
 
+// A pending symptom can only be confirmed by the original sender and
+// condition, or the same delivery stream. Only the digest and closure
+// cutoff are persisted with the pending notice.
+export type RepeatProof = {scope:string; after:string|null};
+
 export type TelegramSignal = {
+  repeat?: RepeatProof;
   confirmation: 'direct'|'repeat'|'unconfirmed'|'incomplete';
   origin?: string;
   impact?: string;
@@ -75,12 +85,20 @@ const impactLabels: Record<string,string> = {
   availability:'Resource unavailable. Check the service path.',
 };
 
+// The same event-time and transport limits apply at enqueue and delivery.
+function timelySQL(window:'w'|'rw') {
+  return `e.timestamp>=${window}.to_ts-interval '15 minutes'
+    AND e.received_at BETWEEN e.timestamp-interval '60 seconds' AND e.timestamp+interval '15 minutes'`;
+}
+
 // Bind the whole chain to the owner, criterion and half-open time range.
 // An incident link is a ranking hint only. Recheck the underlying events
 // on delivery, including after an ACK or a change to an exclusion.
-async function witnesses(t:Knex,windowId:string,systemId:string,axis:number,prior:boolean) {
+async function witnesses(t:Knex,windowId:string,systemId:string,axis:number,prior:boolean,after?:string|null) {
   const scope=prior
-    ? "e.timestamp >= w.from_ts-interval '15 minutes' AND e.timestamp<w.from_ts"
+    // Prior rows can only corroborate. Bound them before applying LIMIT
+    // so stale or backfilled data cannot force the overflow fallback.
+    ? `e.timestamp<w.from_ts AND ${timelySQL('w')}`
     : 'e.timestamp >= w.from_ts AND e.timestamp<w.to_ts';
   const { rows }=await t.raw<{rows:Witness[]}>(`
     WITH active AS (
@@ -99,7 +117,10 @@ async function witnesses(t:Knex,windowId:string,systemId:string,axis:number,prio
     )
     SELECT e.id,e.system_id,e.log_source_id,e.host,e.source_ip,e.service,e.connector_id,
            e.template_id,e.program,e.timestamp,e.received_at,w.to_ts AS observed_at,
-           e.message,s.score,s.criterion_id AS axis,a.opening,a.linked,a.important
+           e.message,s.score,s.criterion_id AS axis,a.opening,a.linked,a.important,
+           extract(epoch FROM (w.to_ts-e.timestamp))*1000000 AS age_us,
+           ${timelySQL('w')} AS timely,
+           e.timestamp>coalesce(?::timestamptz,'-infinity'::timestamptz) AS after_close
     FROM windows w
     JOIN monitored_systems m ON m.id=w.system_id AND m.event_source='postgresql'
     JOIN events e ON e.system_id=w.system_id AND ${scope}
@@ -110,11 +131,12 @@ async function witnesses(t:Knex,windowId:string,systemId:string,axis:number,prio
       AND ${VERIFIED_ASSESSMENT_SQL} AND ${NOT_NORMAL_SQL}
     -- A hint for selection under heavy traffic only. observe() validates
     -- sender, event class, payload shape, key and actual reported loss.
-    ORDER BY coalesce(a.linked,false) DESC,coalesce(a.important,false) DESC,
+    -- An old burst cannot crowd new witnesses out of the bounded set.
+    ORDER BY after_close DESC,coalesce(a.linked,false) DESC,coalesce(a.important,false) DESC,
              coalesce(a.opening,false) DESC,(e.message LIKE '%"dropped"%') DESC,
              s.score DESC,e.timestamp DESC,e.id
     LIMIT ${maximum+1}
-  `,[windowId,systemId,String(axis),axis,windowId,systemId]);
+  `,[windowId,systemId,String(axis),after??null,axis,windowId,systemId]);
   if(rows.length) {
     const ids=(await enabledModules(t,[systemId])).get(systemId);
     if(ids?.length) for(const witness of rows) witness.modules=ids;
@@ -123,13 +145,6 @@ async function witnesses(t:Knex,windowId:string,systemId:string,axis:number,prio
 }
 
 const millis=(v:string|Date)=>new Date(v).getTime();
-function late(row:Witness,end:number) {
-  const time=millis(row.timestamp);
-  const received=millis(row.received_at);
-  return !Number.isFinite(time) || !Number.isFinite(received) ||
-    received-time>900_000 || end-time>900_000 || time-received>60_000;
-}
-
 function evidence(row:Witness) {
   const o=observe(row);
   if (!o || o.axis!==row.axis || o.recovery) return;
@@ -142,39 +157,48 @@ function evidence(row:Witness) {
   const attempt=endpoint?.state==='deferred'?endpoint.work:undefined;
   const stream=attempt && identified ? JSON.stringify([row.system_id,row.log_source_id,row.connector_id,
     row.host,row.service,row.source_ip,endpoint!.stream]) : undefined;
-  return {row,impact,direct,attempt,stream,lossClass:o.lossClass,key:identified ? o.key : undefined};
+  // Job identifiers distinguish attempts, not the affected stream. Only
+  // retain a digest, never the stream, sender address or job identifier.
+  const scope=stream ? createHash('sha256').update(stream).digest('hex') : identified ? o.key : undefined;
+  return {row,impact,direct,attempt,stream,scope,lossClass:o.lossClass,key:identified ? o.key : undefined};
 }
 
 export async function telegramSignal(
   db:Knex,windowId:string,systemId:string,axis:number,includeOrigin=true,
   deferred?:{ids:string[];threshold:number},
+  gate?:{after?:string|null;scope?:string},
 ):Promise<TelegramSignal> {
-  const current=await witnesses(db,windowId,systemId,axis,false);
-  const observations=current.map(evidence).filter((v):v is NonNullable<typeof v>=>!!v);
+  const candidates=await witnesses(db,windowId,systemId,axis,false,gate?.after);
+  const current=candidates.filter(row=>row.after_close);
+  if (candidates.length && !current.length) return {confirmation:'unconfirmed'};
+  const observations=current.map(evidence).filter((v):v is NonNullable<typeof v>=>
+    !!v && (!gate?.scope || v.scope===gate.scope));
   const first=observations[0];
   if (!first) return {confirmation:'incomplete'};
-  const end=millis(first.row.observed_at);
   const signal:TelegramSignal={confirmation:'unconfirmed'};
   let repeated:typeof first|undefined;
   // A summary and its single input are not two observations. Preserve
   // confirmed failures immediately and leave isolated symptoms on the board.
   if (observations.some(o=>o.direct)) signal.confirmation='direct';
-  else if (current.length>maximum || current.length!==observations.length) signal.confirmation='incomplete';
+  else if (!gate?.scope && (current.length>maximum || current.length!==observations.length)) signal.confirmation='incomplete';
   else {
     const latest=new Map<string,typeof first>();
-    const attempts=observations.filter(o=>o.stream && !late(o.row,end));
+    // Compare relative event ages at database precision. Date truncation
+    // otherwise promotes a 29.9995-second gap to a full 30 seconds.
+    const age=(o:typeof first)=>Number(o.row.age_us);
+    const attempts=observations.filter(o=>o.stream && o.row.timely);
     for (const o of observations) {
-      if (o.attempt || !o.key || late(o.row,end)) continue;
+      if (o.attempt || !o.key || !o.row.timely) continue;
       const earlier=latest.get(o.key);
-      if (!earlier || millis(o.row.timestamp)>millis(earlier.row.timestamp)) latest.set(o.key,o);
+      if (!earlier || age(o)<age(earlier)) latest.set(o.key,o);
     }
     const previous=(o:ReturnType<typeof evidence>)=>{
-      if (!o?.key || late(o.row,end)) return false;
+      if (!o?.key || !o.row.timely) return false;
       // A repeated task can stay delayed for hours. Only a different
       // task in the same stream can corroborate wider degradation.
       const match=o.attempt ? attempts.find(a=>a.stream===o.stream && a.attempt!==o.attempt &&
-        millis(a.row.timestamp)-millis(o.row.timestamp)>=30_000) : latest.get(o.key);
-      if (!match || millis(match.row.timestamp)-millis(o.row.timestamp)<30_000) return false;
+        age(o)-age(a)>=30_000_000) : latest.get(o.key);
+      if (!match || age(o)-age(match)<30_000_000) return false;
       // Attribute the notification to the corroborated event. A higher but
       // unrelated score from a different sender cannot stand in for it.
       repeated=match;
@@ -182,11 +206,12 @@ export async function telegramSignal(
     };
     if (observations.some(previous)) signal.confirmation='repeat';
     else if (latest.size||attempts.length) {
-      const history=await witnesses(db,windowId,systemId,axis,true);
+      const history=(await witnesses(db,windowId,systemId,axis,true,gate?.after)).filter(row=>row.after_close);
       if (history.some(r=>previous(evidence(r)))) signal.confirmation='repeat';
       else if (history.length>maximum) signal.confirmation='incomplete';
     }
   }
+  if (repeated?.scope) signal.repeat={scope:repeated.scope,after:gate?.after??null};
   if (includeOrigin) {
     // The board retains only the last eight references. Rebuild the
     // incident key from each eligible event in the original owner/window
@@ -219,7 +244,7 @@ export async function telegramSignal(
       identifier(selected.lossClass?.split('/')[1],privacy);
     signal.impact=label ? 'Data dropped · '+label+'. Check consumer and queue capacity.' : selected.impact;
     signal.eventAt=new Date(selected.row.timestamp).toISOString();
-    signal.delayed=late(selected.row,end);
+    signal.delayed=!selected.row.timely;
   }
   return signal;
 }
@@ -301,28 +326,44 @@ export function currentReceipt(alias:'h'|'alert_history') {
 // a score episode silently. Only a matching return can notify a recipient.
 export async function telegramReturn(t:Knex,windowId:string,key:TelegramTransition,
     notice?:{origin?:string; delayedAt?:string}) {
-  const {rows}=await t.raw<{rows:{active:boolean; matched:boolean; n:number; last_id:string}[]}>(`
+  const {rows}=await t.raw<{rows:{active:boolean; matched:boolean; n:number;
+      ids:string[]; latest:Date|string; observed_at:Date|string; timely:boolean}[]}>(`
     WITH receipt AS (
       SELECT h.id,h.window_id,h.state,h.criterion_id FROM alert_history h
       WHERE h.rule_id=? AND h.channel_id=? AND h.system_id=? AND h.criterion_id=?
         AND ${currentReceipt('h')}
       ORDER BY h.created_at DESC,h.id DESC LIMIT 1
     )
-    SELECT count(*)::int AS n,min(i.evidence->>-1) AS last_id,bool_or(i.state<>'resolved') AS active,
-      bool_and(coalesce(i.state='resolved' AND i.resolved_at>=w.from_ts AND i.resolved_at<w.to_ts
-        AND i.data->>'lastWindow'=w.id::text
+    SELECT count(*)::int AS n,max(w.to_ts) AS observed_at,
+      (array_agg(i.evidence->>-1 ORDER BY i.resolved_at DESC,i.id) FILTER (WHERE rw.id=w.id))[1:2] AS ids,
+      max(proof.at) FILTER (WHERE rw.id=w.id) AS latest,
+      bool_and(proof.timely) FILTER (WHERE rw.id=w.id) AS timely,
+      bool_or(i.state<>'resolved' OR EXISTS (
+        SELECT FROM attention_incidents again WHERE again.system_id=i.system_id
+          AND again.incident_key=i.incident_key AND again.state<>'resolved'
+      )) AS active,
+      -- Every affected incident needs its own eligible return. At least one
+      -- must belong to this window. Quiet windows cannot replay old returns.
+      bool_or(rw.id=w.id) AND bool_and(coalesce(i.state='resolved'
         AND i.data->>'ended' LIKE 'Matching return observed after %'
-        AND EXISTS (
-          SELECT FROM events e
-          WHERE e.id=(i.evidence->>-1)::uuid AND e.system_id=i.system_id
-            AND e.timestamp>=w.from_ts AND e.timestamp<w.to_ts AND e.acknowledged_at IS NULL
-            AND e.timestamp>=i.resolved_at AND e.timestamp<i.resolved_at+interval '1 millisecond'
-            AND ${VERIFIED_ASSESSMENT_SQL} AND ${NOT_NORMAL_SQL}
-        ),false)) AS matched
+        AND proof.eligible,false)) AS matched
     FROM windows w JOIN receipt h ON h.state='firing'
       AND NOT (h.criterion_id=6 AND substring(h.id::text,15,1)='5')
     JOIN windows original ON original.id=h.window_id AND original.system_id=w.system_id
     JOIN attention_incidents i ON i.system_id=w.system_id AND i.kind NOT IN ('custom','specialist')
+    LEFT JOIN windows rw ON rw.id=CASE WHEN i.data->>'lastWindow' ~*
+        '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$' THEN (i.data->>'lastWindow')::uuid END
+      AND rw.system_id=w.system_id AND rw.trigger='time'
+      AND rw.to_ts>=original.to_ts AND (rw.id=w.id OR rw.to_ts<=w.from_ts)
+      AND i.resolved_at>=rw.from_ts AND i.resolved_at<rw.to_ts
+    LEFT JOIN LATERAL (
+      SELECT count(*)=1 AS eligible,max(e.timestamp) AS at,
+        bool_and(coalesce(${timelySQL('rw')},false)) AS timely
+      FROM events e WHERE e.id=(i.evidence->>-1)::uuid AND e.system_id=i.system_id
+        AND e.timestamp>=rw.from_ts AND e.timestamp<rw.to_ts AND e.acknowledged_at IS NULL
+        AND e.timestamp>=i.resolved_at AND e.timestamp<i.resolved_at+interval '1 millisecond'
+        AND ${VERIFIED_ASSESSMENT_SQL} AND ${NOT_NORMAL_SQL}
+    ) proof ON TRUE
     WHERE w.id=? AND w.system_id=? AND w.trigger='time'
       AND i.data->>'axis'=? AND (i.data->>'opened'=original.id::text OR EXISTS (
         SELECT FROM jsonb_array_elements_text(i.evidence) ref
@@ -336,17 +377,22 @@ export async function telegramReturn(t:Knex,windowId:string,key:TelegramTransiti
   `,[key.rule_id,key.channel_id,key.system_id,key.criterion_id,windowId,key.system_id,String(key.criterion_id),key.criterion_id]);
   if (rows[0]?.active) return 'active';
   if (!rows[0]?.matched) return 'silent';
-  if (notice && rows[0].n===1) {
+  if (notice) {
+    const result=rows[0];
+    // Limit enrichment to the last two contributing events of this window.
+    const ids=[...new Set(result.ids)];
     const proof=await t('windows as w').join('events as e','e.system_id','w.system_id')
-      .where({'w.id':windowId,'e.system_id':key.system_id,'e.id':rows[0].last_id})
-      .whereRaw('e.timestamp>=w.from_ts AND e.timestamp<w.to_ts')
+      .where({'w.id':windowId,'e.system_id':key.system_id}).whereIn('e.id',ids)
+      .whereRaw('e.timestamp>=w.from_ts AND e.timestamp<w.to_ts AND e.acknowledged_at IS NULL')
       .select('e.id','e.system_id','e.log_source_id','e.host','e.source_ip','e.program','e.service',
-        'e.timestamp','e.received_at','e.message','w.to_ts as observed_at').limit(2);
-    if (proof.length!==1) return 'silent';
-    const f={...proof[0],axis:key.criterion_id,score:0};
-    notice.origin=telegramOrigin(f,await loadPrivacyFilterConfig(t)) ?? 'Event '+f.id.slice(0,8);
-    if (late(f,millis(f.observed_at)) || Date.now()-millis(f.observed_at)>900_000) {
-      notice.delayedAt=new Date(f.timestamp).toISOString().slice(0,16).replace('T',' ')+' UTC';
+        'e.timestamp','e.message').orderBy('e.timestamp','desc').orderBy('e.id').limit(3);
+    if (!ids.length || proof.length!==ids.length || !ids.every(id=>proof.some(row=>row.id===id))) return 'silent';
+    const privacy=await loadPrivacyFilterConfig(t);
+    const names=proof.map(row=>telegramOrigin({...row,axis:key.criterion_id,score:0},privacy) ?? 'Event '+row.id.slice(0,8));
+    notice.origin=[...new Set(names)].join(' · ');
+    if (result.n>ids.length) notice.origin+=' · '+result.n+' linked incidents';
+    if (!result.timely || Date.now()-millis(result.observed_at)>900_000) {
+      notice.delayedAt=new Date(result.latest).toISOString().slice(0,16).replace('T',' ')+' UTC';
     }
   }
   return 'matched';

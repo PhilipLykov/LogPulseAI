@@ -13,6 +13,7 @@ export type Fact = {
 };
 type Level = 'action'|'review'|'history';
 type Data = {
+  observedHost?:string;
   module?:string; members?:Array<[string,number]>;
   axis: number; peak: number; at: number[]; mode?: Policy['mode']; rule?: string;
   due?: number; lastWindow: string; strong: boolean; opened?: string;
@@ -49,6 +50,13 @@ const failed = /^([\w@.:-]+\.service): Failed with result '(?:exit-code|timeout|
 const availability = /^(?:Service|Endpoint|Interface|Resource) ([\w.:/-]{1,90}) (?:is |changed state to )?(unavailable|down|available|up|restored)\.?$/i;
 const placeholder = /^(?:-|unknown|localhost|0\.0\.0\.0|::)$/i;
 function identified(v?:string) { return !!v && !placeholder.test(v); }
+
+// The host is a label reported with the event, never independent evidence
+// of a dependency. Do not extract it from message text or substitute a relay.
+export function observedHost(value:unknown) {
+  return typeof value==='string' && identified(value) && /^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$/.test(value)
+    ? value : undefined;
+}
 
 /** Identity never depends on free-form descriptions, raw similarity or arrival order. */
 export function observe(f:Fact): Observation | undefined {
@@ -398,6 +406,7 @@ export function reduceWindow(previous:Incident[], facts:Fact[], window:string, u
     const sameExit=item.kind==='unit' && item.count>0 && o.at===+new Date(item.last_seen);
     if (!companion && !sameExit) item.count++;
     witnesses?.set(f.id,item);
+    item.data.observedHost=observedHost(f.host);
     item.data.family=o.family;
     item.data.impact=o.impact;
     if (o.impact==='data_loss') item.detail=o.detail;
