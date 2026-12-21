@@ -34,7 +34,7 @@ For a systemd oneshot, [systemd reports Finished after a successful start job](h
 
 Missing evidence does not confirm recovery. One-off checks and security observations can be archived after a day without another observation, explicitly marked unverified.
 
-Unambiguous coincident symptoms can point to a configured upstream service with current strong operational evidence. Multiple possible parents, independent security findings and direct failures stay separate. Correlation uses direct links and a 15-minute overlap. It never grants permission to silence a dependent.
+See [Cross-system incidents](cross-system-incidents.md) for shared observations and probable causes. A declared dependency needs independently matched failed calls and provider evidence. Neither timing nor a shared template establishes a cause. Each member retains its own ACK, evidence and notifications.
 
 An expected match can hold an opening only when the qualifying scores on that axis are all explained by low-priority evidence and the summary remains below threshold. Independent high scores still count even where a different criterion leads. Security, audit and prediction have no such hold. A new confirmed impact on an already firing criterion may produce another notification. Channel cooldown, thresholds, recipient protections, pending delivery and maintenance silences still apply. Multiple new causes can share a notification in a single window. A below-threshold notice describes a score change. See the evidence rules below.
 

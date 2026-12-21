@@ -5,7 +5,7 @@ import { PGlite } from '@electric-sql/pglite';
 import { getDb, closeDb } from '../../db/index.js';
 import { up } from '../../db/migrations/042_attention.js';
 import { observe, reduceWindow, type Fact, type Policy } from './incidents.js';
-import { loadFacts, collectAttention, correlate, topologyContext, sweepAttention } from './windows.js';
+import { loadFacts, collectAttention, topologyContext, sweepAttention } from './windows.js';
 import { decideAlert } from '../alerting/evaluator.js';
 
 const t0=Date.parse('2026-01-01T11:00:00Z');
@@ -52,13 +52,11 @@ test('threshold counts distinct instants per resource, important escalates an AC
   assert.equal(risk.data.axis,3);assert.equal(risk.level,'action');assert.equal(risk.kind,'capacity_deadline');
   assert.equal(observe(fact('simulation '+capacity,6))?.kind,'check');
 });
-test('correlation needs one confirmed parent, never merges distinct resources, unrelated security stays visible',()=>{
+test('a coincident failure does not assign a parent in another system',()=>{
   const [parent]=reduceWindow([],[fact('{"resource":"jobs","available_replicas":0,"required_replicas":1,"total_replicas":3}',1)],'a',t0+3000);
   const [child]=reduceWindow([],[fact('Service gateway is unavailable',2,{system_id:randomUUID(),policy:undefined})],'b',t0+3000);
-  correlate([child],[parent]);assert.equal(child.parent_id,parent.id);
-  correlate([child],[parent,{...parent,id:randomUUID()}]);assert.equal(child.parent_id,null);
-  const [threat]=reduceWindow([],[fact('blocked',3,{system_id:child.system_id,axis:1,score:0.92})],'b',t0+4000);
-  correlate([threat],[parent]);assert.equal(threat.parent_id,null);
+  assert.equal(parent.level,'action');
+  assert.equal(child.parent_id,null);
 });
 test('second independent impact can reach a channel, respecting silences and thresholds',()=>{
   const row={trigger_config:{min_score:.8},filters:{},effective_value:.95,criterion_id:6,system_id:id,

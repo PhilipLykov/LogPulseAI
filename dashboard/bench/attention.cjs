@@ -130,7 +130,7 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
     await button(region,/Secondary interruption/).first().waitFor();
     await button(region,'Hide related signals').click();
     await button(region,/Write failure/).click();
-    assert.match(await region.innerText(),/Linked systems · Billing/);
+    assert.doesNotMatch(await region.innerText(),/Linked systems · Billing/);
     await button(region,/Show events/).click();
     await wait(page,'Could not verify event evidence. Try again.');
     assert.doesNotMatch(await region.innerText(),/cross-owner leak/);
@@ -146,7 +146,7 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
     await wait(page,'Incident acknowledged. Linked event scores are unchanged.');
     assert.equal((await db('attention_incidents').where({id:child}).first()).state,'open');
     await button(region,/Review 1/).click();
-    assert.match(await region.innerText(),/Related to DB \[A\]/);
+    assert.doesNotMatch(await region.innerText(),/Related to DB \[A\]/);
     await button(region,/History 1/).click();
     await button(region,/Earlier interruption/).click();
     assert.equal(await button(region,'Acknowledge incident').count(),0);

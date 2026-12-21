@@ -172,3 +172,9 @@ The owner requested that mistakes from the review become project rules. Follow t
 - Check time of manual closure against event time, assessment time and receipt time. Do not reuse a previously closed series as confirmation of a new opening. Preserve independent high evidence, the existing audit trail and later episodes.
 - Include observed coverage and zero-change controls for sparse axes. Keep fault injection isolated and report it separately from measured incidents.
 - Exercise a second independent cause inside a nonzero channel cooldown. Check scheduling, the exact matching sender and cancellation after event or incident ACK. Test that another ongoing issue cannot substitute for a withdrawn cause.
+
+## Prefer separate incidents over a doubtful merge
+
+- Treat two observations of one operation separately from evidence of a provider failure affecting its clients. Preserve ambiguity when the cause is unknown.
+- Show one expandable group only with unambiguous evidence. Test a third candidate, unrelated high signals, late events, ACK and competing explanations. Never propagate closure or notification suppression through a proposed relationship.
+- Follow the [cross-system verification procedure](docs/cross-system-incidents.md) before changing thresholds.

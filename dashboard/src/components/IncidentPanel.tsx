@@ -2,8 +2,9 @@ import { EventHistoryButton } from './EventHistory';
 import { useEffect, useRef, useState } from 'react';
 import {
   acknowledgeIncident, ApiResponseError, fetchEventsByIds, fetchIncidents,
-  type DashboardSystem, type EventDetail, type Incident,
+  type DashboardSystem, type EventDetail, type Incident, type IncidentFeed,
 } from '../api';
+import { incidentGroups, type Combined } from './incidentGroups';
 
 interface Props {
   systems: DashboardSystem[];
@@ -37,7 +38,7 @@ function elapsed(item: Incident) {
     : minutes ? minutes + 'm' : Math.floor(span / 1000) + 's';
 }
 
-function Evidence({ row, sessionCurrent, onAuthError }: Pick<Props, 'sessionCurrent'|'onAuthError'> & { row: Incident }) {
+function Evidence({ row, sessionCurrent, onAuthError }: Pick<Props, 'sessionCurrent'|'onAuthError'> & { row: Pick<Incident,'system_id'|'evidence'> }) {
   const [data, setData] = useState<EventDetail[]>();
   const [failed, setFailed] = useState(false);
   const [pending, setPending] = useState(false);
@@ -46,7 +47,7 @@ function Evidence({ row, sessionCurrent, onAuthError }: Pick<Props, 'sessionCurr
     live.current = true;
     return () => { live.current = false; };
   }, []);
-  const ids = [...new Set(row.evidence)].slice(0, 10);
+  const ids = [...new Set(row.evidence)].slice(0, 50);
   async function load() {
     if (pending || !live.current || !sessionCurrent()) return;
     setPending(true);
@@ -86,7 +87,7 @@ function Evidence({ row, sessionCurrent, onAuthError }: Pick<Props, 'sessionCurr
 }
 
 export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canReadEvents, onAuthError, sessionCurrent }: Props) {
-  const [rows, setRows] = useState<Incident[]>();
+  const [feed, setFeed] = useState<IncidentFeed>();
   const [selected, setSelected] = useState<Level>();
   const [expanded, setExpanded] = useState<string>();
   const [more, setMore] = useState(false);
@@ -111,7 +112,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
     const current = () => read === serial.current && !ctrl.signal.aborted && sessionCurrent();
     void fetchIncidents(ctrl.signal).then(data => {
       if (!current()) return;
-      setRows(data);
+      setFeed(data);
       setWarning('');
       setBlocked(false);
     }).catch(error => {
@@ -119,11 +120,12 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
       if (error instanceof ApiResponseError) {
         if (error.status === 401) { onAuthError(); return; }
         if (error.status === 404 || error.status === 403) {
-          setRows(undefined);
+          setFeed(undefined);
           setWarning('');
           return;
         }
       }
+      setFeed(prev => prev && { incidents: prev.incidents });
       setWarning('Could not refresh incidents. Any rows shown are from an earlier snapshot.');
       setBlocked(true);
     });
@@ -140,11 +142,12 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
     try {
       const result = await acknowledgeIncident(row,close);
       if (!active.current || !sessionCurrent()) return;
-      setRows(prev => prev?.map(existing => existing.id === row.id ? result : existing));
+      setFeed(prev => prev && { incidents: prev.incidents.map(existing => existing.id === row.id ? result : existing) });
       setStatus(close?'Incident closed. Future observations can open a new episode.':'Incident acknowledged. Linked event scores are unchanged.');
     } catch (error) {
       if (!active.current || !sessionCurrent()) return;
       if (error instanceof ApiResponseError && error.status === 401) { onAuthError(); return; }
+      setFeed(prev => prev && { incidents: prev.incidents });
       setStatus(error instanceof ApiResponseError && error.status === 409
         ? close ? 'This incident changed. Review its latest state before closing.' : 'This incident changed. Review its latest state before acknowledging.'
         : close ? 'Closure unconfirmed. Check the refreshed incident before retrying.' : 'Acknowledgement unconfirmed. Check the refreshed incident before retrying.');
@@ -158,33 +161,109 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
     }
   }
 
+  const rows = feed?.incidents;
   if (!sessionCurrent() || (!rows && !warning)) return null;
-  const groups: Record<Level, Incident[]> = { action: [], review: [], history: [] };
+  const groups: Record<Level, (Incident | Combined)[]> = { action: [], review: [], history: [] };
   const byId = new Map(rows?.map(r => [r.id, r]));
   const names = new Map(systems.map(s => [s.id, s]));
-  const affected = new Map<string, Set<string>>();
+  const links = incidentGroups(feed, names, byId);
+  for (const group of links.groups) groups[group.level].push(group);
   const siblings = new Map<string, Incident[]>();
+  const nested = new Set<string>();
   for (const row of rows || []) {
-    const root=row.parent_id && byId.get(row.parent_id);
-    if (root && row.state==='open' && root.state==='open' && root.system_id===row.system_id && root.level===row.level) {
+    const root = row.parent_id && byId.get(row.parent_id);
+    // Legacy parent IDs are not proof of a cross-system relationship.
+    // Do not sweep unrelated local siblings into a cross-system group.
+    if (root && !links.claimed.has(row.id) && !links.claimed.has(root.id) &&
+        row.state==='open' && root.state==='open' && root.system_id===row.system_id && root.level===row.level) {
       const family=siblings.get(root.id) ?? [];
       family.push(row);siblings.set(root.id,family);
+      nested.add(row.id);
     }
   }
   for (const row of rows || []) {
-    if (row.parent_id && siblings.get(row.parent_id)?.includes(row)) continue;
-    groups[lane(row)].push(row);
-    if (row.parent_id && row.state !== 'resolved') {
-      const set = affected.get(row.parent_id) || new Set<string>();
-      set.add(names.get(row.system_id)?.name || 'Unknown system');
-      affected.set(row.parent_id, set);
-    }
+    if (!links.claimed.has(row.id) && !nested.has(row.id)) groups[lane(row)].push(row);
   }
-  // A correlated symptom may still need independent action. Never hide it under a lower-priority parent.
   const current = selected ?? (groups.action.length ? 'action' : groups.review.length ? 'review' : 'action');
   const items = groups[current].sort((a,b) =>
-    (current === 'history' ? 0 : Number(a.state === 'acknowledged') - Number(b.state === 'acknowledged')
-      || Number(!!a.parent_id) - Number(!!b.parent_id)) || Date.parse(b.last_seen) - Date.parse(a.last_seen));
+    (current === 'history' ? 0 : Number('state' in a && a.state === 'acknowledged') -
+      Number('state' in b && b.state === 'acknowledged')) || Date.parse(b.last_seen) - Date.parse(a.last_seen));
+
+  function evidence(row: Pick<Incident,'system_id'|'evidence'>, key: string) {
+    return canReadEvents && <Evidence key={key+'/'+row.evidence.join('/')} row={row}
+      sessionCurrent={sessionCurrent} onAuthError={onAuthError} />;
+  }
+
+  function details(row: Incident, inGroup = false) {
+    const system = names.get(row.system_id);
+    return <div className="attention-detail">
+      <p>{row.detail}</p>
+      <p className="attention-meta">First seen {date(row.first_seen)}
+        {inGroup && ' · Last seen ' + date(row.last_seen)}
+        {row.acknowledged_at && ' · Acknowledged ' + date(row.acknowledged_at)}
+        {row.resolved_at && ' · Closed ' + date(row.resolved_at)}</p>
+      <div className="attention-tools">
+        {canAcknowledge && row.state === 'open' && current !== 'history' &&
+          <button type="button" className="btn btn-sm" disabled={!!pending || blocked} onClick={() => void ack(row)}>
+            {pending === row.id ? 'Acknowledging…' : 'Acknowledge incident'}
+          </button>}
+        {canAcknowledge && row.state === 'acknowledged' &&
+          <button type="button" className="btn btn-sm btn-outline" disabled={!!pending||blocked}
+            onClick={()=>void ack(row,true)}>{pending === row.id ? 'Closing…' : 'Close incident'}</button>}
+        {system && !inGroup && <button type="button" className="btn btn-sm btn-outline" onClick={() => onOpen(system)}>Open system</button>}
+        {evidence(row, row.id + '/' + row.updated_at)}
+      </div>
+    </div>;
+  }
+
+  function combined(group: Combined) {
+    const show = expanded === group.id;
+    const { cause } = group;
+    const others = group.systems.filter(s => s.role !== 'cause').map(s => names.get(s.system_id)!.name);
+    const hasRows = group.systems.some(s => s.incident_ids.length);
+    return <article key={group.id} data-level={group.level} className="attention-item attention-combined">
+      <button type="button" className="attention-summary" aria-expanded={show}
+        onClick={() => setExpanded(show ? undefined : group.id)}>
+        <span className="attention-system">{group.systems.length} systems</span>
+        <span className="attention-title">
+          {cause ? <>Probable cause · {names.get(cause.system_id)!.name} · {cause.title}
+            {cause.resource && ' · '+cause.resource}</> :
+            <>{group.http_status && 'HTTP '+group.http_status+' · '}Shared observations · Cause unknown</>}
+          <small>{cause ? 'Affected' : 'Observed by'} · {others.join(', ')}</small>
+        </span>
+        <span className="attention-count">{group.observations.toLocaleString()} {group.observations===1?'observation':'observations'}</span>
+        <span className="attention-time">Last seen {date(group.last_seen)}</span>
+        <span className="attention-arrow" aria-hidden="true">{show ? '−' : '+'}</span>
+      </button>
+      {show && <div className="attention-combined-body">
+        <p>{group.reason}</p>
+        <p className="attention-meta">First match {date(group.first_seen)} · {hasRows
+          ? 'Actions apply to individual incidents only.'
+          : 'Based on matching events. Open either system to investigate.'}</p>
+        {group.systems.map(member => {
+          const system = names.get(member.system_id)!;
+          const members = member.incident_ids.map(id => byId.get(id)!);
+          const included = new Set(members.flatMap(row => row.evidence));
+          const extra = member.evidence.filter(id => !included.has(id));
+          const role = member.role==='cause' ? 'Probable cause' : member.role==='affected' ? 'Affected' : 'Observer';
+          return <section key={system.id} className="attention-member" aria-label={role+' · '+system.name}>
+            <div className="attention-tools">
+              <strong><small>{role}</small>{system.name}</strong>
+              <button type="button" className="btn btn-sm btn-outline" onClick={() => onOpen(system)}>Open system</button>
+              {extra.length > 0 && evidence({system_id:system.id, evidence:extra}, system.id)}
+            </div>
+            {members.map(row => <div key={row.id} data-level={row.level}>
+              <p className="attention-signal">{row.title}{row.resource && ' · ' + row.resource}
+                <span>{labels[row.level]}</span>
+              </p>
+              {details(row,true)}
+            </div>)}
+          </section>;
+        })}
+      </div>}
+    </article>;
+  }
+
   return <section className="attention-panel" aria-label="Incidents">
     <div className="attention-head">
       <h2>Incidents</h2>
@@ -197,6 +276,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
       </div>
     </div>
     {warning && <p role="alert">{warning} <button className="link-button" onClick={() => setRetry(n => n + 1)}>Retry</button></p>}
+    {links.notice && <p className="attention-meta" role="status">{links.notice}</p>}
     {status && <p role="status">{status}</p>}
     {rows && !items.length && <p className="attention-quiet">
       {current === 'action' ? 'No incidents listed for immediate action.' : current === 'review' ? 'No incidents listed for review.' : 'No recent incident history.'}
@@ -205,6 +285,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
       <p className="attention-quiet">Low-priority observations and up to 100 recent closed incidents. Check the closure reason before assuming recovery.</p>}
     {items.slice(0, more ? undefined : 4)
       .flatMap(r=>unfold===r.id?[r,...(siblings.get(r.id)??[])]:[r]).map(row => {
+      if ('basis' in row) return combined(row);
       const related=siblings.get(row.id)??[];
       const total=related.reduce((sum,r)=>sum+r.count,row.count);
       const system = names.get(row.system_id);
@@ -216,9 +297,8 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
           <span className="attention-system">{system?.name || 'Unknown system'}</span>
           <span className="attention-title">{row.title}{row.resource && ' · ' + row.resource}
             {row.state !== 'open' && <span className="attention-state">{row.state === 'resolved' ? 'closed' : row.state}</span>}
-            {parent && <small>Related to {names.get(parent.system_id)?.name || 'another system'} · {parent.title}</small>}
+            {parent && parent.system_id === row.system_id && <small>Related to {names.get(parent.system_id)?.name || 'another system'} · {parent.title}</small>}
             {related.length>0 && <small>{related.length+1} related signals · {total.toLocaleString()} events on one sender</small>}
-            {affected.has(row.id) && <small>Linked systems · {[...affected.get(row.id)!].join(', ')}</small>}
           </span>
           <span className="attention-count">{row.count.toLocaleString()} {row.kind === 'instability' ? 'interruptions' : row.count === 1 ? 'event' : 'events'}{duration && ' · ' + duration}</span>
           <span className="attention-time">Last seen {date(row.last_seen)}</span>
@@ -226,23 +306,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
         </button>
         {related.length>0 && <button className="link-button" type="button" onClick={()=>setUnfold(unfold===row.id?undefined:row.id)}
           aria-expanded={unfold===row.id}>{unfold===row.id?'Hide related signals':'Show related signals'}</button>}
-        {show && <div className="attention-detail">
-          <p>{row.detail}</p>
-          <p className="attention-meta">First seen {date(row.first_seen)}
-            {row.acknowledged_at && ' · Acknowledged ' + date(row.acknowledged_at)}
-            {row.resolved_at && ' · Closed ' + date(row.resolved_at)}</p>
-          <div className="attention-tools">
-            {canAcknowledge && row.state === 'open' && current !== 'history' &&
-              <button type="button" className="btn btn-sm" disabled={!!pending || blocked} onClick={() => void ack(row)}>
-                {pending === row.id ? 'Acknowledging…' : 'Acknowledge incident'}
-              </button>}
-            {canAcknowledge && row.state === 'acknowledged' &&
-              <button type="button" className="btn btn-sm btn-outline" disabled={!!pending||blocked}
-                onClick={()=>void ack(row,true)}>{pending === row.id ? 'Closing…' : 'Close incident'}</button>}
-            {system && <button type="button" className="btn btn-sm btn-outline" onClick={() => onOpen(system)}>Open system</button>}
-            {canReadEvents && <Evidence key={row.id + '/' + row.updated_at} row={row} sessionCurrent={sessionCurrent} onAuthError={onAuthError} />}
-          </div>
-        </div>}
+        {show && details(row)}
       </article>;
     })}
     {items.length > 4 && <button className="link-button" onClick={() => setMore(!more)}>{more ? 'Show fewer' : 'Show all ' + items.length}</button>}

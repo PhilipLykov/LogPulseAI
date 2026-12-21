@@ -93,20 +93,6 @@ export async function persist(t:Knex,items:Incident[]) {
   }
 }
 
-export function correlate(incidents:Incident[],parents:Incident[]) {
-  for (const item of incidents) {
-    if (item.state==='resolved'||item.level==='history'||item.data.axis!==6||item.data.strong||item.data.family||
-        !['availability','unit','check'].includes(item.kind)) continue;
-    // A dependency is a possible shared explanation, never proof or a
-    // reason to dismiss a second failure. Require an unambiguous overlap.
-    const matches=parents.filter(p=>p.system_id!==item.system_id && p.level==='action' &&
-      p.state!=='resolved' && p.data.strong && p.data.axis===6 &&
-      +new Date(p.first_seen)<=+new Date(item.last_seen) &&
-      Math.abs(+new Date(p.last_seen)-+new Date(item.last_seen))<=900_000);
-    item.parent_id=matches.length===1 ? matches[0].id : null;
-  }
-}
-
 export async function collectAttention(t:Knex.Transaction,windowId:string,system:string) {
   const result=empty();
   const w=await t('windows as w').join('monitored_systems as m','w.system_id','m.id')
@@ -152,9 +138,9 @@ export async function collectAttention(t:Knex.Transaction,windowId:string,system
   const witnesses=new Map<string,Incident>();
   const items=reduceWindow(previous.filter(i=>!i.data.module),facts,windowId,Date.parse(w.hi),witnesses);
   items.push(...trackModules(previous,candidates,modules,rules,windowId,Date.parse(w.hi)));
-  const parents:Incident[]=await t('system_dependencies as d').join('attention_incidents as i','i.system_id','d.depends_on')
-    .where('d.system_id',system).whereNot('i.state','resolved').where('i.level','action').select('i.*');
-  correlate(items,parents);
+  // Only the same-system reducer owns parent_id. A declared
+  // dependency and temporal overlap alone never establish a cause.
+  for(const item of items)if(!item.data.family && item.parent_id)item.parent_id=null;
   await persist(t,items);
   for (const item of items) {
     if (item.data.opened!==windowId || item.state!=='open' || item.level!=='action') continue;

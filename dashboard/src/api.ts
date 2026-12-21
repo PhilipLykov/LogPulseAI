@@ -2712,10 +2712,35 @@ function isIncident(i: Incident) {
     Array.isArray(i.evidence) && i.evidence.every(v => typeof v === 'string') &&
     Number.isSafeInteger(i.count) && i.count >= 0;
 }
-export async function fetchIncidents(signal?: AbortSignal): Promise<Incident[]> {
-  const data = await apiFetch<{ incidents: Incident[] }>(attentionBase + '/incidents', { signal });
+export interface IncidentMember {
+  system_id: string;
+  incident_ids: string[];
+  evidence: string[];
+  role: 'observer' | 'affected' | 'cause';
+}
+
+export interface IncidentGroup {
+  id: string;
+  http_status?: number;
+  basis: 'mirror' | 'dependency';
+  cause_system_id: string | null;
+  reason: string;
+  first_seen: string;
+  last_seen: string;
+  observations: number;
+  systems: IncidentMember[];
+}
+
+export interface IncidentFeed {
+  incidents: Incident[];
+  groups?: IncidentGroup[];
+  correlation_status?: 'ready' | 'partial' | 'unavailable';
+}
+
+export async function fetchIncidents(signal?: AbortSignal): Promise<IncidentFeed> {
+  const data = await apiFetch<IncidentFeed>(attentionBase + '/incidents', { signal, cache: 'no-store' });
   if (!Array.isArray(data?.incidents) || !data.incidents.every(isIncident)) throw new Error('Incomplete incident list.');
-  return data.incidents;
+  return data;
 }
 export async function acknowledgeIncident(row: Incident, close=false) {
   const data = await apiFetch<Incident>(attentionBase + '/incidents/' + encodeURIComponent(row.id) + (close ? '/resolve' : '/ack'), {

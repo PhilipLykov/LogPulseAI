@@ -254,7 +254,10 @@ test('incident ownership, policies and dependency graph through the authenticate
     const rows = await list();
     assert.equal(rows.length,102);
     assert.equal(rows[0].id,id);
-    assert.equal(rows[1].parent_id,id);
+    assert.equal(rows[1].parent_id,null); // old cross-system timing hint
+    const board=(await api('GET','/incidents',undefined,'reader')).json();
+    assert.equal(board.correlation_status,'unavailable'); // fixture has no effective_scores
+    assert.deepEqual(board.groups,[]);
     assert.deepEqual(rows[0].evidence,['event-a']);
     assert.equal(rows[0].data,undefined);
     assert.doesNotMatch(JSON.stringify(rows),/private sample/);

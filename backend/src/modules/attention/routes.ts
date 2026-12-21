@@ -1,3 +1,5 @@
+import { loadProjection, type Projection } from './correlation.js';
+import type { CauseIncident } from './causeProof.js';
 import { retire } from './customStore.js';
 import { customRoutes } from './customRoutes.js';
 import { isModule, moduleKey, recommendations, selection } from './modules.js';
@@ -193,6 +195,39 @@ function incident(row: Record<string, unknown>) {
     ? row.evidence.filter(value => typeof value === 'string') : [] };
 }
 
+// One MVCC snapshot for visible cards, dependencies, masks, scores and
+// attribution. A timeout on optional evidence must leave all cards usable.
+export async function incidentBoard(db:Knex,allowLinks=true) {
+  return db.transaction(async t=>{
+    await t.raw('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY');
+    const query=t('attention_incidents').select(...columns,'data');
+    const combined=t.unionAll([
+      query.clone().whereNot('state','resolved'),
+      query.clone().where('state','resolved').orderBy('last_seen','desc').orderBy('id').limit(100),
+    ],true);
+    const rows=await t.from(combined.as('incidents')).orderByRaw(
+      "state='resolved', CASE level WHEN 'action' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, state='acknowledged', last_seen DESC, id");
+    const owners=new Map(rows.map(r=>[r.id,r.system_id]));
+    // Legacy links crossed systems on timing alone. Expose only local
+    // families via parent_id. Rebuild cross-system proofs from live evidence.
+    for(const r of rows)if(r.parent_id && owners.get(r.parent_id)!==r.system_id)r.parent_id=null;
+    const incidents=rows.map(({data,...r})=>incident(r));
+    if(!allowLinks)return {incidents,groups:[] as Projection['groups'],correlation_status:'ready' as const};
+    let projection:Projection;
+    try {
+      projection=await t.transaction(async sub=>{
+        await sub.raw("SET LOCAL statement_timeout='1200ms'");
+        await sub.raw("SET LOCAL lock_timeout='150ms'");
+        const at=(await sub.raw('SELECT now() AS stamp')).rows[0].stamp;
+        return loadProjection(sub,rows as CauseIncident[],at);
+      });
+    }catch{
+      projection={groups:[],correlation_status:'unavailable'};
+    }
+    return {incidents,...projection};
+  });
+}
+
 function busy(err: unknown, reply: FastifyReply) {
   const code = (err as { code?: string }).code;
   if (code === '55P03' || code === '40P01' || code === '40001') {
@@ -279,17 +314,8 @@ export async function attentionRoutes(app: FastifyInstance): Promise<void> {
     } catch (err) { return busy(err, reply); }
   });
 
-  app.get('/incidents', { preHandler: requireAll(P.DASHBOARD_VIEW, P.EVENTS_VIEW) }, async () => {
-    // Limit only resolved history. A large recent history must never push
-    // open incidents out of the view. Both branches use one MVCC snapshot.
-    const query = db('attention_incidents').select(columns);
-    const combined = db.unionAll([
-      query.clone().whereNot('state', 'resolved'),
-      query.clone().where('state', 'resolved').orderBy('last_seen','desc').orderBy('id').limit(100),
-    ], true);
-    const rows = await db.from(combined.as('incidents')).orderByRaw(
-      "state='resolved', CASE level WHEN 'action' THEN 1 WHEN 'review' THEN 2 ELSE 3 END, state='acknowledged', last_seen DESC, id");
-    return { incidents: rows.map(incident) };
+  app.get('/incidents', { preHandler: requireAll(P.DASHBOARD_VIEW, P.EVENTS_VIEW) }, async req => {
+    return incidentBoard(db,req.grantedPermissions?.has(P.SYSTEMS_VIEW)===true);
   });
 
   for (const action of ['ack','resolve']) app.post<{ Params: { id: string } }>('/incidents/:id/'+action, {
