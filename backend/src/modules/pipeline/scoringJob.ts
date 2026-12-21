@@ -22,7 +22,7 @@ import { textPrefix } from '../llm/textPrefix.js';
 import { loadPrivacyFilterConfig, filterEventForLlm, filterText, hasBrokerLogin, PRIVACY_FILTER_DEFAULTS } from '../llm/llmPrivacyFilter.js';
 import { PgEventSource } from '../../services/PgEventSource.js';
 import { getDefaultEventSource, getEventSource } from '../../services/eventSourceFactory.js';
-import { calibratedOutcome, observedOutcome } from './outcomePolicy.js';
+import { calibratedOutcome, observedOutcome, withRestartEvidence } from './outcomePolicy.js';
 import { readOmfwd } from './omfwd.js';
 import { loadNormalBehaviorTemplates, filterNormalBehaviorEvents, matchesNormalBehavior, NORMAL_MATCH_SQL } from './normalBehavior.js';
 import { externalProof, normalSkipWritesEnabled, recordNormalSkips, supportsExternalId } from './normalSkip.js';
@@ -661,7 +661,13 @@ export async function runPerEventScoringJob(
         for (const id of rep.eventIds) {
           const event = eventMap.get(id);
           if (!event || event.system_id !== rep.systemId) return undefined;
-          writes.push({ eventId: id, scores: directOutcomes ? calibratedOutcome(event.message, score, event.program ?? null) : score });
+          let assessed = directOutcomes ? calibratedOutcome(event.message, score, event.program ?? null) : score;
+          if (directOutcomes && !customPrompts.metaSystemPrompt && event.message?.includes('restarted') &&
+              !(opt.severity_filter_enabled && opt.severity_skip_levels?.some(
+                level => level.toLowerCase() === String(event.severity ?? '').toLowerCase()))) {
+            assessed = withRestartEvidence(event.message, assessed);
+          }
+          writes.push({ eventId: id, scores: assessed });
           markers.push(event);
         }
       }

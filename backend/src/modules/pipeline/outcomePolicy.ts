@@ -23,6 +23,27 @@ export function calibratedOutcome(message: string, model: ScoreResult, program?:
   return outcome;
 }
 
+// This is a report of work already done by a supervisor. It does not say
+// whether the process stayed up, why it stopped, or how many distinct
+// restarts were seen across reports. A cached zero can hide the observation.
+// Apply a small floor to this event only, after contextual scoring.
+export function withRestartEvidence(raw: string, score: ScoreResult): ScoreResult {
+  if (score.operational_risk >= 0.3 || !raw || raw.length > 4096 ||
+      !raw.includes('service_health_transition') || !raw.includes('restarted')) return score;
+  const body = raw.trim().replace(/^- - /, '');
+  if (!body.startsWith('{') || /[\\\x00-\x1f\x7f]/.test(body) || body.split(',').length !== 4) return score;
+  try {
+    const row = JSON.parse(body);
+    if (Object.keys(row).length !== 4 || row.event !== 'service_health_transition' ||
+        typeof row.service !== 'string' || !/^[a-z0-9][a-z0-9_.:@/-]{0,119}$/i.test(row.service) ||
+        typeof row.message !== 'string' || typeof row.summary !== 'string') return score;
+    const match = /^([\p{L}\p{N}][\p{L}\p{N} ._/-]{0,99}): systemd restarted the daemon [1-9]\d{0,8} time\(s\); inspect its journal$/u.exec(row.message);
+    if (!match || row.summary !== match[1]+': '+row.message ||
+        /(?:^|[ ._:/@-])(?:demo|test|mock|example|simulation|replay|scheduled|maintenance|planned|unknown|null|redacted)(?:$|[ ._:/@-])/i.test(row.service+' '+match[1])) return score;
+    return { ...score, operational_risk:0.3 };
+  } catch { return score; }
+}
+
 export function isGatewayFailure(raw: string): boolean {
   return /^(?:- - )?Gateway request failed /.test(raw) && observedOutcome(raw)?.operational_risk === 0.45;
 }

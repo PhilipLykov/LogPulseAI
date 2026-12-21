@@ -5,6 +5,7 @@ import knex from 'knex';
 import { invalidateAiConfigCache } from '../llm/aiConfig.js';
 import { invalidatePrivacyFilterCache } from '../llm/llmPrivacyFilter.js';
 import type { LlmAdapter } from '../llm/adapter.js';
+import { observedOutcome, withRestartEvidence } from './outcomePolicy.js';
 import { groupTemplateEvents } from './dedup.js';
 import { runPerEventScoringJob } from './scoringJob.js';
 import { PgEventSource } from '../../services/PgEventSource.js';
@@ -31,6 +32,31 @@ test('volatile structured IDs and known syslog headers keep risk-bearing details
     {service:'http'},{source_ip:'192.0.2.8'},{log_source_id:'other'}]) {
     assert.equal(groupTemplateEvents([a,{...a,id:'2',message:trace('b'),...change}]).length,2);
   }
+});
+
+function restartNotice(label:string,service:string,n=1) {
+  const message=label+': systemd restarted the daemon '+n+' time(s); inspect its journal';
+  return {event:'service_health_transition',service,message,summary:label+': '+message};
+}
+
+test('a reported restart is neither evidence of recovery nor proof of a restart loop',()=>{
+  const score={it_security:0.9,performance_degradation:0,failure_prediction:0,operational_risk:0,
+    compliance_audit:0.6,anomaly:0.1};
+  const report=restartNotice('Order indexer','order-worker');
+  const raw=JSON.stringify(report);
+  const expected={...score,operational_risk:0.3};
+  for(const candidate of [raw,'- - '+raw, JSON.stringify(restartNotice('Почтовая очередь','send-2',25))]) {
+    assert.deepEqual(withRestartEvidence(candidate,score),expected);
+    assert.equal(observedOutcome(candidate),undefined);
+  }
+  const high={...score,operational_risk:0.9};
+  assert.equal(withRestartEvidence(raw,high),high);
+  for(const other of [raw.slice(0,-1),raw.replace('{','{"message":"fault",'),JSON.stringify({...report,summary:'Recovered'}),
+    JSON.stringify({...report,planned:true}),JSON.stringify({...report,service:'demo-worker'}),
+    JSON.stringify({...report,event:'previous_health'}),JSON.stringify(restartNotice('Billing','unit',0)),
+    JSON.stringify(restartNotice('Maintenance','unit')),JSON.stringify({...report,message:report.message+' failed'}),
+    report.message, 'Example '+raw]) assert.equal(withRestartEvidence(other,score),score);
+  assert.equal(score.operational_risk,0);
 });
 
 test('template cost and historical page boundaries on PostgreSQL', async t => {
@@ -91,6 +117,44 @@ test('template cost and historical page boundaries on PostgreSQL', async t => {
       FROM unnest(?::text[]) WITH ORDINALITY t(message,n)`,[system,age,messages]);
   };
   const sizes = () => calls.map(c=>c.messages.length);
+  await t.test('restart evidence survives an all-zero cache and leaves context and operator exclusions intact', async () => {
+    await reset();
+    const raw=JSON.stringify(restartNotice('Order indexer','index'));
+    await insert([raw,raw]);
+    assert.equal((await run()).scored,2);
+    assert.deepEqual(sizes(),[1]);
+    const scores=async()=>db('event_scores').where({score_type:'event',criterion_id:6}).select('score');
+    assert.deepEqual((await scores()).map(r=>Number(r.score).toFixed(1)),['0.3','0.3']);
+    const template=await db('message_templates').first('cached_scores');
+    assert.ok(template.cached_scores._context);
+    await db('message_templates').update({cached_scores:{...template.cached_scores,it_security:0,operational_risk:0}});
+    await insert([raw]);
+    assert.equal((await run()).scored,1);
+    assert.deepEqual(sizes(),[1]);
+    assert.equal((await scores()).length,3);
+    assert.equal((await db('event_scores').where({score_type:'event',criterion_id:1})).length,2);
+    await reset();
+    await db('app_config').insert({key:'criterion_guide_operational_risk',value:JSON.stringify('custom')});
+    await insert([raw]);
+    assert.equal((await run()).scored,1);
+    assert.equal((await scores()).length,0);
+    await reset();
+    const opt=await db('app_config').where({key:'token_optimization'}).first('value');
+    try {
+      await db('app_config').where({key:'token_optimization'}).update({value:JSON.stringify({
+        ...opt.value,severity_filter_enabled:true,severity_skip_levels:['warning'],severity_default_score:0,
+      })});
+      resetConfigs();
+      await insert([raw]);
+      await db('events').update({severity:'warning'});
+      assert.equal((await run()).scored,1);
+      assert.equal((await scores()).length,0);
+      assert.deepEqual(sizes(),[]);
+    } finally {
+      await db('app_config').where({key:'token_optimization'}).update({value:JSON.stringify(opt.value)});
+      await reset();
+    }
+  });
   await t.test('verified omfwd scores precede older cache entries without rewriting templates or billing', async tc => {
     const old = process.env.LOGPULSE_SCORE_MODE;
     tc.after(() => {

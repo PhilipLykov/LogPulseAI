@@ -20,3 +20,11 @@ See [Telegram evidence and retries](telegram-corroboration.md) for the opening a
 ## Production checks
 
 Record rolling queue age and completed windows separately. Reconcile cumulative transport counters across process restarts. Count unique events once, even if multiple snapshots include them. Compare notifications with the actual time of the incident, deployed version, cooldown and acknowledgment status. A benchmark with simulated delivery does not verify receipt on a phone.
+
+## Reported supervisor restarts
+
+Under the default scoring instructions, a structured health report with a service identifier, an explicit positive restart count and a consistent journal inspection request supplies a lower bound of 0.30 on operational risk. This value marks a diagnostic observation below the default review threshold. It is an initial policy choice. It does not represent a probability.
+
+The check follows model or template lookup for each individual event. It preserves the other five criteria, a higher existing score, normal exclusions, explicit severity skips and custom scoring guidelines. The supported message format is the four-field service health transition carrying the systemd observation. Ambiguous, enriched or conflicting reports keep the contextual assessment. No service name is selected in code.
+
+Do not infer a loop by summing repeated reports. A counter repeated ten times can describe one restart. The report does not prove availability, successful transactions, recovery or the cause of the restart. Test the zero-cache path and the nonmatching cases in the event template cache suite before changes.
