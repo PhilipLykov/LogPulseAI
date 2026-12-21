@@ -44,7 +44,7 @@ import { recordLlmFailure, recordLlmSuccess, ZERO_SCORE_WINDOW_SUMMARY } from '.
 import type { EventSource, WindowEvidence } from '../../services/EventSource.js';
 import { windowOrigins } from '../../services/EventSource.js';
 import { gatewayExample, unchangedGatewayEvidence, verifiedGatewayGroups, gatewayCandidates, gatewayPrefix, sameGateway, updateGatewayGroups, type Groups } from './gatewayGroup.js';
-import { loadCriterionImpacts, criterionHint } from '../attention/criterionImpact.js';
+import { criterionCandidateMin, loadCriterionImpacts, criterionHint } from '../attention/criterionImpact.js';
 import { hasImpact, loadImpacts, impactHint } from '../attention/serviceImpact.js';
 import { repeatedFailures } from './repeatedFailures.js';
 import { scoredWindow, loadScorePolicy, type ScorePolicy } from './systemScore.js';
@@ -268,7 +268,7 @@ export async function metaAnalyzeWindow(
       if(policy.impactColumn && window.trigger==='time' && data.maxima.operational_risk>=Math.fround(.35)) {
         policy.impact=(await loadImpacts(trx,[windowId])).get(windowId);
       }
-      if(policy.impactColumn && window.trigger==='time' && CRITERIA.some(c=>c.id<6&&data.maxima[c.slug]>=.5)) {
+      if(policy.impactColumn && window.trigger==='time' && CRITERIA.some(c=>c.id<6&&Math.fround(data.maxima[c.slug])>=Math.fround(criterionCandidateMin(c.id)))) {
         policy.criterionImpacts=(await loadCriterionImpacts(trx,[windowId])).get(windowId);
       }
     }

@@ -89,3 +89,46 @@ test('an unknown format requires independent emitters and matching source and te
  assert.equal(assessCriteria(rows.map(r=>({...r,source_ip:'192.0.2.1'})),end).size,0);
  assert.equal(assessCriteria(rows.map((r,i)=>({...r,template_id:'pattern'+i})),end).size,0);
 });
+test('report age compared to the resource allowance supports anomaly review only',()=>{
+  const asAge=(i:number,subject='r'+i,value=600,limit=60)=>({...event(i,{4:.4,6:.8}),message:JSON.stringify({
+    resource:subject,report_age_seconds:value,allowed_age_seconds:limit,
+  })});
+  const rows=[asAge(0),asAge(1,'meter',130,65),asAge(2,'line',9000,500)];
+  const proofs=assessCriteria(rows,end);
+  assert.deepEqual([...proofs.keys()],[4]);
+  const proof=proofs.get(4)!;
+  assert.equal(proof.floor,.65);
+  assert.equal(proof.measurement,'report_age');
+  assert.equal(proof.subjects,3);
+  assert.match(criterionHint(proofs,rows)!,/service health unknown/);
+  assert.equal(scoredWindow(.4,.4,{mode:'guarded',criterion:'anomaly',criterionImpacts:proofs,impactColumn:true}).effective_value,.65);
+  for(const other of [
+    rows.map(e=>({...e,scores:{4:.399,6:.8}})),
+    rows.map(e=>({...e,message:'status report is stale'})),
+    rows.map(e=>({...e,program:'replay'})),
+    rows.map((e,i)=>({...e,host:'host-'+i})),
+    rows.map((e,i)=>({...e,blocked:!i})),
+    [asAge(0),asAge(1),asAge(2,'r0',602)],
+    [...rows,asAge(3,'meter',650,66)],
+    [...rows,{...asAge(3,'meter',1,65),scores:{}}],
+    [...rows,{...asAge(3,'r0',600,70),scores:{4:.4}}],
+    rows.map(e=>({...e,message:e.message.replace('600','null'),timestamp:rows[0].timestamp})),
+  ])assert.equal(assessCriteria(other,end).size,0);
+  const withDuplicate=assessCriteria([...rows,asAge(4,'r0')],end).get(4)!;
+  assert.equal(withDuplicate.failures,3);
+  const asText=(i:number)=>{
+    const msg='status report is stale (no update within 15 seconds); observed report age 70 seconds; allowed age 15 seconds';
+    return {...asAge(i),message:JSON.stringify({summary:'Status monitor: Needs attention: '+msg,event:'service_health_transition',
+      service:'job'+i,message:'FAULT: '+msg})};
+  };
+  const text=[asText(0),asText(1),asText(2)];
+  assert.equal(assessCriteria(text,end).get(4)?.floor,.65);
+  for(const invalid of [
+    change(text[0],{summary:'Prior fault, now restored'}),
+    change(text[0],{service:'demo'}),
+    change(text[0],{message:'Replayed: '+JSON.parse(text[0].message).message}),
+    {...text[0],message:text[0].message.replaceAll('allowed age 15','allowed age 12')},
+    {...text[0],message:text[0].message.replace('{','{"service":"job4",')},
+  ])assert.equal(assessCriteria([invalid,...text.slice(1)],end).size,0);
+  assert.equal(assessCriteria([rows[0],...text.slice(1)],end).size,0);
+});

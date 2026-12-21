@@ -2,7 +2,7 @@ import { appliedImpact, type ServiceImpact } from '../attention/serviceImpact.js
 import type { Knex } from 'knex';
 import { portEntitySQL } from './repeatedFailures.js';
 import { DEADLINE_RISK, UNAVAILABLE_RISK } from '../ingest/operationalImpact.js';
-import type { CriterionImpacts } from '../attention/criterionImpact.js';
+import { criterionCandidateMin, type CriterionImpacts } from '../attention/criterionImpact.js';
 import { CRITERIA, type CriterionSlug } from '../../types/index.js';
 
 export const DEFAULT_W_META = 0.7;
@@ -96,7 +96,8 @@ export function scoredWindow(meta:number,maxEvent:number,policy:ScorePolicy) {
   const axis=CRITERIA.find(c=>c.slug===policy.criterion)?.id;
   const proof=axis&&axis!==6 ? policy.criterionImpacts?.get(axis) : undefined;
   const candidate=axis===6 && maxEvent>=Math.fround(.35) && policy.impact?.kind!=='criterion'
-    ? policy.impact : proof?.kind==='criterion' && proof.axis===axis && maxEvent>=.5 && proof.floor<=.75
+    ? policy.impact : proof?.kind==='criterion' && axis!=null && proof.axis===axis &&
+      Math.fround(maxEvent)>=Math.fround(criterionCandidateMin(axis)) && proof.floor<=.75
       ? proof : undefined;
   const impact=policy.mode==='guarded' ? appliedImpact(base,candidate) : null;
   return {effective_value:impact?.floor??base,...(policy.impactColumn?{impact}: {})};

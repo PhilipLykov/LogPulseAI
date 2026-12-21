@@ -1,6 +1,6 @@
 import type { Knex } from 'knex';
 import { appliedImpact, hasImpact, loadImpacts } from '../attention/serviceImpact.js';
-import { loadCriterionImpacts } from '../attention/criterionImpact.js';
+import { criterionCandidateMin, loadCriterionImpacts } from '../attention/criterionImpact.js';
 import type { getDb } from '../../db/index.js';
 import type { AckScope } from '../../services/PgEventSource.js';
 import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
@@ -181,7 +181,7 @@ async function _recalcImpl(
     // Cheap necessary conditions only. A high score on one axis never
     // qualifies another axis. The classifiers verify scope and timing.
     const potential = checkImpact ? `ARRAY[${[1,2,3,4,5,6].map(id =>
-      `COUNT(*) FILTER (WHERE criterion_id = ${id} AND score >= ${id === 6 ? 0.35 : 0.50}::real)`
+      `COUNT(*) FILTER (WHERE criterion_id = ${id} AND score >= ${id === 6 ? 0.35 : criterionCandidateMin(id)}::real)`
     ).join(', ')}] AS potential,` : '';
     const result = await trx.raw(`
     WITH scoped AS (

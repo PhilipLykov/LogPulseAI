@@ -67,7 +67,7 @@ A **Review** annotation reports an increase above the underlying assessment. Sel
 
 The shared operation decoder uses the same sender, service and action. A recorded success in a group prevents extrapolation for that group. Distinct objects are required for generic failures. For unknown formats a shared, elevated template must come from independently named and addressed senders on one source. A rotating PID or multiple addresses for one hostname cannot establish this.
 
-Observed scores must be at least 0.50 on the corresponding axis. At least three distinct objects or senders need scores of 0.60 or more. The ranges 0.65, 0.70 and 0.75 require at least 3, 5 and 8 objects and distinct times, at least 30, 90 and 180 seconds of span and at least 2, 4 and 6 occupied 30-second intervals respectively. Generic prediction needs five objects or senders. Proofs are kept separate by axis. Use the strongest qualifying group per axis.
+Except for the measured freshness check below, observed scores must be at least 0.50 on the corresponding axis. At least three distinct objects or senders need scores of 0.60 or more. The ranges 0.65, 0.70 and 0.75 require at least 3, 5 and 8 objects and distinct times, at least 30, 90 and 180 seconds of span and at least 2, 4 and 6 occupied 30-second intervals respectively. Generic prediction needs five objects or senders. Proofs are kept separate by axis. Use the strongest qualifying group per axis.
 
 ### Optional input for a single resource
 
@@ -82,6 +82,18 @@ A custom producer can supply a flat JSON record with a unique observation ID, st
 ```
 
 Controls accept denied, violation, passed and allowed. Measurements compare a numeric value with a numeric limit in the same unit. Use above or below to specify the adverse direction. Changing the source, signal, unit, limit or direction starts a separate comparison. These examples are individual observations.
+
+### Explicit limits on report freshness
+
+A separate anomaly check can use independent deadline measurements on the same monitoring stream. Provide a flat record per resource, for example
+
+```json
+{"resource":"inventory-sync","report_age_seconds":180,"allowed_age_seconds":60}
+```
+
+The age must be a nonnegative whole number and the allowance a positive whole number. The service health transition decoder can also read an explicit measured age and limit when the summary, message and declared interval agree. The names of particular hosts, applications and services do not affect the outcome.
+
+For this check only, an independently assessed anomaly score of 0.40 is sufficient per observation. Require at least three resources at twice their own allowed age or more, three distinct observation times over 30 seconds or longer in at least two 30-second intervals, and the same source, sender, program, connector and service. Count identical age readings once per resource. A contradictory reading, an intact measurement below that margin or inconsistent limits in the retained group prevent the adjustment. The floor is 0.65 and concerns reporting freshness only. It says nothing about application downtime, recovery or the date of a future failure. Other axes and notification thresholds do not inherit it.
 
 ### Alerts and rollback
 

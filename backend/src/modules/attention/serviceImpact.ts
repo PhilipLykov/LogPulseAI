@@ -5,7 +5,7 @@ import { NORMAL_MATCH_SQL } from '../pipeline/normalBehavior.js';
 import { VERIFIED_ASSESSMENT_SQL } from '../pipeline/normalSkip.js';
 
 export type ServiceImpact = {
-  version:1; base:number; floor:number; kind:'operation'|'fleet'|'criterion'; axis?:number; basis?:'objects'|'emitters'|'pattern'; failures:number; successes:number;
+  version:1; base:number; floor:number; kind:'operation'|'fleet'|'criterion'; axis?:number; basis?:'objects'|'emitters'|'pattern'; measurement?:'report_age'; failures:number; successes:number;
   subjects:number; instants:number; span_seconds:number; rate:number|null; reason:string;
   refs:string[]; fingerprint:string;
 };

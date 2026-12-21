@@ -126,6 +126,25 @@ test('publish and revalidate full-window operation scope despite a one-item prom
   assert.equal(after.impact.fingerprint,before.impact.fingerprint);
   assert.equal(after.effective_value,before.effective_value);
   assert.deepEqual((await axes()).map(r=>r.impact),(published.map(r=>r.impact)));
+  // The numeric report-age exception uses PG REAL 0.4 on the anomaly
+  // axis. Confirm publication, SQL preselection, withdrawal and Undo.
+  const later=randomUUID();
+  await db('windows').insert({id:later,system_id:'a',from_ts:new Date(start+300000),to_ts:new Date(start+600000)});
+  const health=rows.slice(0,3).map((r,i)=>({...r,id:randomUUID(),timestamp:new Date(start+325000+i*40000),
+    message:JSON.stringify({resource:'sensor'+i,report_age_seconds:350+i,allowed_age_seconds:75})}));
+  await db('events').insert(health);
+  await db('event_scores').insert(health.map(e=>({event_id:e.id,criterion_id:4,score:.4})));
+  await metaAnalyzeWindow(db,llm,later,{maxEvents:1});
+  const measured=()=>db('effective_scores').where({window_id:later,criterion_id:4}).first();
+  assert.equal((await measured()).impact.measurement,'report_age');
+  assert.equal(Math.fround((await measured()).effective_value),Math.fround(.65));
+  assert.match(calls.at(-1).description,/status reports >=2x/);
+  await db('events').where({id:health[0].id}).update({acknowledged_at:new Date()});
+  await recalcEffectiveScores(db,'a');
+  assert.equal((await measured()).impact,null);
+  await db('events').where({id:health[0].id}).update({acknowledged_at:null});
+  await recalcEffectiveScores(db,'a');
+  assert.equal((await measured()).impact.measurement,'report_age');
   await db.transaction(down);
   for(const [i,row] of (await axes()).entries())assert.ok(Math.abs(row.effective_value-published[i].impact.base)<.00001);
   assert.ok(Math.abs((await scores()).effective_value-before.impact.base)<.00001);

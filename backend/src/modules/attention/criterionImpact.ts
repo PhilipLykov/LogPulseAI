@@ -3,6 +3,7 @@ import type { Knex } from 'knex';
 import { CRITERIA } from '../../types/index.js';
 import { NORMAL_MATCH_SQL } from '../pipeline/normalBehavior.js';
 import { VERIFIED_ASSESSMENT_SQL } from '../pipeline/normalSkip.js';
+import { reportAge } from './reportAge.js';
 import { operationFact } from './operationFact.js';
 import type { ImpactEvent, ServiceImpact } from './serviceImpact.js';
 
@@ -11,7 +12,7 @@ export type CriterionImpacts = Map<number,ServiceImpact>;
 type Basis = NonNullable<ServiceImpact['basis']>;
 type Fact = {
   id:string; at:number; subject:string; request?:string; sender?:string; score:number;
-  value?:number; limit?:number; direction?:'above'|'below';
+  reportAge?:boolean; value?:number; limit?:number; direction?:'above'|'below';
 };
 type Group = {axis:number; basis:Basis; facts:Map<string,Fact>; ambiguous:boolean; typed:boolean};
 const hash=(...parts:unknown[])=>createHash('sha256').update(JSON.stringify(parts)).digest('hex');
@@ -23,6 +24,9 @@ const caveats=['','Blocked activity does not establish compromise.','Check actua
   'Check the trend and time to intervene. No failure date is inferred.',
   'Compare with the expected range and operating schedule.','Confirm the applicable policy. A breach is unproven.'];
 const maxRows=4096;
+// Keep SQL preselection, publication and ACK/Undo on the same bounds.
+// The lower pass for anomaly is reserved for measured report deadlines.
+export const criterionCandidateMin=(axis:number)=>axis===4 ? .40 : .50;
 const eligible=(n:number)=>Number.isFinite(n)&&Math.fround(n)>=.5&&n<=1;
 
 // A portable input for measurements and explicit control outcomes. A label
@@ -62,7 +66,7 @@ function add(groups:Map<string,Group>,axis:number,basis:Basis,key:string,fact:Fa
   const token=fact.request??hash(fact.at,fact.subject);
   const old=group.facts.get(token);
   if(old) {
-    if(old.subject!==fact.subject||old.value!==fact.value||old.score!==fact.score)group.ambiguous=true;
+    if(old.subject!==fact.subject||old.value!==fact.value||old.limit!==fact.limit||old.score!==fact.score)group.ambiguous=true;
     return;
   }
   group.facts.set(token,fact);
@@ -81,7 +85,19 @@ function summarize(key:string,g:Group):ServiceImpact|undefined {
   const span_seconds=Math.floor((facts.at(-1)!.at-facts[0].at)/1000);
   if(instants<3||span_seconds<30)return;
   const bands=new Set(facts.map(f=>Math.floor((f.at-facts[0].at)/30000))).size;
-  const strong=facts.filter(f=>f.score>=Math.fround(.60));
+  const freshness=facts[0].reportAge===true;
+  if(freshness) {
+    // Compare each reporter against its own limit. A new limit for the
+    // same reporter invalidates the comparison within this window.
+    const limits=new Map<string,number>();
+    for(const f of facts) {
+      if(!f.reportAge||!f.limit||f.value==null||f.value<2*f.limit||
+        (limits.has(f.subject)&&limits.get(f.subject)!==f.limit))return;
+      limits.set(f.subject,f.limit);
+    }
+    if(axis!==4||subjects<3)return;
+  }
+  const strong=facts.filter(f=>f.score>=Math.fround(freshness ? .4 : .60));
   // A single resource needs actual independent samples. No generic log
   // count implies degradation, a forecast, an anomaly or a violation.
   const single=subjects===1;
@@ -103,11 +119,13 @@ function summarize(key:string,g:Group):ServiceImpact|undefined {
   const sustained=broad&&subjects>=8&&instants>=8&&span_seconds>=180&&bands>=6;
   // Each axis may draw attention independently. No review floor opens a
   // channel, nor does it assert an outage, compromise, ETA or violation.
-  const floor=single ? .65 : sustained ? .75 : broad ? .70 : .65;
-  const reason=labels[axis]+(single?' observations repeated for one resource. ':
+  const floor=single||freshness ? .65 : sustained ? .75 : broad ? .70 : .65;
+  const reason=freshness
+    ? 'Multiple status reports are at least twice their allowed age. Check the reporting path. Service health is unknown.'
+    : labels[axis]+(single?' observations repeated for one resource. ':
     basis==='emitters'?' pattern across independent senders. ':' evidence across multiple items. ')+caveats[axis];
   const refs=[...new Set([facts.at(-1)!.id,facts[0].id,...new Map(facts.map(f=>[f.subject,f.id])).values()])].slice(0,6);
-  return {version:1,kind:'criterion',axis,basis,base:0,floor,failures:facts.length,successes:0,rate:null,subjects,
+  return {version:1,kind:'criterion',axis,basis,...(freshness?{measurement:'report_age' as const}:{}),base:0,floor,failures:facts.length,successes:0,rate:null,subjects,
     instants,span_seconds,reason,refs,fingerprint:hash('criterion-v1',axis,key,basis,facts)};
 }
 
@@ -126,6 +144,19 @@ export function assessCriteria(rows:CriterionEvent[],until:number):CriterionImpa
       fake.test(program)||!e.message.trim())continue;
     const scope=[e.system_id,e.log_source_id,e.connector_id,e.service,program];
     const source=[...scope,e.host?.toLowerCase(),e.source_ip];
+    const age=reportAge(e.message);
+    if(age && usable(program)) {
+      const score=Math.fround(e.scores[4]??0);
+      const key=hash(4,'report-age',source,age.format);
+      const subject=hash(age.subject);
+      if(age.age<2*age.limit||(!e.blocked&&Number.isFinite(score)&&score>=Math.fround(criterionCandidateMin(4))&&score<=1)) {
+        add(groups,4,'objects',key,{at,id:e.id,subject,score,request:hash(subject,age.age),
+          value:age.age,limit:age.limit,reportAge:true},true,age.age<2*age.limit);
+      }
+      // The recognized report age belongs to anomaly only. Other axes
+      // retain their own ordinary assessments.
+      continue;
+    }
     const typed=measurement(e.message);
     const op=typed?undefined:operationFact(e);
     for(let axis=1;axis<=5;axis++) {
@@ -191,7 +222,8 @@ export async function loadCriterionImpacts(db:Knex,ids:string[]) {
       LEFT JOIN LATERAL (
         SELECT jsonb_object_agg(p.criterion_id,p.score) AS scores FROM (
           SELECT s.criterion_id,max(s.score) AS score FROM event_scores s WHERE s.event_id=e.id::text
-            AND s.score_type='event' AND s.criterion_id BETWEEN 1 AND 5 AND s.score>=.50::real
+            AND s.score_type='event' AND s.criterion_id BETWEEN 1 AND 5
+            AND s.score>=CASE WHEN s.criterion_id=4 THEN ${criterionCandidateMin(4)}::real ELSE .50::real END
           GROUP BY s.criterion_id
         ) p
       ) peak ON true
@@ -226,7 +258,8 @@ export function criterionHint(proofs:CriterionImpacts|undefined,examples:{id:str
     const ref=examples.findIndex(e=>!e.acknowledged&&p.refs.includes(e.id));
     if(ref<0)continue;
     const scope=p.basis==='emitters'?'senders':p.basis==='objects'?'items':'resource';
-    hints.push(slug+' #'+(ref+1)+' '+p.failures+' observations, '+p.subjects+' '+scope+', span '+p.span_seconds+'s');
+    const label=p.measurement==='report_age'?'status reports >=2x their allowed age (service health unknown)':scope;
+    hints.push(slug+' #'+(ref+1)+' '+p.failures+' observations, '+p.subjects+' '+label+', span '+p.span_seconds+'s');
   }
   if(hints.length)return 'Measured scope per axis: '+hints.join('. ')+'. Observations may overlap. Check independent facts and fallback. Repetition alone cannot prove a breach, cause, forecast or recovery.';
 }
