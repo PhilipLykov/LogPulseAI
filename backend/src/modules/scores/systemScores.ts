@@ -4,35 +4,46 @@ import { calculateEffectiveScore } from '../pipeline/systemScore.js';
 import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
 import { EVENT_OR_SKIP_JOIN, hasNormalSkip, NORMAL_SKIP, VERIFIED_ASSESSMENT_SQL } from '../pipeline/normalSkip.js';
 
-type Impact = {
+type ImpactFields = {
   version: 1;
-  kind: 'operation' | 'fleet';
   base: number;
   floor: number;
   failures: number;
-  successes: number;
   subjects: number;
   instants: number;
   span_seconds: number;
-  rate: number | null;
   reason: string;
 };
+
+type Impact = ImpactFields & (
+  | { kind: 'operation' | 'fleet'; successes: number; rate: number | null }
+  | { kind: 'criterion'; axis: number; basis: 'objects' | 'emitters' | 'pattern'; successes: 0; rate: null }
+);
 
 type Value = { effective: number; meta: number | null; max_event: number; impact?: Impact };
 
 // Dashboard access does not imply access to evidence IDs. Keep a positive
-// allowlist and reject a stale adjustment if the score has been replaced.
+// allowlist and reject a stale adjustment if the score or axis has changed.
 function explanation(raw: unknown, axis: number, effective: number): Pick<Value,'impact'> {
-  if (axis !== 6 || !raw || typeof raw !== 'object') return {};
-  const { version, kind, base, floor, failures, successes, subjects, instants, span_seconds, rate, reason } = raw as Impact;
-  if (version !== 1 || (kind !== 'operation' && kind !== 'fleet') ||
-      !Number.isFinite(base) || !Number.isFinite(floor) || base < 0 || base >= floor || floor > 1 ||
+  if (!raw || typeof raw !== 'object') return {};
+  const data = raw as Impact;
+  const { version, kind, base, floor, failures, successes, subjects, instants, span_seconds, rate, reason } = data;
+  if (version !== 1 || !Number.isFinite(base) || !Number.isFinite(floor) || base < 0 || base >= floor || floor > 1 ||
       Math.fround(floor) !== Math.fround(effective) ||
       ![failures,successes,subjects,instants].every(n => Number.isSafeInteger(n) && n >= 0) ||
       !Number.isFinite(span_seconds) || span_seconds < 0 ||
-      (rate !== null && (!Number.isFinite(rate) || rate < 0 || rate > 1)) ||
       typeof reason !== 'string' || reason.length > 256) return {};
-  return { impact: { version, kind, base, floor, failures, successes, subjects, instants, span_seconds, rate, reason } };
+  const shared = { base, floor, failures, subjects, instants, span_seconds, reason };
+  if (kind === 'criterion') {
+    const { basis } = data;
+    if (axis < 1 || axis > 5 || data.axis !== axis || ![.65,.70,.75].includes(floor) ||
+        !['objects','emitters','pattern'].includes(basis) || (basis === 'pattern' ? subjects !== 1 : subjects < 1) ||
+        rate !== null || successes !== 0) return {};
+    return { impact: { ...shared, version, kind, axis, basis, successes, rate } };
+  }
+  if (axis !== 6 || (kind !== 'operation' && kind !== 'fleet') ||
+      (rate !== null && (!Number.isFinite(rate) || rate < 0 || rate > 1))) return {};
+  return { impact: { ...shared, version, kind, successes, rate } };
 }
 type Peak = Value & { window_id: string; from: Date; to: Date };
 interface SystemScores {
@@ -104,8 +115,8 @@ export async function systemScores(db: Knex, since: string, until: string): Prom
       WHERE (NOT w.assessed OR w.empty_meta) AND w.event_source IS DISTINCT FROM 'elasticsearch'
     )
     SELECT w.*, c.criterion_id, s.effective_value, s.meta_score, s.max_event_score,
-      CASE WHEN c.criterion_id=6 THEN to_jsonb(s)->'impact' END AS current_impact,
-      CASE WHEN c.criterion_id=6 THEN to_jsonb(ps)->'impact' END AS peak_impact,
+      to_jsonb(s)->'impact' AS current_impact,
+      to_jsonb(ps)->'impact' AS peak_impact,
       v.any_active,v.any_pending,v.maxima->>c.criterion_id::text AS maximum,
       p.window_id AS peak_id, p.from_ts AS peak_from, p.to_ts AS peak_to,
       p.effective_value AS peak_effective, p.meta_score AS peak_meta, p.max_event_score AS peak_max
@@ -113,9 +124,9 @@ export async function systemScores(db: Knex, since: string, until: string): Prom
     LEFT JOIN effective_scores s ON s.window_id=w.id AND s.system_id=w.system_id AND s.criterion_id=c.criterion_id
     LEFT JOIN peaks p ON p.system_id=w.system_id AND p.criterion_id=c.criterion_id
     -- Keep the wide evidence payload out of the peak sort. Fetch only
-    -- the winning operational score, including during a rolling upgrade.
+    -- the winning row per criterion, including during a rolling upgrade.
     LEFT JOIN effective_scores ps ON ps.window_id=p.window_id AND ps.system_id=p.system_id
-      AND ps.criterion_id=p.criterion_id AND ps.criterion_id=6
+      AND ps.criterion_id=p.criterion_id
     LEFT JOIN provisional v ON v.id=w.id
     ORDER BY w.name, w.system_id, c.criterion_id
   `, [since, until, CRITERIA.map(c => c.id)]);

@@ -380,18 +380,40 @@ export function getAuditExportUrl(params?: { format?: string; from?: string; to?
 
 // ── Types ────────────────────────────────────────────────────
 
-export interface ServiceImpact {
+type ImpactFields = {
   version: 1;
-  kind: 'operation' | 'fleet';
   base: number;
   floor: number;
+  /** Criterion evidence counts observations. It has no failure denominator. */
   failures: number;
-  successes: number;
   subjects: number;
   instants: number;
   span_seconds: number;
-  rate: number | null;
   reason: string;
+};
+
+export type ServiceImpact = ImpactFields & (
+  | { kind: 'operation' | 'fleet'; successes: number; rate: number | null }
+  | { kind: 'criterion'; axis: number; basis: 'objects' | 'emitters' | 'pattern'; successes: 0; rate: null }
+);
+
+/** Keep the stored assessment and its explanation linked when changing
+ * windows or reading a response during a rolling upgrade. */
+export function impactForScore(slug: string, score?: SystemScoreInfo): ServiceImpact | undefined {
+  const data = score?.impact;
+  if (!score || score.meta == null || !data || data.version !== 1 ||
+      !Number.isFinite(data.floor) || !Number.isFinite(data.base) || data.floor <= data.base || data.base < 0 || data.floor > 1 ||
+      Math.fround(data.floor) !== Math.fround(score.effective) || typeof data.reason !== 'string' || data.reason.length > 256 ||
+      !Number.isFinite(data.span_seconds) || data.span_seconds < 0 ||
+      ![data.failures,data.successes,data.subjects,data.instants].every(n => Number.isSafeInteger(n) && n >= 0)) return;
+  if (data.kind === 'criterion') {
+    if (data.axis < 1 || data.axis > 5 || !CRITERIA.some(c => c.id === data.axis && c.slug === slug) ||
+        ![.65,.70,.75].includes(data.floor) || !['objects','emitters','pattern'].includes(data.basis) ||
+        (data.basis === 'pattern' ? data.subjects !== 1 : data.subjects < 1) || data.rate !== null || data.successes !== 0) return;
+    return data;
+  }
+  if (slug === 'operational_risk' && (data.kind === 'operation' || data.kind === 'fleet') &&
+      (data.rate === null || (Number.isFinite(data.rate) && data.rate >= 0 && data.rate <= 1))) return data;
 }
 
 export interface SystemScoreInfo {

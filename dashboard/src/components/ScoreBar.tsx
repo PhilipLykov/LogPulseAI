@@ -1,6 +1,6 @@
 import { Fragment, useId } from 'react';
 import { ScoreImpact } from './ScoreImpact';
-import type { DashboardSystem, SystemScoreInfo } from '../api';
+import { impactForScore, type DashboardSystem, type SystemScoreInfo } from '../api';
 import { formatEuDateTime } from '../utils/dateTime';
 
 const CRITERIA_LABELS: Record<string, string> = {
@@ -61,8 +61,12 @@ export function ScoreBars({ scores, provisional, onCriterionClick, selectedCrite
         }
         const value = Number(raw);
         const pct = Math.round(value * 100);
-        const color = provisional && value < 0.25 ? 'var(--text-muted)' : scoreColor(value);
-        const level = provisional ? 'Provisional event maximum' : scoreLevel(value);
+        const adjustment = provisional ? undefined : impactForScore(slug, info);
+        const review = adjustment?.kind === 'criterion';
+        const color = review ? 'var(--orange)' : provisional && value < 0.25 ? 'var(--text-muted)' : scoreColor(value);
+        const level = provisional ? 'Provisional event maximum' : review ? 'Review' : scoreLevel(value);
+        const change = adjustment ? ' · raised for repeated observations' : '';
+        const description = `${label}: ${pct}% — ${level}${change}`;
         const isClickable = !!onCriterionClick;
         const isSelected = selectedCriterion === slug;
 
@@ -89,8 +93,8 @@ export function ScoreBars({ scores, provisional, onCriterionClick, selectedCrite
               aria-valuemin={0}
               aria-valuemax={100}
               aria-labelledby={`${scoreId}-${slug}`}
-              aria-valuetext={`${label}: ${pct}% — ${level}`}
-              title={isClickable ? `Click to see events scored for ${label}` : `${label}: ${pct}% — ${level}`}
+              aria-valuetext={description}
+              title={isClickable ? description + ' · Click to see scored events' : description}
             >
               <div
                 className="score-bar-fill"
@@ -101,8 +105,8 @@ export function ScoreBars({ scores, provisional, onCriterionClick, selectedCrite
                 }}
               />
             </div>
-            <span className="score-value" style={{ color }} aria-hidden="true">
-              {pct}%
+            <span className="score-value" style={{ color }} aria-hidden="true" title={description}>
+              {adjustment && <span className="score-raised">↑</span>}{pct}%
             </span>
           </div>
         );
@@ -124,6 +128,9 @@ export function SystemScores({ system, historyDays, ...barProps }: SystemScoresP
   const status = system.score_status ?? (Object.keys(system.scores).length ? 'ready' : 'no_data');
   const end = system.latest_window?.to;
   const measured = status === 'ready' || status === 'provisional';
+  const raised = status === 'ready' ? CRITERIA_ORDER.filter(slug => impactForScore(slug, system.scores[slug]))
+    .sort((a, b) => system.scores[b].effective - system.scores[a].effective) : [];
+  const headline = raised[0];
   const peaks = CRITERIA_ORDER.map(slug => ({ slug, score: system.peak_scores?.[slug] }))
     .filter(item => validScore(item.score?.effective));
   const highest = peaks.reduce((best, item) => item.score.effective > best.score.effective ? item : best, peaks[0]);
@@ -139,7 +146,8 @@ export function SystemScores({ system, historyDays, ...barProps }: SystemScoresP
       {status === 'pending' && <p className="assessment-note">The latest window has no complete scores yet.</p>}
       {status === 'no_data' && <p className="assessment-note">No eligible data is available for a current score.</p>}
       {measured && <ScoreBars scores={system.scores} provisional={status === 'provisional'} {...barProps} />}
-      {status === 'ready' && <ScoreImpact score={system.scores.operational_risk} />}
+      {headline && <ScoreImpact slug={headline} label={CRITERIA_LABELS[headline]}
+        score={system.scores[headline]} extra={raised.length - 1} />}
       {highest && (historyDays != null ? (
         <details className="score-peaks">
           <summary>Peak scores over {historyDays} day{historyDays === 1 ? '' : 's'}</summary>
@@ -153,7 +161,7 @@ export function SystemScores({ system, historyDays, ...barProps }: SystemScoresP
                   {formatEuDateTime(score.to, { includeSeconds: false })}
                 </time>
               </div>
-              {slug === 'operational_risk' && <ScoreImpact score={score} />}
+              <ScoreImpact slug={slug} label={CRITERIA_LABELS[slug]} score={score} />
             </Fragment>
           ))}
         </details>
@@ -161,8 +169,8 @@ export function SystemScores({ system, historyDays, ...barProps }: SystemScoresP
         <div className="score-peaks">
           <span>Period peak · {CRITERIA_LABELS[highest.slug]} <strong>{Math.round(highest.score.effective * 100)}%</strong></span>
           <time dateTime={highest.score.to}>{formatEuDateTime(highest.score.to, { includeSeconds: false })}</time>
-          {highest.slug === 'operational_risk' && (status !== 'ready' || highest.score.window_id !== system.latest_window?.id) &&
-            <ScoreImpact score={highest.score} />}
+          {(highest.slug !== headline || highest.score.window_id !== system.latest_window?.id) &&
+            <ScoreImpact slug={highest.slug} label={CRITERIA_LABELS[highest.slug]} score={highest.score} />}
         </div>
       ))}
     </div>

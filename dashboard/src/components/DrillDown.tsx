@@ -4,6 +4,7 @@ import { EventHistoryButton } from './EventHistory';
 import { WindowEvidence } from './WindowEvidence';
 import { RuleImpact } from './RuleImpact';
 import {
+  impactForScore,
   type DashboardSystem,
   type LogEvent,
   type MetaResult,
@@ -1295,6 +1296,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
         const scoreInfo = range === 'peak' ? peak : system.scores[selectedCriterion];
         const bounds = range === 'peak' ? peak : system.latest_window;
         if (range !== 'history' && !Number.isFinite(scoreInfo?.effective)) return null;
+        const review = range !== 'history' && impactForScore(selectedCriterion, scoreInfo)?.kind === 'criterion';
         const effectivePct = scoreInfo && Math.round(scoreInfo.effective * 100);
         const metaPct = scoreInfo?.meta == null ? null : Math.round(scoreInfo.meta * 100);
         const maxEventPct = scoreInfo && Math.round(scoreInfo.max_event * 100);
@@ -1343,7 +1345,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
               {bounds && <span>{safeDate(bounds.from)} – {safeDate(bounds.to)}</span>}
               <span className="breakdown-item">
                 <strong>{range === 'peak' ? 'Peak score' : 'Latest score'}</strong>{' '}
-                <span style={{ color: scoreColorFromValue(scoreInfo.effective) }}>{effectivePct}%</span>
+                <span style={{ color: review ? 'var(--orange)' : scoreColorFromValue(scoreInfo.effective) }}>{effectivePct}%</span>
               </span>
               <span className="breakdown-item">
                 Meta-analysis{' '}
@@ -1354,7 +1356,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
               </span>
             </div>)}
 
-            {range !== 'history' && selectedCriterion === 'operational_risk' && <ScoreImpact score={scoreInfo} details />}
+            {range !== 'history' && <ScoreImpact slug={selectedCriterion} label={criterionLabel} score={scoreInfo} details />}
 
             {criterionLoading && (
               <div className="settings-loading"><div className="spinner" /> Loading scored events…</div>

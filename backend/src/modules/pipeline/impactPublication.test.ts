@@ -77,6 +77,12 @@ test('publish and revalidate full-window operation scope despite a one-item prom
   }));
   await db('events').insert(rows);
   await db('event_scores').insert(rows.map(r=>({event_id:r.id,criterion_id:6,score:.45})));
+  // One observation can carry several axes, including a secondary one.
+  // Store a separate proof for every eligible axis and verify all of them
+  // even when the model sees one representative.
+  await db('event_scores').insert(rows.flatMap(r=>[1,2,3,4,5].map(criterion_id=>({
+    event_id:r.id,criterion_id,score:.67,
+  }))));
   const scores=()=>db('effective_scores').where({window_id:id,criterion_id:6}).first();
   const provider=llm.metaAnalyze;
   llm.metaAnalyze=async(...params:unknown[])=>{
@@ -87,9 +93,27 @@ test('publish and revalidate full-window operation scope despite a one-item prom
   await assert.rejects(metaAnalyzeWindow(db,llm,id,{maxEvents:1}),WindowNotReadyError);
   assert.equal(await scores(),undefined);
   await db('events').where({id:rows[1].id}).update({host:'node'});
+  llm.metaAnalyze=async(...params:unknown[])=>{
+    const result=await provider(...params);
+    await db('event_scores').where({event_id:rows[9].id,criterion_id:5}).update({score:.2});
+    return result;
+  };
+  await assert.rejects(metaAnalyzeWindow(db,llm,id,{maxEvents:1}),WindowNotReadyError);
+  assert.equal(await scores(),undefined);
+  await db('event_scores').where({event_id:rows[9].id,criterion_id:5}).update({score:.67});
   llm.metaAnalyze=provider;
   await metaAnalyzeWindow(db,llm,id,{maxEvents:1});
   assert.match(calls.at(-1).description,/10 distinct items/);
+  assert.match(calls.at(-1).description,/compliance_audit #1/);
+  const axes=()=>db('effective_scores').where({window_id:id}).whereBetween('criterion_id',[1,5]).orderBy('criterion_id');
+  const published=await axes();
+  assert.equal(published.length,5);
+  for(const [i,x] of published.entries()){
+    assert.equal(x.impact.axis,i+1);
+    assert.equal(x.effective_value,.75);
+    assert.equal(x.impact.subjects,10);
+    assert.equal(x.impact.failures,10);
+  }
   const before=await scores();
   assert.equal(before.impact.floor,.75);
   assert.equal(before.impact.subjects,10);
@@ -101,6 +125,8 @@ test('publish and revalidate full-window operation scope despite a one-item prom
   const after=await scores();
   assert.equal(after.impact.fingerprint,before.impact.fingerprint);
   assert.equal(after.effective_value,before.effective_value);
+  assert.deepEqual((await axes()).map(r=>r.impact),(published.map(r=>r.impact)));
   await db.transaction(down);
+  for(const [i,row] of (await axes()).entries())assert.ok(Math.abs(row.effective_value-published[i].impact.base)<.00001);
   assert.ok(Math.abs((await scores()).effective_value-before.impact.base)<.00001);
 });

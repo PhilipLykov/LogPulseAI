@@ -20,6 +20,12 @@ Open **Settings → Systems & Sources → Custom modules** on a PostgreSQL syste
 
 Viewing requires `systems:view` and `events:view`. Editing also requires `systems:manage` and `events:acknowledge`. AI drafts additionally require `rag:use`. Run `node bench/custom-modules.cjs` with the same built assets, Playwright and Chrome as above. Its browser scenarios simulate API replies without contacting a provider.
 
+## Reviewing raised scores
+
+The ↑ next to a score marks an adjustment based on repeated evidence within that window. The card summarizes the highest adjusted score and counts any other adjusted criteria. Open a system, choose a marked criterion and compare **Latest window** with **Peak window**. Each peak uses its own date and evidence. **History** spans multiple windows and omits a single-window explanation.
+
+For IT Security, Performance, Failure Prediction, Anomaly and Compliance / Audit, **Review** shows the number of observations across objects, senders or one repeated pattern. The count measures logged evidence. A review score alone does not confirm an outage or measure the proportion of failed operations.
+
 ## Operational risk
 
 When multiple items fail or separate senders report the same elevated pattern and raise the operational risk score, the card shows its previous value in the same window, the adjusted value and the number of items or senders involved. Open **Operational Risk** under a system and use **Scored event period** to compare **Latest window** with **Peak window**. The breakdown shows the saved adjustment alongside the original event maximum and meta-analysis. The rate reflects comparable logged outcomes only. A missing rate means the denominator was unavailable. The score is a measure of risk and is independent of any individual notification rule.

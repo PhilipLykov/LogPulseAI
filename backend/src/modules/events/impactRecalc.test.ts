@@ -4,7 +4,9 @@ import { test } from 'node:test';
 import { PGlite } from '@electric-sql/pglite';
 import { closeDb, getDb } from '../../db/index.js';
 import { appliedImpact, loadImpacts } from '../attention/serviceImpact.js';
-import { calculateEffectiveScore } from '../pipeline/systemScore.js';
+import { loadCriterionImpacts } from '../attention/criterionImpact.js';
+import { CRITERIA } from '../../types/index.js';
+import { calculateEffectiveScore, scoredWindow } from '../pipeline/systemScore.js';
 import { recalcEffectiveScores } from './recalcScores.js';
 
 test('scheduled impact survives recalculation only while the same evidence is eligible', async t => {
@@ -168,5 +170,150 @@ test('scheduled impact survives recalculation only while the same evidence is el
     for(const row of rows) assert.deepEqual(row.impact,expected);
     assert.equal((await db('effective_scores').where({window_id:otherWindow}).first()).impact,null);
     assert.equal(await recalcEffectiveScores(db,null),0);
+  });
+  await t.test('multiple axes in one window keep their own proofs, peaks and eligibility',async()=>{
+    const owner = randomUUID(), logSource = randomUUID(), w = randomUUID();
+    const axes = CRITERIA.map(c=>c.id);
+    const peak = (axis:number) => Math.fround(axis===6 ? 0.45 : 0.67);
+    const baseline = (axis:number) => Math.fround(0.7*meta+0.3*peak(axis));
+    await db('monitored_systems').insert({id:owner,name:'Ledger'});
+    await db('log_sources').insert({id:logSource,system_id:owner,label:'Publishing'});
+    await db('windows').insert({id:w,system_id:owner,from_ts:at(-600),to_ts:at(-480)});
+    const inputs = Array.from({length:5},(_,i)=>({
+      id:randomUUID(),system_id:owner,log_source_id:logSource,host:'publisher',source_ip:'192.0.2.30',
+      service:'ledger',program:'publisher',severity:'error',timestamp:at(-590+25*i),
+      received_at:at(-589+25*i),scored_at:at(-588+25*i),
+      message:JSON.stringify({operation:'publish',target:'ledger',request_id:'t-'+i,object_id:'order-'+i,outcome:'failed'}),
+    }));
+    await db('events').insert(inputs);
+    await db('event_scores').insert(inputs.flatMap(e=>axes.map(axis=>({
+      event_id:e.id,criterion_id:axis,score_type:'event',score:peak(axis),
+    }))));
+    await db('effective_scores').insert(axes.map(axis=>({
+      system_id:owner,window_id:w,criterion_id:axis,meta_score:meta,
+      max_event_score:peak(axis),effective_value:baseline(axis),updated_at:at(-400),
+    })));
+    const proofs = (await loadCriterionImpacts(db,[w])).get(w);
+    assert.ok(proofs);
+    for(const axis of axes.slice(0,5)) {
+      assert.equal(proofs.get(axis)?.kind,'criterion');
+      assert.equal(proofs.get(axis)?.axis,axis);
+    }
+    const service = (await loadImpacts(db,[w])).get(w);
+    assert.ok(service);
+    const published = new Map(CRITERIA.map(({id,slug})=>[id,scoredWindow(meta,peak(id),{
+      mode:'guarded',criterion:slug,wMeta:0.7,impactColumn:true,impact:service,criterionImpacts:proofs,
+    })]));
+    const read = () => db('effective_scores').where({system_id:owner,window_id:w}).orderBy('criterion_id');
+    const run = () => recalcEffectiveScores(db,owner);
+    const compare = async (eligible:number[]) => {
+      const rows = await read();
+      assert.equal(rows.length,axes.length);
+      for(const row of rows) {
+        const axis = Number(row.criterion_id);
+        const initial = published.get(axis)!;
+        assert.equal(initial.impact?.floor,0.70);
+        assert.deepEqual(row.impact,eligible.includes(axis) ? initial.impact : null);
+        assert.equal(Math.fround(row.effective_value),eligible.includes(axis) ? Math.fround(initial.effective_value) : baseline(axis));
+        assert.equal(Math.fround(row.max_event_score),peak(axis));
+        assert.equal(Math.fround(row.meta_score),meta);
+      }
+      assert.equal(await run(),0);
+      assert.deepEqual(await read(),rows);
+    };
+    assert.equal(await run(),6);
+    await compare(axes);
+
+    // Only two qualifying performance samples remain. Their peak has not
+    // changed and the same events still corroborate the other five axes.
+    const performance = () => db('event_scores').where({criterion_id:2}).whereIn('event_id',inputs.slice(2).map(e=>e.id));
+    await performance().update({score:0.49});
+    assert.equal(await run(),1);
+    await compare([1,3,4,5,6]);
+    await performance().update({score:peak(2)});
+    assert.equal(await run(),1);
+    await compare(axes);
+
+    // All six SQL prefilters still pass. Identical reports of one failed
+    // request are insufficient to keep any previously established proof.
+    await db('events').where({system_id:owner}).update({message:inputs[0].message});
+    assert.equal(await run(),6);
+    await compare([]);
+    for (const e of inputs) await db('events').where({id:e.id}).update({message:e.message});
+    assert.equal(await run(),6);
+    await compare(axes);
+
+    // A recorded success can have no stored score. The five criterion
+    // classifiers must still see it, and the operational rate changes.
+    const success = {...inputs[0],id:randomUUID(),timestamp:at(-485),received_at:at(-484),scored_at:at(-483),
+      message:JSON.stringify({operation:'publish',target:'ledger',request_id:'t-9',object_id:'order-9',outcome:'success'})};
+    await db('events').insert(success);
+    assert.equal(await run(),6);
+    const mixed = await read();
+    for (const row of mixed.slice(0,5)) {
+      assert.equal(row.impact,null);
+      assert.equal(Math.fround(row.effective_value),baseline(row.criterion_id));
+    }
+    assert.equal(mixed[5].impact.successes,1);
+    assert.equal(mixed[5].impact.rate,5/6);
+    assert.equal(await run(),0);
+    await db('events').where({id:success.id}).del();
+    assert.equal(await run(),6);
+    await compare(axes);
+
+    // Four items still corroborate the other axes. Failure prediction
+    // requires five distinct items when no explicit measurement is present.
+    const last = () => db('events').where({id:inputs[4].id});
+    await last().update({acknowledged_at:at(-380)});
+    assert.equal(await run(),6);
+    for (const row of await read()) {
+      if (row.criterion_id===3) {
+        assert.equal(row.impact,null);
+        assert.equal(Math.fround(row.effective_value),baseline(3));
+      } else {
+        assert.equal(row.impact.subjects,4);
+        assert.ok(!row.impact.refs.includes(inputs[4].id));
+        assert.equal(Math.fround(row.effective_value),Math.fround(0.65));
+      }
+    }
+    assert.equal(await run(),0);
+    await last().update({acknowledged_at:null});
+    assert.equal(await run(),6);
+    await compare(axes);
+
+    const subset = () => db('events').whereIn('id',inputs.slice(2).map(e=>e.id));
+    await subset().update({acknowledged_at:at(-380)});
+    assert.equal(await run(),6);
+    await compare([]);
+    await subset().update({acknowledged_at:null});
+    assert.equal(await run(),6);
+    await compare(axes);
+
+    const rule = randomUUID();
+    await db('normal_behavior_templates').insert({id:rule,system_id:owner,enabled:true,
+      pattern_regex:'order-[234]',program_pattern:'^publisher$',attention_mode:'ignore'});
+    assert.equal(await run(),6);
+    await compare([]);
+    await db('normal_behavior_templates').where({id:rule}).update({enabled:false});
+    assert.equal(await run(),6);
+    await compare(axes);
+
+    // A strong independent model result needs no extra floor. Clear the
+    // old explanation only on the axis whose underlying score changed.
+    const audit = () => db('effective_scores').where({window_id:w,criterion_id:5});
+    await audit().update({meta_score:1});
+    assert.equal(await run(),1);
+    const stronger = await audit().first();
+    assert.equal(stronger.impact,null);
+    assert.equal(Math.fround(stronger.effective_value),Math.fround(0.7+0.3*peak(5)));
+    await audit().update({meta_score:meta});
+    assert.equal(await run(),1);
+    await compare(axes);
+    await config('blend');
+    assert.equal(await run(),6);
+    await compare([]);
+    await config('guarded');
+    assert.equal(await run(),6);
+    await compare(axes);
   });
 });

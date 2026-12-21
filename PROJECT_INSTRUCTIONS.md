@@ -165,3 +165,9 @@ The owner requested that mistakes from the review become project rules. Follow t
 
 - Guarded scoring may raise a system's operational score using corroborated failures across resources. Keep program-specific syntax in decoders, separate senders and preserve roles and fallbacks in the model context.
 - Check the [impact policy](docs/service-impact.md) on the same input in publication, ACK/Undo, rule changes and delivery. An unknown traffic denominator and a drop below a threshold cannot establish a recovery.
+
+## Verify the full set of criteria
+
+- Recheck both current and peak explanations when a secondary criterion changes. Keep one proof per window and criterion. Confirm that a low threshold cannot promote a review into an alert on a retry or replacement.
+- Check time of manual closure against event time, assessment time and receipt time. Do not reuse a previously closed series as confirmation of a new opening. Preserve independent high evidence, the existing audit trail and later episodes.
+- Include observed coverage and zero-change controls for sparse axes. Keep fault injection isolated and report it separately from measured incidents.

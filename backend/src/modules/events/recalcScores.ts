@@ -1,5 +1,6 @@
 import type { Knex } from 'knex';
 import { appliedImpact, hasImpact, loadImpacts } from '../attention/serviceImpact.js';
+import { loadCriterionImpacts } from '../attention/criterionImpact.js';
 import type { getDb } from '../../db/index.js';
 import type { AckScope } from '../../services/PgEventSource.js';
 import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
@@ -58,7 +59,7 @@ export async function recalcEffectiveScores(
   }
 }
 
-type ImpactCandidate = { window_id: string; system_id: string; new_max: number; value: number };
+type ImpactCandidate = { window_id: string; system_id: string; criterion_id: number; new_max: number; value: number };
 
 // A whole-window classifier can include successful attempts whose sparse
 // zeroes do not appear in the maxima query. Reuse the live classifier in
@@ -66,13 +67,27 @@ type ImpactCandidate = { window_id: string; system_id: string; new_max: number; 
 async function recalcImpacts(trx: Knex.Transaction, candidates: ImpactCandidate[]): Promise<number> {
   let updated = 0;
   const batchSize = 8;
-  for (let i = 0; i < candidates.length; i += batchSize) {
-    const batch = candidates.slice(i, i + batchSize);
-    const impacts = await loadImpacts(trx, batch.map(row => row.window_id));
+  // Group by window, not by criterion. Five qualifying non-operational
+  // axes in one window should lead to just one read of their evidence.
+  const byWindow = new Map<string, ImpactCandidate[]>();
+  for (const row of candidates) {
+    const rows = byWindow.get(row.window_id);
+    if (rows) rows.push(row);
+    else byWindow.set(row.window_id, [row]);
+  }
+  const windows = [...byWindow.keys()];
+  for (let i = 0; i < windows.length; i += batchSize) {
+    const batch = windows.slice(i, i + batchSize).flatMap(id => byWindow.get(id)!);
+    const serviceIds = batch.filter(r => r.criterion_id === 6).map(r => r.window_id);
+    const otherIds = [...new Set(batch.filter(r => r.criterion_id !== 6).map(r => r.window_id))];
+    const service = serviceIds.length ? await loadImpacts(trx, serviceIds) : undefined;
+    const others = otherIds.length ? await loadCriterionImpacts(trx, otherIds) : undefined;
     const values = batch.map(row => {
-      const impact = appliedImpact(row.value, impacts.get(row.window_id));
+      const proof = row.criterion_id === 6
+        ? service?.get(row.window_id) : others?.get(row.window_id)?.get(row.criterion_id);
+      const impact = appliedImpact(row.value, proof);
       return {
-        window_id: row.window_id, system_id: row.system_id, max_event_score: row.new_max,
+        window_id: row.window_id, system_id: row.system_id, criterion_id: row.criterion_id, max_event_score: row.new_max,
         effective_value: impact?.floor ?? row.value, impact,
       };
     });
@@ -83,7 +98,7 @@ async function recalcImpacts(trx: Knex.Transaction, candidates: ImpactCandidate[
       SET max_event_score = m.max_event_score, effective_value = m.effective_value,
           impact = m.impact, updated_at = NOW()
       FROM jsonb_populate_recordset(NULL::effective_scores, ?::jsonb) m
-      WHERE eff.window_id = m.window_id AND eff.system_id = m.system_id AND eff.criterion_id = 6
+      WHERE eff.window_id = m.window_id AND eff.system_id = m.system_id AND eff.criterion_id = m.criterion_id
         AND (eff.max_event_score IS DISTINCT FROM m.max_event_score
           OR eff.effective_value IS DISTINCT FROM m.effective_value
           OR eff.impact IS DISTINCT FROM m.impact)
@@ -163,6 +178,11 @@ async function _recalcImpl(
     const column = await hasImpact(trx);
     const checkImpact = column && policy.mode === 'guarded';
     const report = track || inspect || checkImpact;
+    // Cheap necessary conditions only. A high score on one axis never
+    // qualifies another axis. The classifiers verify scope and timing.
+    const potential = checkImpact ? `ARRAY[${[1,2,3,4,5,6].map(id =>
+      `COUNT(*) FILTER (WHERE criterion_id = ${id} AND score >= ${id === 6 ? 0.35 : 0.50}::real)`
+    ).join(', ')}] AS potential,` : '';
     const result = await trx.raw(`
     WITH scoped AS (
       SELECT w.id, w.system_id, w.from_ts, w.to_ts, w.trigger, ms.event_source
@@ -180,7 +200,7 @@ async function _recalcImpl(
                COALESCE(BOOL_OR(pending), FALSE) AS has_pending,
                ${track ? `MIN(stamp) FILTER(WHERE pending AND stamp>=now()-interval '7 days') AS lo,
                MAX(stamp) FILTER(WHERE pending AND stamp>=now()-interval '7 days') AS hi,` : ''}
-               ${checkImpact ? 'COUNT(*) FILTER (WHERE criterion_id = 6 AND score >= 0.35::real) AS potential,' : ''}
+               ${potential}
                MAX(score) FILTER (WHERE criterion_id = 1) AS c1,
                MAX(score) FILTER (WHERE criterion_id = 2) AS c2,
                MAX(score) FILTER (WHERE criterion_id = 3) AS c3,
@@ -214,14 +234,15 @@ async function _recalcImpl(
     ), maxima AS (
       SELECT eff.window_id, eff.system_id, eff.criterion_id, eff.meta_score AS orig_meta,
              p.confirmed_security, p.repeated_port, p.repeated_unit,
-             ${checkImpact ? `(p.trigger='time' AND p.event_source='postgresql' AND p.potential >= 3) IS TRUE AS candidate,` : ''}
+             ${checkImpact ? `(p.trigger='time' AND p.event_source='postgresql' AND p.potential[eff.criterion_id] >= 3) IS TRUE AS candidate,` : ''}
              COALESCE((ARRAY[p.c1,p.c2,p.c3,p.c4,p.c5,p.c6])[eff.criterion_id], 0) AS new_max
       FROM per_window p JOIN effective_scores eff ON eff.window_id = p.id AND eff.system_id = p.system_id
       WHERE p.has_pending IS FALSE
     ), baseline AS (
       SELECT *, (${effectiveScoreSql(policy)})::real AS value FROM maxima
     ), computed AS (
-      SELECT *, ${checkImpact ? 'candidate AND criterion_id = 6 AND new_max >= 0.35::real AND value < 0.80::real' : 'false'} AS examine
+      SELECT *, ${checkImpact ? `candidate AND value < CASE WHEN criterion_id = 6 THEN 0.80::real ELSE 0.75::real END`
+        : 'false'} AS examine
       FROM baseline
     )
     ${remember(policy.mode === 'guarded')}
@@ -237,8 +258,8 @@ async function _recalcImpl(
     ${report ? `RETURNING 1)
     SELECT count(*) AS updated
       ${checkImpact ? `, (SELECT jsonb_agg(jsonb_build_object(
-        'window_id',window_id, 'system_id',system_id, 'new_max',new_max, 'value',value)
-        ORDER BY system_id,window_id) FROM computed WHERE examine) AS candidates` : ''}
+        'window_id',window_id, 'system_id',system_id, 'criterion_id',criterion_id, 'new_max',new_max, 'value',value)
+        ORDER BY system_id,window_id,criterion_id) FROM computed WHERE examine) AS candidates` : ''}
       ${track ? ', EXISTS(SELECT FROM saved) AS waiting' : ''}
       ${inspect ? ', EXISTS(SELECT FROM per_window WHERE has_pending) AS skipped' : ''}
     FROM changed` : ''}

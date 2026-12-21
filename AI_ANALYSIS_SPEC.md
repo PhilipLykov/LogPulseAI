@@ -241,3 +241,7 @@ The [module guide](docs/analysis-modules.md) defines optional formats and the gu
 ## Measured scope in scheduled windows
 
 See [Operational impact across events](docs/service-impact.md). Version 043 retains the original score, event peak and model judgement. Guarded PostgreSQL time windows add a local assessment of scope and duration. A high-confidence, fresh observed failure fraction may trigger an alert after revalidation. Review-only evidence cannot trigger an independent page. Explanations belong to their own latest or peak window.
+
+### Independent criterion evidence
+
+Guarded time windows now check all six criteria. Keep the model's maximum and summary separate from the review floor. The [five review axes](docs/service-impact.md#independent-review-for-the-other-five-criteria) require independent evidence on their own axes. These additions cannot independently notify or clear an alert. A manual close starts a new receipt and repeat-evidence interval for that signal. It makes no statement about physical restoration.

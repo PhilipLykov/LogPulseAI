@@ -279,6 +279,17 @@ export async function impactNotice(db:Knex,item:TelegramTransition & {
   return {origin,impact};
 }
 
+// A manual close may fence receipts for one signal without editing the
+// delivery log or resetting other signals sharing this channel. Like a
+// recipient change, the marker carries {since: <numeric epoch seconds>}.
+// The closing transaction must also retire queued rows and their follow-ups.
+export function currentReceipt(alias:'h'|'alert_history') {
+  return `NOT EXISTS (SELECT FROM app_config b
+    WHERE b.key IN ('alert_recipient:'||${alias}.channel_id,
+      'alert-followup:closed:'||${alias}.rule_id||':'||${alias}.system_id||':'||${alias}.criterion_id)
+    AND b.value->'since' > to_jsonb(extract(epoch FROM ${alias}.created_at)))`;
+}
+
 // A score drop is not proof of recovery. Hold active incidents through
 // unrelated windows. Manual closure, expiry or missing evidence may retire
 // a score episode silently. Only a matching return can notify a recipient.
@@ -288,8 +299,7 @@ export async function telegramReturn(t:Knex,windowId:string,key:TelegramTransiti
     WITH receipt AS (
       SELECT h.id,h.window_id,h.state,h.criterion_id FROM alert_history h
       WHERE h.rule_id=? AND h.channel_id=? AND h.system_id=? AND h.criterion_id=?
-        AND NOT EXISTS (SELECT FROM app_config b WHERE b.key='alert_recipient:'||h.channel_id
-          AND b.value->'since' > to_jsonb(extract(epoch FROM h.created_at)))
+        AND ${currentReceipt('h')}
       ORDER BY h.created_at DESC,h.id DESC LIMIT 1
     )
     SELECT count(*)::int AS n,min(i.evidence->>-1) AS last_id,bool_or(i.state<>'resolved') AS active,

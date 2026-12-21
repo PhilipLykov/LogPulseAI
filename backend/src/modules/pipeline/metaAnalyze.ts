@@ -44,6 +44,7 @@ import { recordLlmFailure, recordLlmSuccess, ZERO_SCORE_WINDOW_SUMMARY } from '.
 import type { EventSource, WindowEvidence } from '../../services/EventSource.js';
 import { windowOrigins } from '../../services/EventSource.js';
 import { gatewayExample, unchangedGatewayEvidence, verifiedGatewayGroups, gatewayCandidates, gatewayPrefix, sameGateway, updateGatewayGroups, type Groups } from './gatewayGroup.js';
+import { loadCriterionImpacts, criterionHint } from '../attention/criterionImpact.js';
 import { hasImpact, loadImpacts, impactHint } from '../attention/serviceImpact.js';
 import { repeatedFailures } from './repeatedFailures.js';
 import { scoredWindow, loadScorePolicy, type ScorePolicy } from './systemScore.js';
@@ -266,6 +267,9 @@ export async function metaAnalyzeWindow(
       Object.assign(policy, await repeatedFailures(trx, windowId));
       if(policy.impactColumn && window.trigger==='time' && data.maxima.operational_risk>=Math.fround(.35)) {
         policy.impact=(await loadImpacts(trx,[windowId])).get(windowId);
+      }
+      if(policy.impactColumn && window.trigger==='time' && CRITERIA.some(c=>c.id<6&&data.maxima[c.slug]>=.5)) {
+        policy.criterionImpacts=(await loadCriterionImpacts(trx,[windowId])).get(windowId);
       }
     }
     return { external: false, revision, data } as const;
@@ -628,7 +632,9 @@ export async function metaAnalyzeWindow(
     const scope = sourceScope(new Map(sources.map(s => [s.id, s])),
       representatives.map(e => e.sourceId), safe);
     const labels = scope.entries.map(s => s.label);
-    const measuredScope=!customPrompts.metaSystemPrompt ? impactHint(policy.impact,representatives) : undefined;
+    const measuredScope=!customPrompts.metaSystemPrompt
+      ? [impactHint(policy.impact,representatives), criterionHint(policy.criterionImpacts,representatives)].filter(Boolean).join('\n')
+      : undefined;
     requestStartedAtMs = Date.now();
     ({ result, usage } = await metaAdapter.metaAnalyze(
       eventsForLlm,
@@ -1154,6 +1160,12 @@ async function saveWindowScores(
     const verified=(await loadImpacts(trx,[windowId])).get(windowId);
     if(verified?.fingerprint!==policy.impact.fingerprint)
       throw new WindowNotReadyError('Operation evidence changed during analysis');
+  }
+  if(policy.criterionImpacts?.size) {
+    const current=(await loadCriterionImpacts(trx,[windowId])).get(windowId);
+    if(current?.size!==policy.criterionImpacts.size || [...policy.criterionImpacts].some(
+      ([axis,proof])=>current.get(axis)?.fingerprint!==proof.fingerprint))
+      throw new WindowNotReadyError('Criterion evidence changed during analysis');
   }
   const updated_at = new Date().toISOString();
   const rows = CRITERIA.map(({ id, slug }) => ({

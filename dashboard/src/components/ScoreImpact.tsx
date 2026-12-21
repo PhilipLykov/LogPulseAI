@@ -1,4 +1,4 @@
-import type { SystemScoreInfo } from '../api';
+import { impactForScore, type ServiceImpact, type SystemScoreInfo } from '../api';
 
 function duration(seconds: number) {
   const whole = Math.round(seconds);
@@ -11,41 +11,54 @@ function percent(score: number) {
   return (score * 100).toLocaleString(undefined, {maximumFractionDigits: 1}) + '%';
 }
 
-export function ScoreImpact({ score, details = false }: { score?: SystemScoreInfo; details?: boolean }) {
-  const info = score?.impact;
-  if (!score || !info || info.version !== 1 || !['operation', 'fleet'].includes(info.kind) ||
-      !Number.isFinite(info.floor) || !Number.isFinite(info.base) || info.floor <= info.base ||
-      Math.fround(info.floor) !== Math.fround(score.effective) || typeof info.reason !== 'string' ||
-      ![info.failures,info.successes,info.subjects,info.instants,info.span_seconds].every(n => Number.isFinite(n) && n >= 0)) return null;
+function previousScore({ base, floor }: ServiceImpact) {
+  const previous = percent(base);
+  return previous === percent(floor) ? '<' + previous : previous;
+}
+
+type Props = {
+  score?: SystemScoreInfo;
+  slug: string;
+  label: string;
+  details?: boolean;
+  extra?: number;
+};
+
+export function ScoreImpact({ score, slug, label, details = false, extra = 0 }: Props) {
+  const info = impactForScore(slug, score);
+  if (!info) return null;
 
   const { failures, successes, subjects, instants, span_seconds, rate } = info;
+  const review = info.kind === 'criterion';
   const fleet = info.kind === 'fleet';
-  const subject = fleet ? 'sender' : 'item';
-  const observations = failures.toLocaleString() + (fleet ? ' elevated events' : ' failures');
-  const scope = subjects ? subjects.toLocaleString() + ' ' + subject + (subjects === 1 ? '' : 's') : 'one operation';
-  const change = <strong>{percent(info.base)} → {percent(info.floor)}</strong>;
-  const knownRate = rate !== null && Number.isFinite(rate) && rate >= 0 && rate <= 1;
+  const subject = review ? (info.basis === 'emitters' ? 'sender' : 'object') : (fleet ? 'sender' : 'item');
+  const unit = review ? 'observation' : fleet ? 'elevated event' : 'failure';
+  const observations = failures.toLocaleString() + ' ' + unit + (failures === 1 ? '' : 's');
+  const scope = review && info.basis === 'pattern' ? 'one pattern'
+    : subjects ? subjects.toLocaleString() + ' ' + subject + (subjects === 1 ? '' : 's') : 'one operation';
+  const change = <strong>{previousScore(info)} → {percent(info.floor)}</strong>;
   if (!details) {
     return (
       <div className="impact-note">
-        <span>Risk raised {change}</span>
+        <span>{review ? 'Review · ' + label : 'Risk raised'} {change}</span>
         <span>{observations} · {scope}</span>
+        {extra > 0 && <span>+{extra} more {extra === 1 ? 'criterion' : 'criteria'} ↑</span>}
       </div>
     );
   }
 
   return (
-    <section className="impact-details" aria-label="Operational risk adjustment">
+    <section className="impact-details" aria-label={review ? label + ' adjustment' : 'Operational risk adjustment'}>
       <div className="impact-note">
-        <span>Operational risk floor · {change}</span>
+        <span>{review ? 'Review · ' + label : 'Operational risk floor'} · {change}</span>
         <span>{info.reason}</span>
       </div>
       <p>{observations} · {scope} · {instants.toLocaleString()} distinct times over {duration(span_seconds)}</p>
-      <p className="assessment-note">
-        {fleet ? 'These observations alone cannot establish a service-wide outage.' : knownRate
+      {!review && <p className="assessment-note">
+        {fleet ? 'These observations alone cannot establish a service-wide outage.' : rate !== null
           ? <>{rate > .9995 && rate < 1 ? '>99.9%' : percent(rate)} of observed outcomes failed ({successes.toLocaleString()} successes).</>
           : 'Failure rate unavailable.'}
-      </p>
+      </p>}
     </section>
   );
 }

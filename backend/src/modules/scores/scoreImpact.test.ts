@@ -48,6 +48,43 @@ test('impact details belong to the exact winner, omit private evidence and disap
   assert.equal(first.peak_scores.it_security.impact,undefined);
   assert.doesNotMatch(JSON.stringify(first),/hidden|sensitive|private/);
 
+  await pg.exec('DELETE FROM effective_scores WHERE criterion_id=1');
+  const criteria = ['it_security', 'performance_degradation', 'failure_prediction', 'anomaly', 'compliance_audit'];
+  const reports = criteria.map((slug, i) => {
+    const axis = i + 1;
+    const now = {...evidence, kind:'criterion', axis, basis:'objects', floor:i === 0 ? .75 : .65, failures:12+i,
+      reason:'Several related observations on different objects.'};
+    const past = {...now, basis:i === 2 ? 'pattern' : 'emitters', subjects:i === 2 ? 1 : 4,
+      floor:i === 0 ? .65 : .70, failures:45+i, reason:'Repeated observations in the same window.'};
+    return {slug, now, past};
+  });
+  for (const {now,past} of reports) {
+    for (const [window,proof] of [['latest',now],['old',past]] as const) {
+      await pg.query("INSERT INTO effective_scores VALUES ($1,'a',$2,.45,.45,$3,$4::jsonb)",
+        [window,proof.axis,proof.floor,JSON.stringify({...proof,refs:['hidden'],fingerprint:'sensitive'})]);
+    }
+  }
+  const all = await read();
+  for (const {slug,now,past} of reports) {
+    assert.deepEqual(all.scores[slug].impact, now);
+    assert.equal(all.peak_scores[slug].window_id, now.floor > past.floor ? 'latest' : 'old');
+    assert.deepEqual(all.peak_scores[slug].impact, now.floor > past.floor ? now : past);
+  }
+  assert.deepEqual(all.scores.operational_risk.impact,evidence);
+  assert.deepEqual(all.peak_scores.operational_risk.impact,earlier);
+  assert.doesNotMatch(JSON.stringify(all),/hidden|sensitive/);
+
+  const invalid = [{axis:2},{floor:.80},{basis:'pattern',subjects:2},{basis:'other'},{rate:.5}];
+  for (const [i,bad] of invalid.entries()) {
+    const proof = {...reports[i].now,...bad};
+    await pg.query("UPDATE effective_scores SET impact=$1::jsonb, effective_value=$2 WHERE window_id='latest' AND criterion_id=$3",
+      [JSON.stringify(proof),proof.floor,i+1]);
+  }
+  const mismatched = await read();
+  for (const slug of criteria) assert.equal(mismatched.scores[slug].impact,undefined);
+  assert.deepEqual(mismatched.peak_scores.anomaly.impact,reports[3].past);
+  assert.deepEqual(mismatched.scores.operational_risk.impact,evidence);
+
   await pg.exec("UPDATE events SET scored_at=NULL");
   assert.deepEqual((await read()).scores,{});
   await pg.exec(`UPDATE events SET scored_at=now();

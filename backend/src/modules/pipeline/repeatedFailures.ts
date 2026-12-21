@@ -10,7 +10,7 @@ export const portEntitySQL = `(regexp_match(regexp_replace(rtrim(e.message,'.'),
   '^%PORT_SECURITY-2-PSECURE_VIOLATION: Security violation occurred, caused by MAC address ${mac} on port ([A-Za-z0-9][A-Za-z0-9/._:-]*)$'))[4]`;
 
 /** Pull only named, unacknowledged and non-routine outcomes from this system. */
-function evidenceQuery(portsOnly: boolean) {
+function evidenceQuery(portsOnly: boolean, sinceClose:boolean) {
   const range = portsOnly
     ? "e.timestamp>=w.to_ts-interval '30 minutes' AND e.timestamp<w.from_ts"
     : "e.timestamp>=w.from_ts AND e.timestamp<w.to_ts";
@@ -46,6 +46,7 @@ function evidenceQuery(portsOnly: boolean) {
       END AS entity
     FROM events e
     WHERE e.system_id=w.system_id AND ${range}
+      ${sinceClose ? 'AND e.timestamp > marker.closed_at' : ''}
       AND e.acknowledged_at IS NULL
       AND (COALESCE(trim(e.host),'') NOT IN ('','-') OR COALESCE(trim(e.source_ip::text),'') NOT IN ('','-'))
       AND (${port}${portsOnly ? '' : ' OR ' + unit + ' OR ' + capacityDeadlineSQL + ' OR ' + directImpactSQL})
@@ -60,8 +61,8 @@ function evidenceQuery(portsOnly: boolean) {
  * in that same group. Never propagate an old alarm onto a quiet/other port.
  * Unit failures stay window-local because services can recover between runs.
  */
-export const repeatedFailuresSQL = `
-  WITH present AS MATERIALIZED (${evidenceQuery(false)})
+function repeatedSql(sinceClose=false) {return `
+  WITH present AS MATERIALIZED (${evidenceQuery(false,sinceClose)})
   SELECT COALESCE(bool_or(kind='port'),false) AS repeated_port,
          COALESCE(bool_or(kind='unit'),false) AS repeated_unit,
          EXISTS (SELECT FROM present WHERE kind='unavailable') AS confirmed_impact,
@@ -71,7 +72,7 @@ export const repeatedFailuresSQL = `
     FROM (
       SELECT * FROM present
       UNION ALL
-      ${evidenceQuery(true)}
+      ${evidenceQuery(true,sinceClose)}
         AND EXISTS (SELECT 1 FROM present WHERE kind='port' AND entity IS NOT NULL)
     ) evidence
     WHERE entity IS NOT NULL
@@ -81,12 +82,18 @@ export const repeatedFailuresSQL = `
       CASE WHEN kind='unit' THEN connector_id END
     HAVING max(timestamp)>=w.from_ts AND count(DISTINCT timestamp)>=3
       AND max(timestamp)-min(timestamp)>=interval '30 seconds'
-  ) bursts`;
+  ) bursts`;}
 
-export async function repeatedFailures(db: Knex, id: string) {
+export const repeatedFailuresSQL = repeatedSql();
+
+// A manual close changes the evidence for a future channel opening, never
+// the historical assessment. Use event time, including in the lookback.
+export async function repeatedFailures(db: Knex, id: string, after?:string) {
   const { rows } = await db.raw(`
-    SELECT a.* FROM windows w CROSS JOIN LATERAL (${repeatedFailuresSQL}) a WHERE w.id=?
-  `, [id]);
+    SELECT a.* FROM windows w
+    ${after ? 'CROSS JOIN (SELECT ?::timestamptz AS closed_at) marker' : ''}
+    CROSS JOIN LATERAL (${repeatedSql(!!after)}) a WHERE w.id=?
+  `, after?[after,id]:[id]);
   return {
     repeatedPort: rows[0]?.repeated_port === true, repeatedUnit: rows[0]?.repeated_unit === true,
     confirmedImpact: rows[0]?.confirmed_impact === true,

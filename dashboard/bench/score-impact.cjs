@@ -12,6 +12,14 @@ const peak = {...latest, base: .55, floor: .80, failures: 28, successes: 42, rat
   reason:'Sustained failures across distinct items with a high observed failure fraction.'};
 const fleet = {...latest, kind:'fleet', subjects: 4, reason:'Same elevated pattern across independent emitters.'};
 
+const observed = {...latest, kind:'criterion', axis:2, basis:'objects', floor:.65,
+  reason:'Repeated observations across monitored objects.'};
+const observedPeak = {...observed, basis:'emitters', failures:32, subjects:9, floor:.75, instants:22, span_seconds:254,
+  reason:'Independent senders reported related observations.'};
+const pattern = {...observed, axis:4, basis:'pattern', subjects:1,
+  reason:'A single pattern recurred over time.'};
+const reviewed = (impact, window) => ({...window, effective:impact.floor, max_event:.45, meta:.45, impact});
+
 (async () => {
   const browser = await chromium.launch({executablePath:process.env.CHROME_BIN,headless:true});
   try {
@@ -33,11 +41,24 @@ const fleet = {...latest, kind:'fleet', subjects: 4, reason:'Same elevated patte
           peak_scores:{operational_risk:{...system.peak_scores.operational_risk,meta:.6,max_event:.45,impact:high}},
         });
         const active=withImpact('Operation',latest,peak);
+        active.scores.performance_degradation=reviewed(observed);
+        active.peak_scores.performance_degradation=reviewed(observedPeak,system.peak_scores.operational_risk);
         const absent={...system,id:'bb111111-1111-4111-a111-111111111111',name:'No adjustment'};
         const generic={...withImpact('Fleet',fleet,undefined),id:'cc111111-1111-4111-a111-111111111111'};
+        generic.peak_scores={anomaly:reviewed(pattern,system.peak_scores.operational_risk)};
         const stale={...withImpact('Stale',{...latest,floor:.65},{...peak,version:2}),
           id:'dd111111-1111-4111-a111-111111111111'};
-        return route.fulfill({json:[active,absent,generic,stale]});
+        stale.scores.anomaly=reviewed(observed);
+        stale.peak_scores.it_security=reviewed(observedPeak,system.peak_scores.operational_risk);
+        const trend={...observedPeak,axis:3,basis:'objects',failures:30,subjects:10,
+          reason:'Multiple resources showed related observations.'};
+        const multi={...system,name:'Several criteria',id:'ee111111-1111-4111-a111-111111111111',
+          scores:{...system.scores,anomaly:reviewed(pattern),performance_degradation:reviewed(observed),
+            compliance_audit:reviewed({...observed,axis:5}),it_security:reviewed({...observed,axis:1}),
+            failure_prediction:reviewed(trend)},
+          peak_scores:{performance_degradation:reviewed(observedPeak,system.peak_scores.operational_risk),
+            failure_prediction:reviewed(trend,{...system.latest_window,window_id:system.latest_window.id})}};
+        return route.fulfill({json:[active,absent,generic,stale,multi]});
       });
       await page.goto(origin+'/');
       await page.locator('input:not([type=password])').first().fill('operator');
@@ -49,11 +70,28 @@ const fleet = {...latest, kind:'fleet', subjects: 4, reason:'Same elevated patte
       assert.equal(await notes.count(),2);
       assert.match(await notes.first().innerText(),/45% → 70%/);
       assert.match(await notes.last().innerText(),/28 failures · 8 items/);
+      assert.match(await notes.first().innerText(),/\+1 more criterion/);
+      const multiple=card('Several criteria');
+      await multiple.waitFor();
+      const summaries=multiple.locator('.impact-note');
+      assert.equal(await summaries.count(),2);
+      assert.match(await summaries.first().innerText(),/Review · Failure Prediction 45% → 75%/);
+      assert.match(await summaries.first().innerText(),/30 observations · 10 objects/);
+      assert.match(await summaries.first().innerText(),/\+4 more criteria/);
+      assert.match(await summaries.last().innerText(),/Review · Performance 45% → 75%/);
+      assert.match(await summaries.last().innerText(),/32 observations · 9 senders/);
+      assert.doesNotMatch(await multiple.innerText(),/failures|failure rate/i);
+      assert.equal(await multiple.locator('.score-raised').count(),5);
+      assert.equal(await multiple.locator('[aria-valuetext*="Review"]').count(),5);
+      assert.equal(await multiple.locator('[aria-valuetext*="Critical"]').count(),0);
+      assert.ok(await multiple.locator('.score-value').evaluateAll(values =>
+        values.every(value => value.scrollWidth <= value.clientWidth + 1)));
       for(const name of ['Stale','No adjustment']) {
         await card(name).waitFor();
         assert.equal(await card(name).locator('.impact-note').count(),0);
       }
       assert.match(await card('Fleet').innerText(),/12 elevated events · 4 senders/);
+      assert.match(await card('Fleet').innerText(),/12 observations · one pattern/);
       const fit=async()=>assert.ok(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth));
       await fit();
       assert.ok(await card('Operation').locator('.score-label').evaluateAll(labels =>
@@ -81,9 +119,24 @@ const fleet = {...latest, kind:'fleet', subjects: 4, reason:'Same elevated patte
       assert.match(await panel.locator('.score-peaks').innerText(),/28 failures · 8 items/);
       await panel.getByText('IT Security',{exact:true}).first().click();
       await detail.waitFor({state:'detached'});
+      await panel.getByText('Performance',{exact:true}).first().click();
+      const review = page.getByRole('region',{name:'Performance adjustment'});
+      await review.waitFor();
+      assert.match(await review.innerText(),/12 observations · 7 objects/);
+      assert.match(await review.innerText(),/Repeated observations across monitored objects/);
+      assert.doesNotMatch(await review.innerText(),/failures|failure rate|outage/i);
+      await fit();
+      await select.selectOption('peak');
+      await review.getByText(/Independent senders/).waitFor();
+      assert.match(await review.innerText(),/32 observations · 9 senders/);
+      assert.match(await review.innerText(),/45% → 75%/);
+      assert.doesNotMatch(await review.innerText(),/failures|failure rate|outage/i);
+      await fit();
+      await select.selectOption('history');
+      await review.waitFor({state:'detached'});
       assert.deepEqual(errors,[]);
       await page.close();
-      console.log('PASS latest and peak evidence, unknown rate, independent scopes, hidden stale evidence at',width);
+      console.log('PASS latest and peak evidence, secondary criteria, review scope, unknown rate and hidden stale evidence at',width);
     }
   } finally {await browser.close();fixture.close();}
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1,5 +1,5 @@
 import type { ServiceImpact } from '../attention/serviceImpact.js';
-import { aggregateReceipt, canPage, impactDeliveryId, impactNotice, boundedEvidence, telegramSignal, telegramReturn } from './telegramEvidence.js';
+import { aggregateReceipt, canPage, currentReceipt, impactDeliveryId, impactNotice, boundedEvidence, telegramSignal, telegramReturn } from './telegramEvidence.js';
 import { attentionForAlert } from '../attention/windows.js';
 import { v4 as uuidv4 } from 'uuid';
 import { createHash } from 'node:crypto';
@@ -7,6 +7,7 @@ import type { Knex } from 'knex';
 import { logger } from '../../config/logger.js';
 import { localTimestamp } from '../../config/index.js';
 import { alertPercentages, deliveryDelay, sendNotification, TelegramDeliveryError, type AlertPayload } from './channels.js';
+import { repeatedFailures } from '../pipeline/repeatedFailures.js';
 import { loadScorePolicy } from '../pipeline/systemScore.js';
 import { storageExplanation } from './storageEvidence.js';
 import { CRITERIA } from '../../types/index.js';
@@ -45,6 +46,7 @@ interface Observation {
   impact_score?: number;
   impact?: ServiceImpact|null;
   pending_impact?: boolean;
+  manual_close?: string | null;
   max_event_score?: number;
   meta_score?: number;
   guarded?: boolean;
@@ -98,16 +100,15 @@ export async function resetTelegramRecipient(trx: Knex, channel: string): Promis
 // only during a pending transition, excluding history from a previous recipient.
 async function lastReceipt(trx: Knex, key: {rule_id:string; system_id:string; criterion_id:number}, channel: string) {
   return trx('alert_history as h').where({ ...key, channel_id: channel })
-    .whereRaw(`NOT EXISTS (SELECT 1 FROM app_config b WHERE b.key='alert_recipient:'||h.channel_id
-      AND b.value->'since' > to_jsonb(extract(epoch FROM h.created_at)))`)
+    .whereRaw(currentReceipt('h'))
     .orderBy('created_at','desc').orderBy('id','desc').first('state','created_at','id');
 }
 
 
-// A service review must never satisfy a channel threshold by accident,
-// including retries and replacement rows. Keep PG REAL round trips identical
-// to a normal score. Older schemas have no impact column.
-const baseScore=`CASE WHEN es.criterion_id=6 AND to_jsonb(es)->>'impact' IS NOT NULL THEN
+// All criteria use the direct score for decisions, retries and replacement
+// rows. Only a separately verified criterion 6 opening may use the review
+// floor. Keep REAL rounding identical on older schemas without impact.
+const baseScore=`CASE WHEN to_jsonb(es)->>'impact' IS NOT NULL THEN
   CASE WHEN to_jsonb(es)->'impact'->'base' BETWEEN '0'::jsonb AND '1'::jsonb
     AND es.effective_value BETWEEN 0 AND 1
     THEN least((to_jsonb(es)->'impact'->>'base')::real,es.effective_value) END
@@ -193,6 +194,9 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
              es.criterion_id=6 AND EXISTS (SELECT FROM alert_outbox q WHERE q.rule_id=r.id
                AND q.system_id=es.system_id AND ${namedOpening}) AS pending_impact,
              w.to_ts::text AS window_end, now() AS observed_at,
+             CASE WHEN marker.value->'since' BETWEEN to_jsonb(extract(epoch FROM w.to_ts-interval '30 minutes'))
+                 AND to_jsonb(extract(epoch FROM w.to_ts))
+               THEN to_timestamp((marker.value->>'since')::double precision)::text END AS manual_close,
              a.state, a.last_firing_at, (NOT r.enabled OR NOT c.enabled OR ${silenceSql('es')}) AS silenced,
              EXISTS (SELECT 1 FROM alert_outbox q WHERE q.rule_id = r.id
                      AND q.system_id = es.system_id AND q.criterion_id = es.criterion_id) AS pending
@@ -201,6 +205,7 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
       CROSS JOIN notification_rules r
       JOIN notification_channels c ON c.id = r.channel_id
       LEFT JOIN app_config binding ON binding.key='alert_recipient:'||c.id
+      LEFT JOIN app_config marker ON marker.key='alert-followup:closed:'||r.id||':'||es.system_id||':'||es.criterion_id
       LEFT JOIN alert_state a ON a.rule_id = r.id AND a.system_id = es.system_id
                              AND a.criterion_id = es.criterion_id
       WHERE w.id = ? AND w.system_id = ? AND r.trigger_type = 'threshold'
@@ -259,7 +264,18 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
       // Hold only a fully explained, non-critical opening. An independent
       // high summary, missing evidence or an already active alarm wins.
       const limit = row.trigger_config?.min_score ?? 0.75;
-      const held = !row.last_firing_at && !row.pending && attention.quiet.has(row.criterion_id)
+      // Do not re-arm a repeated-only threshold from observations that
+      // the operator already closed. An independently high event or
+      // assessment remains eligible immediately, on every channel.
+      let priorEpisode=false;
+      if(guarded && row.manual_close && owner.evidence && !row.last_firing_at && !row.pending &&
+        (row.criterion_id===1||row.criterion_id===6) && row.effective_value>=limit &&
+        row.meta_score!=null && row.meta_score<limit && row.max_event_score!=null &&
+        Math.fround(row.max_event_score)<Math.fround(limit)) {
+        const fresh=await repeatedFailures(trx,windowId,row.manual_close);
+        priorEpisode=row.criterion_id===1 ? !fresh.repeatedPort : !fresh.repeatedUnit && !fresh.confirmedImpact;
+      }
+      const held = priorEpisode || !row.last_firing_at && !row.pending && attention.quiet.has(row.criterion_id)
         && limit>=0.65 && row.meta_score!=null && row.meta_score<limit
         && row.max_event_score!=null && row.max_event_score<Math.fround(0.9);
       const guardedTelegram=guarded && row.telegram && owner.evidence;
@@ -494,8 +510,7 @@ async function claimDelivery(db: Knex): Promise<Claim | undefined> {
         SELECT state, created_at FROM alert_history
         WHERE rule_id=old.rule_id AND system_id=old.system_id
           AND criterion_id=old.criterion_id AND channel_id=old.channel_id
-          AND NOT EXISTS (SELECT 1 FROM app_config b WHERE b.key='alert_recipient:'||old.channel_id
-            AND b.value->'since' > to_jsonb(extract(epoch from alert_history.created_at)))
+          AND ${currentReceipt('alert_history')}
         ORDER BY created_at DESC, id DESC LIMIT 1
       ) h ON true
     ), fresh_opening AS (
