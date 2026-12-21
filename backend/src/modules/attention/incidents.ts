@@ -8,11 +8,12 @@ export type Policy = { rule_id: string; mode: 'expected'|'repeat'|'transient'|'i
 export type Fact = {
   id: string; system_id: string; timestamp: Date | string; message: string;
   host?: string; source_ip?: string; log_source_id?: string; service?: string; connector_id?: string;
-  modules?:ModuleId[];
+  modules?:ModuleId[]; supplemental?:boolean;
   program?: string; template_id?: string; policy?: Policy; score: number; axis: number; high_axes?: number[];
 };
 type Level = 'action'|'review'|'history';
 type Data = {
+  module?:string; members?:Array<[string,number]>;
   axis: number; peak: number; at: number[]; mode?: Policy['mode']; rule?: string;
   due?: number; lastWindow: string; strong: boolean; opened?: string;
   attempts?:Array<[number,number]>; ageSeconds?:number; terminal?:boolean;

@@ -10,6 +10,16 @@ Choose a system under **Settings → Systems & Sources**. **Analysis modules** c
 
 The panel uses PostgreSQL events. Viewing suggestions requires access to both systems and events. Run `node bench/modules.cjs` from the dashboard directory with a completed same-origin UI build, Playwright and `CHROME_BIN`. The `attention.cjs` browser test additionally exercises the authenticated module API with PGlite. The isolated `modules.cjs` test simulates API replies, verifies the assignment readback, and exercises conflicting edits, switching systems, mobile layout and access restrictions.
 
+## Custom modules
+
+Open **Settings → Systems & Sources → Custom modules** on a PostgreSQL system. Choose **New module** to type two complete, case-sensitive lines or use **Find events**. The search checks up to 4,096 eligible events from the last seven days and displays up to 50 matches. Select a problem and a later recovery from the same sender, log source and program. Use `-` for a missing program. A module has one criterion and belongs to one source on this system.
+
+**Worker {key} stopped** and **Worker {key} resumed** pair messages for the same worker. Each optional `{key}` captures a single identifier. Use zero to three in the same order on both lines, separated by spaces or commas. Compare literal text carefully, including whitespace. A different sender cannot resolve the issue. Silence is insufficient.
+
+**Draft with AI** sends two redacted samples and the note to the configured provider only when selected. Check the proposal before replacing the draft. Manual editing and preview need no model call. Review sampled events, unresolved problems, conflicts and unmatched recoveries in **Preview last 7 days**. The sample can be incomplete. **Save and enable** requires a fresh preview of that specific draft within ten minutes. Changes to the draft invalidate the preview. **Disable** retains the patterns. Preview again to re-enable.
+
+Viewing requires `systems:view` and `events:view`. Editing also requires `systems:manage` and `events:acknowledge`. AI drafts additionally require `rag:use`. Run `node bench/custom-modules.cjs` with the same built assets, Playwright and Chrome as above. Its browser scenarios simulate API replies without contacting a provider.
+
 ## Event history
 
 Expand an event under **Events**, or open an example in a report, incident or trace. Choose **Event history**. The panel requires `events:view` and a stored PostgreSQL event. It opens with the reference system, the last 24 hours, local time and a 20% character edit limit.

@@ -86,7 +86,7 @@ async function witnesses(t:Knex,windowId:string,systemId:string,axis:number,prio
              i.data->>'opened'=w.id::text AS opening,
              i.data->>'impact' IN ('data_loss','storage') OR i.kind IN
               ('write_blocked','service_unavailable','quorum_lost','capacity_deadline') AS direct
-      FROM windows w JOIN attention_incidents i ON i.system_id=w.system_id
+      FROM windows w JOIN attention_incidents i ON i.system_id=w.system_id AND i.kind NOT IN ('custom','specialist')
       WHERE w.id=? AND w.system_id=? AND i.data->>'axis'=?
         AND (i.data->>'opened'=w.id::text OR i.data->>'lastWindow'=w.id::text AND i.state<>'resolved')
     ), links AS (
@@ -246,7 +246,7 @@ export async function telegramReturn(t:Knex,windowId:string,key:TelegramTransiti
         ),false)) AS matched
     FROM windows w JOIN receipt h ON h.state='firing'
     JOIN windows original ON original.id=h.window_id AND original.system_id=w.system_id
-    JOIN attention_incidents i ON i.system_id=w.system_id
+    JOIN attention_incidents i ON i.system_id=w.system_id AND i.kind NOT IN ('custom','specialist')
     WHERE w.id=? AND w.system_id=? AND w.trigger='time'
       AND i.data->>'axis'=? AND (i.data->>'opened'=original.id::text OR EXISTS (
         SELECT FROM jsonb_array_elements_text(i.evidence) ref

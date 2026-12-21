@@ -41,7 +41,7 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
       INSERT INTO users(username,role) VALUES ('owner','owner');
       CREATE TABLE monitored_systems(id uuid PRIMARY KEY,event_source text DEFAULT 'postgresql');
       CREATE TABLE app_config(key text PRIMARY KEY,value jsonb NOT NULL);
-      CREATE TABLE events(system_id uuid,program text,message text,timestamp timestamptz,received_at timestamptz);
+      CREATE TABLE events(system_id uuid,program text,message text,timestamp timestamptz,received_at timestamptz,id uuid DEFAULT gen_random_uuid());
       INSERT INTO events VALUES
         ('${A}','billing','{"queue":"exports","job_id":"private-job","target":"private-target","status":"retrying"}',now(),now()),
         ('${A}','billing','Normal operation',now(),now()),
@@ -55,6 +55,14 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
     await db('sessions').insert({user_id:(await db('users').first()).id, token_hash:createHash('sha256').update('isolated').digest('hex'), expires_at:new Date(Date.now()+3600000)});
     await db('role_permissions').insert(rights.map(permission=>({role_name:'owner',permission})));
     await db.transaction(up);
+    const stream=randomUUID();
+    await pg.exec(`
+      CREATE TABLE log_sources(id uuid PRIMARY KEY,system_id uuid,label text);
+      ALTER TABLE events ADD log_source_id uuid, ADD host text, ADD service text, ADD source_ip text,
+        ADD connector_id uuid, ADD scored_at timestamptz, ADD acknowledged_at timestamptz;
+      ALTER TABLE normal_behavior_templates ADD host_pattern text, ADD program_pattern text;
+      CREATE TABLE event_scores(event_id text,score real,score_type text,criterion_id int,reason_codes jsonb,created_at timestamptz);
+    `);
     await app.register(attentionRoutes,{prefix:'/api/attention'});
     await db('attention_incidents').insert({
       id:parent, system_id:B, incident_key:'outage',resource:'storage',kind:'failure',level:'action',state:'open',
@@ -88,6 +96,7 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
           if (legacy) return route.fulfill({status:404,json:{error:'Missing'}});
           if (r.method()!=='GET') writes.push(path);
           const res=await app.inject({method:r.method(),url:path+url.search,payload:r.postDataJSON()||undefined,headers:{authorization:r.headers().authorization}});
+          if(path.includes('/custom')) assert.equal(res.statusCode,200,path);
           return route.fulfill({status:res.statusCode,json:res.json()});
         }
         if (path==='/api/v1/events/by-ids') {
@@ -180,6 +189,32 @@ const rights = ['dashboard:view','events:view','events:acknowledge','systems:vie
     assert.equal(await db('app_config').where({key:'analysis_modules:'+B}).first(),undefined);
     assert.equal(await modules.evaluate(el=>el.scrollWidth<=el.clientWidth+1),true);
     console.log('PASS scoped module suggestion, assignment and readback with the authenticated API and PGlite');
+    // Exercise the deployed UI protocol through Fastify, auth and SQL.
+    await db('log_sources').insert({id:stream,system_id:A,label:'Billing queue'});
+    for(const [state,seconds] of [['blocked',60],['available',30]]) {
+      const at=new Date(Date.now()-1000*seconds);
+      await db('events').insert({system_id:A,host:'agent',program:'queue',message:'Queue x '+state,
+        log_source_id:stream,timestamp:at,received_at:at,scored_at:at});
+    }
+    const custom=page.getByRole('region',{name:'Custom modules'});
+    await button(custom,/^Custom modules/).click();
+    await button(custom,'New module').click();
+    const find=custom.getByRole('searchbox',{name:'Search messages'});
+    for(const [state,side] of [['blocked','problem'],['available','recovery']]) {
+      await find.fill(state);
+      await button(custom,'Find events').click();
+      await button(custom,'Use as '+side).click();
+    }
+    await custom.getByRole('textbox',{name:'Module name'}).fill('Queue state');
+    await button(custom,'Preview last 7 days').click();
+    await button(custom,'Save and enable').click();
+    await wait(page,'Module enabled for Billing.');
+    assert.equal((await db('app_config').where({key:'custom_modules:'+A}).first()).value.rules[0].source_id,stream);
+    await button(custom,'Disable').click();
+    await button(custom,'Confirm disable').click();
+    await wait(page,'Module disabled for Billing.');
+    assert.equal((await db('app_config').where({key:'custom_modules:'+A}).first()).value.rules[0].enabled,false);
+    console.log('PASS custom search, paired preview, activation, disable and readback through Fastify and PGlite');
     const dependencies=page.getByRole('region',{name:'System dependencies'});
     await button(dependencies,'DB [A]').click();
     assert.equal(await dependencies.locator('q').textContent(), '…' + '📘'.repeat(60) + ' Depends on db [a]. <img src=x> Cachex is separate.');

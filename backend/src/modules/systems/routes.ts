@@ -312,7 +312,7 @@ export async function registerSystemRoutes(app: FastifyInstance): Promise<void> 
         await trx('message_templates').where({ system_id: id }).del();
         // Remove scoped module choices in the same transaction as the owner.
         if ((await trx.raw("SELECT to_regclass('public.app_config') AS name")).rows[0]?.name) {
-          await trx('app_config').where({key:'analysis_modules:'+id.toLowerCase()}).del();
+          await trx('app_config').whereIn('key',['analysis_modules:'+id.toLowerCase(),'custom_modules:'+id.toLowerCase()]).del();
         }
         // Delete the system itself
         await trx('monitored_systems').where({ id }).del();

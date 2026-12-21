@@ -213,7 +213,7 @@ export async function registerFeaturesRoutes(app: FastifyInstance): Promise<void
   // Internal markers coordinate readers, workers and alert evaluation.
   // Never treat their live generations as editable user preferences.
   const internalSetting = (key: string) => key === NORMAL_SKIP_FORMAT ||
-    /^(?:ack-recalc|ack-refresh|ack-revision|alert-followup):/.test(key);
+    /^(?:ack-recalc|ack-refresh|ack-revision|alert-followup|analysis_modules|custom_modules):/.test(key);
 
   // ── App config (get/set) ───────────────────────────────────
   app.get(

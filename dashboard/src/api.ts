@@ -2546,6 +2546,108 @@ export async function changeAnalysisModule(snapshot: ModuleSnapshot, moduleId: s
   return receipt.version;
 }
 
+
+export interface CustomDraft {
+  name: string;
+  source_id: string;
+  program: string;
+  axis: number;
+  opening: string;
+  closing: string;
+}
+export interface CustomRule extends CustomDraft { id: string; enabled: boolean }
+export interface CustomCatalog {
+  system_id: string;
+  version: number;
+  sources: { id: string; name: string }[];
+  rules: CustomRule[];
+}
+interface Sample { id: string; message: string; timestamp: string }
+export interface CustomSample extends Sample { system_id: string; log_source_id: string; program: string }
+export interface CustomPreview {
+  system_id: string;
+  examined: number;
+  openings: number;
+  returns: number;
+  matched: number;
+  unresolved: number;
+  unmatched_returns: number;
+  excluded_openings?: number;
+  excluded_returns?: number;
+  conflicts: number;
+  truncated: boolean;
+  token: string;
+  examples: (Sample & { kind: 'opening' | 'return' | 'conflict' })[];
+}
+export type CustomChange = { action: 'save'; draft: CustomDraft; token: string; id?: string }
+  | { action: 'disable' | 'delete'; id: string };
+
+const customBase = attentionBase + '/custom';
+const validCount = (n: number) => Number.isSafeInteger(n) && n >= 0;
+const nonempty = (s: string) => typeof s === 'string' && !!s.trim();
+const validSample = (s: Sample) => nonempty(s?.id) && nonempty(s.message) &&
+  nonempty(s.timestamp) && Number.isFinite(Date.parse(s.timestamp));
+const validDraft = (d: CustomDraft) => nonempty(d?.name) && nonempty(d.source_id) &&
+  typeof d.program === 'string' && nonempty(d.opening) && nonempty(d.closing) &&
+  CRITERIA.some(c => c.id === d.axis);
+
+export async function fetchCustomCatalog(systemId: string, signal: AbortSignal) {
+  const data = await apiFetch<CustomCatalog>(customBase + '?system_id=' + encodeURIComponent(systemId),
+    { signal, cache: 'no-store' });
+  if (data?.system_id !== systemId || !validCount(data.version) ||
+      !Array.isArray(data.sources) || data.sources.some(s => !nonempty(s?.id) || !nonempty(s.name)) ||
+      !Array.isArray(data.rules) || data.rules.some(r => !validDraft(r) || !nonempty(r.id) || typeof r.enabled !== 'boolean') ||
+      new Set(data.sources.map(s => s.id)).size !== data.sources.length ||
+      new Set(data.rules.map(r => r.id)).size !== data.rules.length) throw new Error('Invalid module list.');
+  return data;
+}
+
+export async function fetchCustomSamples(catalog: CustomCatalog, query: string, draft: CustomDraft, signal: AbortSignal) {
+  const params = new URLSearchParams({ system_id: catalog.system_id, query });
+  if (draft.source_id) params.set('source_id', draft.source_id);
+  if (draft.program) params.set('program', draft.program);
+  const data = await apiFetch<{ system_id: string; events: CustomSample[] }>(
+    customBase + '/examples?' + params, { signal, cache: 'no-store' });
+  if (data?.system_id !== catalog.system_id || !Array.isArray(data.events) || data.events.some(e =>
+    !validSample(e) || e.system_id !== catalog.system_id || typeof e.program !== 'string' ||
+    !catalog.sources.some(s => s.id === e.log_source_id) || (draft.source_id && e.log_source_id !== draft.source_id) ||
+    (draft.program && e.program !== draft.program))) throw new Error('Invalid module examples.');
+  return data.events;
+}
+
+function customPost<T>(path: string, data: object, signal: AbortSignal) {
+  return apiFetch<T>(customBase + path, { method: 'POST', body: JSON.stringify(data), signal });
+}
+
+export async function suggestCustomDraft(system_id: string, opening: CustomSample, closing: CustomSample,
+  instructions: string, signal: AbortSignal) {
+  const data = await customPost<{ system_id: string; draft: CustomDraft }>('/draft',
+    { system_id, opening_id: opening.id, closing_id: closing.id, instructions }, signal);
+  if (data?.system_id !== system_id || !validDraft(data.draft) ||
+      data.draft.source_id !== opening.log_source_id || data.draft.program !== opening.program) {
+    throw new Error('Invalid module suggestion.');
+  }
+  return data.draft;
+}
+
+export async function previewCustomDraft(system_id: string, draft: CustomDraft, signal: AbortSignal) {
+  const data = await customPost<CustomPreview>('/preview', { system_id, draft }, signal);
+  if (data?.system_id !== system_id || ![data.examined, data.openings, data.returns, data.matched, data.unresolved,
+    data.unmatched_returns, data.conflicts, data.excluded_openings ?? 0, data.excluded_returns ?? 0].every(validCount) || typeof data.truncated !== 'boolean' ||
+    typeof data.token !== 'string' || !Array.isArray(data.examples) || data.examples.some(e =>
+      !validSample(e) || !['opening', 'return', 'conflict'].includes(e.kind))) throw new Error('Invalid module preview.');
+  return data;
+}
+
+export async function changeCustomRule(catalog: CustomCatalog, change: CustomChange, signal: AbortSignal) {
+  const { system_id, version } = catalog;
+  const receipt = await customPost<{ ok: boolean; version: number }>('', { system_id, version, ...change }, signal);
+  if (receipt?.ok !== true || !validCount(receipt.version) || receipt.version <= version) {
+    throw new Error('Invalid module change.');
+  }
+  return receipt.version;
+}
+
 function verifiedConfig(data: AttentionConfig) {
   // PUT replaces both arrays. Never allow a partial response to become the baseline.
   if (!data || typeof data.version !== 'string' || !data.version ||

@@ -1,3 +1,6 @@
+import { activeRules } from './customStore.js';
+import type { Rule } from './customMatch.js';
+import { trackModules } from './moduleTracker.js';
 import {enabledModules, moduleContext, type ModuleId} from './modules.js';
 import type { Knex } from 'knex';
 import { logger } from '../../config/logger.js';
@@ -13,7 +16,7 @@ const customSample = `e.log_source_id IS NOT NULL AND e.program IS NOT NULL AND 
           AND octet_length(e.message)<=1024 AND strpos(e.message,'"remaining_units"')>0 AND strpos(e.message,'"total_units"')>0`;
 const empty = () => ({ openings:new Map<number,Incident[]>(), quiet:new Set<number>() });
 
-export async function loadFacts(t:Knex,system:string,from:string,to:string,modules:ModuleId[]=[]):Promise<Fact[]> {
+export async function loadFacts(t:Knex,system:string,from:string,to:string,modules:ModuleId[]=[],rules:Rule[]=[]):Promise<Fact[]> {
   // Low-score confirmations must still reach the reducer. Scope to a
   // configured format without treating a string match as evidence.
   const include=[
@@ -21,6 +24,19 @@ export async function loadFacts(t:Knex,system:string,from:string,to:string,modul
     modules.includes('job_delivery') && `e.message LIKE '%"job_id"%'`,
     modules.includes('systemd') && "e.program LIKE 'systemd%' AND e.message LIKE '%Scheduled restart job,%'",
   ].filter(Boolean).map(test=>' OR ('+test+')').join('');
+  const primary=`(s.score>=0.65::real OR match.policy IS NOT NULL OR (${sample})${include} OR
+          (left(e.message,1)='{' AND e.message LIKE '%"resource"%' AND
+            (e.message LIKE '%"available_replicas"%' OR e.message LIKE '%"remaining_units"%')) OR
+          e.message ~* '^(- - ){0,1}(%(LINK-|LINEPROTO-|PORT_SECURITY-)|Started |Failed to start |(Service|Interface|Endpoint|Resource) )')`;
+  const sources=Array.from(new Set(rules.map(r=>r.source_id)));
+  const candidates=[
+    modules.includes('http') && `(e.message LIKE '%Gateway request failed %' OR e.message LIKE '% HTTP/%" 5__ %')`,
+    modules.includes('database') && "e.program LIKE 'postgres%' AND (e.message LIKE '%ERROR:%' OR e.message LIKE '%FATAL:%')",
+    modules.includes('container') && "e.program LIKE 'docker%' AND e.message LIKE '%container %'",
+    modules.includes('auth') && "e.program LIKE 'sshd%' AND e.message LIKE '%Failed %'",
+    sources.length && 'e.log_source_id=ANY(?::uuid[])',
+  ].filter(Boolean).map(x=>'('+x+')');
+  const supplemental=candidates.length?' OR (octet_length(e.message)<=4096 AND ('+candidates.join(' OR ')+'))':'';
   // Include low-scoring returns and positive evidence even when the model
   // example budget is exhausted. Do not send raw rows to the incident API.
   const {rows}=await t.raw(`
@@ -31,7 +47,8 @@ export async function loadFacts(t:Knex,system:string,from:string,to:string,modul
     ), eligible AS MATERIALIZED (
       SELECT e.id,e.system_id,e.log_source_id,e.source_ip,e.host,e.service,e.connector_id,
              e.program,e.template_id,e.timestamp,e.message, coalesce(s.score,0) AS score,
-             coalesce(s.criterion_id,6) AS axis, s.high_axes, match.policy
+             coalesce(s.criterion_id,6) AS axis, s.high_axes, match.policy,
+             ${supplemental?'NOT COALESCE('+primary+',false)':'false'} AS supplemental
       FROM events e
       LEFT JOIN LATERAL (
         SELECT (array_agg(criterion_id ORDER BY score DESC,criterion_id))[1] AS criterion_id,
@@ -49,14 +66,11 @@ export async function loadFacts(t:Knex,system:string,from:string,to:string,modul
       ) match ON true
       WHERE e.system_id=? AND e.timestamp>=? AND e.timestamp<? AND e.acknowledged_at IS NULL
         AND ${VERIFIED_ASSESSMENT_SQL}
-        AND (s.score>=0.65::real OR match.policy IS NOT NULL OR (${sample})${include} OR
-          (left(e.message,1)='{' AND e.message LIKE '%"resource"%' AND
-            (e.message LIKE '%"available_replicas"%' OR e.message LIKE '%"remaining_units"%')) OR
-          e.message ~* '^(- - ){0,1}(%(LINK-|LINEPROTO-|PORT_SECURITY-)|Started |Failed to start |(Service|Interface|Endpoint|Resource) )')
+        AND (${primary}${supplemental})
         AND ${NOT_NORMAL_SQL}
     )
     SELECT * FROM eligible ORDER BY timestamp,id
-  `,[system,system,from,to]);
+  `,[system,system,from,to,...(sources.length?[sources]:[])]);
   if (modules.length) for (const row of rows) row.modules=modules;
   return rows;
 }
@@ -103,7 +117,9 @@ export async function collectAttention(t:Knex.Transaction,windowId:string,system
     WHERE w.system_id=? AND w.to_ts>? LIMIT 1`,[system,w.hi]);
   if (last.rows.length) return result;
   const modules=(await enabledModules(t,[system])).get(system)??[];
-  const facts=await loadFacts(t,system,w.lo,w.hi,modules);
+  const rules=await activeRules(t,system);
+  const candidates=await loadFacts(t,system,w.lo,w.hi,modules,rules);
+  const facts=candidates.filter(f=>!f.supplemental);
   const unitForecast=modules.includes('capacity');
   const previous:Incident[]=await t('attention_incidents').where({system_id:system}).whereNot('state','resolved').forUpdate();
   if (facts.some(f=>f.policy?.mode==='transient')) {
@@ -133,7 +149,8 @@ export async function collectAttention(t:Knex.Transaction,windowId:string,system
   // The display sample is intentionally bounded. Eligibility must cover the
   // full window, including secondary scores and every repeat before the last 8.
   const witnesses=new Map<string,Incident>();
-  const items=reduceWindow(previous,facts,windowId,Date.parse(w.hi),witnesses);
+  const items=reduceWindow(previous.filter(i=>!i.data.module),facts,windowId,Date.parse(w.hi),witnesses);
+  items.push(...trackModules(previous,candidates,modules,rules,windowId,Date.parse(w.hi)));
   const parents:Incident[]=await t('system_dependencies as d').join('attention_incidents as i','i.system_id','d.depends_on')
     .where('d.system_id',system).whereNot('i.state','resolved').where('i.level','action').select('i.*');
   correlate(items,parents);

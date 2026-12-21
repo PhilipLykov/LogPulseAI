@@ -1,0 +1,71 @@
+.cm-panel .btn:not(.btn-primary,.btn-danger) {
+  background: var(--bg-hover);
+  border: 1px solid #454965;
+  color: var(--text);
+}
+.cm-panel .btn.btn-primary { background: var(--accent); color: var(--bg); font-weight: 600; }
+.cm-panel .btn[aria-pressed=true] { border-color: var(--accent); color: #c3caff; background: #383e68; }
+.cm-overview { margin-top: 10px; }
+.cm-overview p { flex: 1 1 280px; }
+.cm-editor fieldset {
+  border: 0;
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+  margin: 8px 0 0;
+}
+.cm-editor legend { padding-bottom: 8px; font-size: .94rem; font-weight: 600; }
+.cm-editor .cm-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+.cm-editor .cm-grid label, .cm-editor .cm-ai label { min-width: 0; margin: 0; }
+.cm-editor label :is(input,select,textarea) { display: block; margin-top: 4px; }
+.cm-editor .cm-grid textarea, .cm-panel code, .cm-patterns dd {
+  font: .82rem/1.55 ui-monospace, Consolas, monospace;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.cm-panel .am-muted code { color: #c3caff; }
+.cm-editor summary { cursor: pointer; color: #c3caff; font-weight: 500; }
+.cm-editor summary:hover { color: var(--text); }
+.cm-picker, .cm-preview {
+  min-width: 0;
+  border: 1px solid var(--border);
+  background: var(--bg-card);
+  border-radius: var(--radius);
+  padding: 12px;
+}
+.cm-picker[open], .cm-preview, .cm-ai, .cm-suggestion { display: grid; gap: 8px; }
+.cm-search { display: flex; align-items: stretch; gap: 8px; }
+.cm-search input { min-width: 0; flex: 1; }
+.cm-scroll { overflow: auto; max-height: 260px; scrollbar-gutter: stable; }
+.cm-row, .cm-ai { border-top: 1px solid var(--border); padding: 10px 0 4px; }
+.cm-row code { display: block; margin: 4px 0 8px; }
+.cm-ai > .btn { justify-self: start; }
+.cm-suggestion { border-left: 2px solid var(--accent); padding-left: 12px; }
+.cm-patterns {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 12px;
+  margin-top: 8px;
+}
+.cm-patterns dt, .cm-counts dt { font-size: .79rem; color: var(--text-muted); }
+.cm-counts {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 6px;
+  margin: 8px 0;
+}
+.cm-counts div { background: var(--bg); padding: 6px 10px; border-radius: 6px; }
+.cm-counts dd { font-size: 1.08rem; font-variant-numeric: tabular-nums; font-weight: 600; }
+@container (max-width: 530px) {
+  .cm-editor .cm-grid, .cm-patterns { grid-template-columns: minmax(0, 1fr); }
+  .cm-counts { grid-template-columns: repeat(2, 1fr); }
+  .cm-panel .btn { min-height: 36px; padding: 6px 10px; }
+  .cm-editor .cm-search input { padding: 9px 8px; }
+  .cm-editor .cm-search { flex-wrap: wrap; }
+  .cm-picker, .cm-preview { padding: 10px; }
+  .cm-scroll { scrollbar-gutter: auto; }
+}

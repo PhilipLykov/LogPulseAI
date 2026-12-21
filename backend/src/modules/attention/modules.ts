@@ -1,3 +1,5 @@
+import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
+import {specialists,specialist} from './specialists.js';
 import type {Knex} from 'knex';
 import {deliveryFact, type DeliveryModule} from './delivery.js';
 
@@ -14,6 +16,7 @@ export const definitions = [
   {id:'systemd',name:'systemd restart cycles',description:'Track scheduled restarts per unit and flag a possible loop after three distinct attempts in ten minutes.',
     inputs:'systemd service lifecycle and numbered restart records. A process start alone cannot prove service health.',
     hint:'Group unit restart attempts by unit and host. A scheduled restart is not completed recovery.'},
+  ...specialists,
 ] as const;
 export type ModuleId=typeof definitions[number]['id'];
 export type Selection={version:number;enabled:ModuleId[];dismissed:ModuleId[]};
@@ -78,7 +81,8 @@ function recognizes(id:ModuleId,row:Line) {
     case 'systemd':return !!restart(row) || (/^systemd(?:\[\d+\])?$/.test(row.program??'') &&
       /^(?:- - )?(?:(?:Failed to start|Started) [\w@.:-]+\.service(?: - .+)?\.?|[\w@.:-]+\.service: Failed with result '[\w-]+'\.)$/.test(row.message));
     case 'capacity':return !!balance(row.message);
-    default:return !!deliveryFact(id,row.message,row.program);
+    case 'postfix': case 'job_delivery':return !!deliveryFact(id,row.message,row.program);
+    default:return !!specialist(id,row);
   }
 }
 
@@ -87,7 +91,7 @@ function recognizes(id:ModuleId,row:Line) {
 export async function recommendations(db:Knex,id:string,config:Selection,at=new Date()) {
   const rows=await db('events').where('system_id',id)
     .where('timestamp','>=',new Date(+at-7*86400000)).where('timestamp','<',at).where('received_at','<=',at)
-    .orderBy('timestamp','desc').limit(4096).select('timestamp','program',
+    .orderBy('timestamp','desc').limit(4096).select('id','timestamp','program',
       db.raw("CASE WHEN octet_length(message)<=4096 THEN message ELSE '' END AS message"));
   const modules=definitions.map(({hint:_,...m})=>{
     const matches=rows.filter(r=>recognizes(m.id,r));
@@ -96,5 +100,18 @@ export async function recommendations(db:Knex,id:string,config:Selection,at=new 
     return {...m,state,matches:matches.length,examined:rows.length,last_seen:matches[0]?.timestamp??null,
       reason:matches.length?'Recognized structured records in the recent sample.':'No recognized records in the recent sample.'};
   });
+  const network=modules.find(m=>m.id==='network');
+  if(network?.matches) {
+    // Count only records hidden by the current Mark as OK policy, never
+    // promote them to incident evidence. Do this only on the settings page.
+    const links=rows.filter(r=>recognizes('network',r));
+    const excluded=new Set(await db('events as e').where('e.system_id',id)
+      .where('e.timestamp','>=',new Date(+at-7*86400000)).where('e.timestamp','<',at)
+      .whereIn('e.id',links.map(r=>r.id)).whereRaw('NOT ('+NOT_NORMAL_SQL+')').pluck('e.id'));
+    if(excluded.size) {
+      const down=links.filter(r=>excluded.has(r.id)&&specialist('network',r)?.state==='symptom').length;
+      network.reason='Mark as OK excludes '+down+' down and '+(excluded.size-down)+' up records in this sample. Check both directions before interpreting transitions.';
+    }
+  }
   return {system_id:id,version:config.version,modules,sampled_at:at.toISOString()};
 }

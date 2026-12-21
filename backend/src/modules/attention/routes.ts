@@ -1,3 +1,5 @@
+import { retire } from './customStore.js';
+import { customRoutes } from './customRoutes.js';
 import { isModule, moduleKey, recommendations, selection } from './modules.js';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { Knex } from 'knex';
@@ -204,6 +206,9 @@ function busy(err: unknown, reply: FastifyReply) {
 
 export async function attentionRoutes(app: FastifyInstance): Promise<void> {
   const db = getDb();
+  const edit=[P.SYSTEMS_VIEW,P.EVENTS_VIEW,P.EVENTS_ACKNOWLEDGE];
+  customRoutes(app,db,requireAll(P.SYSTEMS_VIEW,P.EVENTS_VIEW),requireAll(P.SYSTEMS_MANAGE,...edit),
+    requireAll(P.SYSTEMS_MANAGE,...edit,P.RAG_USE),actor,busy);
   app.get('/modules',{preHandler:requireAll(P.SYSTEMS_VIEW,P.EVENTS_VIEW)},async(req,reply)=>{
     reply.header('Cache-Control','private, no-store');
     const q=req.query;
@@ -245,6 +250,7 @@ export async function attentionRoutes(app: FastifyInstance): Promise<void> {
         if(b.action==='enable') next.enabled.push(mod);
         if(b.action==='dismiss') next.dismissed.push(mod);
         await t('app_config').insert({key,value:JSON.stringify(next)}).onConflict('key').merge(['value']);
+        if(v.enabled.includes(mod)&&b.action==='reset') await retire(t,id,mod);
         await writeAuditLog(t,{...actor(req),action:'analysis_module_update',resource_type:'system',
           resource_id:id,details:{module:mod,action:b.action,previous:v,version:next.version}});
         return {ok:true,version:next.version};
