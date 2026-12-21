@@ -107,6 +107,7 @@ type PipelineOptions = { windowMinutes?: number; wMeta?: number; chunkSize?: num
 interface ScheduledPass {
   workersStartedAt?: number;
   missedScanAt?: number;
+  missedMidpointAt?: number;
   localMs: number;
   batchLive: boolean;
   stopped: () => boolean;
@@ -183,15 +184,27 @@ async function runPass(
     // The minute scanner cannot run a local page during this pass. Catch up
     // once under the same leader, only when about to enter ordinary idle.
     // localOnly rechecks provider pause/probe state before reading any events.
-    if (pass?.missedScanAt !== undefined && !pass.stopped() && retryMs === undefined &&
-        scoring?.errors === 0 && !scoring.llmPaused && timeForLocalPage(pass.missedScanAt)) {
+    // A newer minute scan supersedes the previous midpoint. Both paths
+    // share the same deadline, error checks and one-page budget.
+    const missedAt = pass?.missedScanAt ?? pass?.missedMidpointAt;
+    if (pass && missedAt !== undefined && !pass.stopped() && retryMs === undefined &&
+        scoring?.errors === 0 && !scoring.llmPaused && timeForLocalPage(missedAt)) {
+      const midpoint = pass.missedScanAt === undefined;
       const began = performance.now();
       try {
         const page = await localPage(db, llm, cfg);
+        if (midpoint && !page.llmPaused) {
+          localPageStats.busy_midpoint_passes++;
+          localPageStats.busy_midpoint_scored += page.scored;
+          if (page.errors) localPageStats.busy_midpoint_errors++;
+        }
         if (page.batchWakeAt !== undefined) {
           batchWakeAt = Math.min(batchWakeAt ?? Infinity, page.batchWakeAt);
         }
-      } catch (err) { logger.error('Local event scoring failed', err); }
+      } catch (err) {
+        if (midpoint) localPageStats.busy_midpoint_errors++;
+        logger.error('Local event scoring failed', err);
+      }
       pass.localMs = Math.floor(performance.now() - began);
     }
     return { scored: scoring?.scored ?? 0, windows: windows.length, analyzed, retryMs,
@@ -266,6 +279,14 @@ export function startPipelineScheduler(
       const timer = setTimeout(async function midpoint() {
         if (midpointTimer !== timer || stopped) return;
         midpointTimer = undefined;
+        // Work started AFTER the scan, so that scan was not missed.
+        // Remember a busy midpoint under the current leader instead of
+        // launching a competing read or waiting another half minute.
+        // Skip recent reads and keep the original minute's safety margin.
+        if (pass?.workersStartedAt !== undefined && pass.workersStartedAt > startedAt &&
+            Date.now() - pass.workersStartedAt >= LOCAL_MARGIN_MS && timeForLocalPage(startedAt)) {
+          pass.missedMidpointAt = startedAt;
+        }
         try { await scoreDuringIdle(startedAt, true); }
         catch (err) { logger.error('Midpoint local scan failed', err); }
       }, untilHalf);

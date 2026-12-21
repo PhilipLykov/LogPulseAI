@@ -161,10 +161,11 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
   }
 
   async function drive(options: {
-    scans: number[]; finish: number; catchUp: boolean; sqlMs?: number; localHitsOnly?: boolean;
+    scans: number[]; finish: number; catchUp: boolean; sqlMs?: number; localHitsOnly?: boolean; fireMidpoint?: boolean;
     guard?: 'stop' | 'pause' | 'retry' | 'ready' | 'error' | 'localError';
   }) {
     const { scans, finish, catchUp, guard } = options;
+    const before = { ...localPageStats };
     clock = base;
     locks = localReads = 0;
     failLocalRead = guard === 'localError';
@@ -187,6 +188,14 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
             clock = base + at;
             scanSqlMs = options.sqlMs ?? 0;
             await scan();
+          }
+          if (options.fireMidpoint) {
+            assert.ok(midpoint && !midpoint.cancelled);
+            assert.equal(midpoint.due, base + 30_000);
+            clock = midpoint.due;
+            await midpoint.run();
+            assert.equal(localReads, 0);
+            assert.equal(locks, 1);
           }
           clock = base + finish;
           if (guard === 'retry' || guard === 'ready') {
@@ -215,10 +224,13 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
       assert.deepEqual(calls, [['warm during request']]);
       assert.equal(locks, 1);
       assert.equal(localReads, Number(catchUp || failLocalRead));
+      const busy = options.fireMidpoint && catchUp;
+      assert.equal(localPageStats.busy_midpoint_passes - before.busy_midpoint_passes, busy ? 1 : 0);
+      assert.equal(localPageStats.busy_midpoint_scored - before.busy_midpoint_scored, busy ? 2 : 0);
       assert.equal(scanSqlMs, 0);
       const left = options.localHitsOnly ? ['ack'] : ['ack', 'unknown'];
       assert.deepEqual(await pending(), catchUp ? left : guard === 'error'
-        ? ['ack', 'cache', 'direct', 'trigger', 'unknown'] : ['ack', 'cache', 'direct', 'unknown']);
+        ? ['ack', 'cache', 'direct', 'trigger', 'unknown'] : options.localHitsOnly ? ['ack', 'cache', 'direct'] : ['ack', 'cache', 'direct', 'unknown']);
       if (guard === 'stop') return assert.equal(ticks.length, 0);
       const next = await nextTick();
       if (guard && !failLocalRead) {
@@ -230,8 +242,10 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
         return;
       }
       if (catchUp && !options.localHitsOnly) {
-        // Age is already over one minute when the long first pass ends.
-        assert.equal(next.due, clock + 2_000);
+        // The low-priority miss arrived 27 s before base. An earlier
+        // local page must preserve its 80 s deadline, even if the regular
+        // worker is already free. Overdue work retains the 2 s minimum.
+        assert.equal(next.due, Math.max(clock + 2_000, base + 53_000));
         clock = next.due;
         await next.run();
         await nextTick();
@@ -243,7 +257,7 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
       assert.equal(next.due, base + finish + 900_000);
       if (!catchUp) return;
       assert.equal((await db('llm_usage')).length, 1);
-      clock = base + scans.at(-1)! + 60_000;
+      clock = base + (scans.at(-1) ?? 0) + 60_000;
       scanSqlMs = 65_000;
       await scan(); // an ordinary idle scan can also overrun its own interval
       assert.equal(localReads, 1);
@@ -316,6 +330,18 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
         assert.deepEqual(await pending(),[]);
       } finally { scheduler.stop(); }
     });
+  }
+  // A minute scan is followed by a regular pass. Its request outlives
+  // the midpoint but finishes before the next scan's 15 s safety margin.
+  for (const finish of [39_000,45_000,45_001]) {
+    await t.test('busy midpoint at +' + finish + ' ms preserves ACK, leader and provider count', () =>
+      drive({scans:[],finish,fireMidpoint:true,localHitsOnly:true,catchUp:finish<=45_000}));
+  }
+  await t.test('busy midpoint leaves a cache miss for one normal paid pass', () =>
+    drive({scans:[],finish:39_000,fireMidpoint:true,catchUp:true}));
+  for(const guard of ['stop','retry','pause','ready','error'] as const) {
+    await t.test('busy midpoint yields to ' + guard, () =>
+      drive({scans:[],finish:39_000,fireMidpoint:true,guard,catchUp:false}));
   }
   await t.test('cache and direct results alone preserve the original deadline and ACK', () =>
     drive({ scans: [60_000], finish: 90_000, catchUp: true, localHitsOnly: true }));
