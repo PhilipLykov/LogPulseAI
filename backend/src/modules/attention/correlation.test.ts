@@ -108,6 +108,25 @@ test('one snapshot for review groups, evidence exclusions and directed impact',a
   await db('system_dependencies').insert({system_id:b,depends_on:a});
   await insert(0,'Service stock restored',5500,.1);
   assert.equal((await expected(0)).incidents.length,2);
+  await db('attention_incidents').del();await db('events').del();
+  const fqdn='ledger.svc.internal';
+  const down=JSON.stringify({resource:fqdn,required_replicas:1,total_replicas:4,available_replicas:0});
+  const failure=()=>JSON.stringify({operation:'charge',target:fqdn,outcome:'failed',request_id:randomUUID()});
+  const status='Endpoint '+fqdn+' is unavailable';
+  const server=[await insert(0,down,0,.96),await insert(0,down,60000,.96)];
+  await db('events').where({system_id:a}).update({service:fqdn});
+  const call=await insert(1,failure(),11000,.46);
+  const caller=[await insert(1,status,10000,.7),call,await insert(1,status,43000,.7),await insert(1,failure(),44000,.45)];
+  await persist(db,[...reduceWindow([],server.map(f=>({...f,service:fqdn})),randomUUID(),Date.now()),
+    ...reduceWindow([],caller,randomUUID(),Date.now())]);
+  const named=(await expected(1)).groups[0];
+  assert.equal(named.cause_system_id,a);
+  assert.deepEqual(new Set(named.systems.find(s=>s.system_id===b)?.evidence),new Set(caller.map(e=>e.id)));
+  const competitor=await insert(2,down,1000,.91);await expected(0);
+  await db('events').where({id:competitor.id}).del();await expected(1);
+  await db('events').where({id:call.id}).update({acknowledged_at:new Date()});await expected(0);
+  await db('events').where({id:call.id}).update({acknowledged_at:null});await expected(1);
+  await insert(1,failure().replace('failed','success'),50000,.1);await expected(0);
   await db.schema.dropTable('effective_scores');
   const fallback=await incidentBoard(db);
   assert.equal(fallback.correlation_status,'unavailable');

@@ -13,7 +13,7 @@ export type CauseIncident = {
   data:{axis:number; strong:boolean; family?:string; impact?:string; started?:number; firstFinish?:number};
 };
 export type CauseProof = {
-  root:string; children:string[]; first:number; last:number; observations:number; reason:string;
+  root:string; children:string[]; first:number; last:number; observations:number; reason:string; support?:Record<string,string[]>;
 };
 type Edge = {system_id:string; depends_on:string};
 const time=(at:Date|string)=>new Date(at).getTime();
@@ -46,11 +46,15 @@ function dependencies(edges:Edge[]) {
 // A trace associates work, not blame. Bind every failed operation to a
 // target explicitly named by the producer. Object IDs and names in prose
 // cannot replace the target. operationFact validates the entire flat record.
+const qualified=(name:string)=>name.length<=90&&/^[a-z]/.test(name)&&name.split('.').length>=3&&
+  name.split('.').every(part=>/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(part));
+const requestId=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 function operation(e:CauseRow) {
   const op=operationFact(e);
   if(op?.family!=='operation')return;
-  const target=JSON.parse(e.message.replace(/^- - /,'')).target;
-  if(typeof target==='string'&&named(target))return {...op,target};
+  const {target,request_id}=JSON.parse(e.message.replace(/^- - /,''));
+  const uuid=typeof request_id==='string'&&requestId.test(request_id)?request_id:undefined;
+  if(typeof target==='string'&&named(target))return {...op,target,uuid};
 }
 
 type Pair = {row:CauseRow; target:string; at:number};
@@ -85,9 +89,12 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
   }
   // A third record with the same trace can represent a fork, a retry or
   // an intermediate service. Don't choose the closest two in that case.
+  const measurements=new Map<string,number>(),symptoms=new Map<string,number>(),requestCount=new Map<string,number>();
+  type Call={row:CauseRow;op:NonNullable<ReturnType<typeof operation>>};
+  const operations=new Map<string,Call[]>();
   const returns=new Map<string,number>();
   function recordReturn(system:string,target:string,at:number) {
-    const key=JSON.stringify([system,target]);
+    const key=JSON.stringify([system,target.toLowerCase()]);
     returns.set(key,Math.max(returns.get(key)??-Infinity,at));
   }
   for(const e of rows) {
@@ -95,20 +102,35 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
     byId.set(e.id,e);
     const trace=e.trace_id?.toLowerCase();
     if(trace)usage.set(trace,(usage.get(trace)??0)+1);
-    if(actions.has(e.system_id)) {
+    const symptom=/^Endpoint ([a-zA-Z0-9.-]+) is unavailable$/i.exec(e.message);
+    if(symptom) {
+      const key=JSON.stringify([e.system_id,symptom[1].toLowerCase()]);
+      symptoms.set(key,(symptoms.get(key)??0)+1);
+    }
+    if(e.message.startsWith('{')&&e.message.includes('"available_replicas"')) {
+      const target=(operationalImpact(e.message,e.program)??measuredReturn(e.message,e.program))?.resource?.toLowerCase();
+      if(target)measurements.set(target,(measurements.get(target)??0)+1);
+    }
+    if(actions.has(e.system_id)||parents.has(e.system_id)) {
       const back=measuredReturn(e.message,e.program)?.resource ??
         /^(?:- - )?(?:Service|Endpoint|Resource) ([\w.:/-]{1,128}) (?:is |changed state to )?(?:up|available|restored)\.?$/i.exec(e.message)?.[1];
       if(back)recordReturn(e.system_id,back,time(e.timestamp));
     }
     if(e.message.startsWith('{')||e.message.startsWith('- - {')) {
       const op=operation(e);
+      if(op) {
+        const key=JSON.stringify([e.system_id,op.target.toLowerCase()]);
+        const calls=operations.get(key)??[];
+        calls.push({row:e,op});operations.set(key,calls);
+        if(op.uuid)requestCount.set(op.uuid,(requestCount.get(op.uuid)??0)+1);
+      }
       if(op?.outcome==='success')recordReturn(e.system_id,op.target,time(e.timestamp));
     }
   }
   const returned=(system:string,resource:string,since:number)=>
-    (returns.get(JSON.stringify([system,resource]))??-Infinity)>=since;
+    (returns.get(JSON.stringify([system,resource.toLowerCase()]))??-Infinity)>=since;
 
-  function witnesses(i:CauseIncident) {
+  function witnesses(i:CauseIncident,traced=true) {
     if(i.state!=='open'||local.has(i.id)||i.data?.axis!==6||i.data.family||i.data.impact||
        i.data.started!=null||i.data.firstFinish!=null||i.evidence.length<2||i.evidence.length>8||
        (i.count!=null&&i.count!==i.evidence.length))return;
@@ -118,10 +140,13 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
       if(!e||e.system_id!==i.system_id||!e.log_source_id||e.blocked||!validScore(e)||
          !named(e.program)||!(named(e.host)||named(e.source_ip))||
          [e.service,e.host,e.source_ip].some(v=>v&&unusable.test(v))||
-         !verifiedTrace(e.trace_id,32)||!verifiedTrace(e.span_id,16)||
-         traces.has(e.trace_id!)||spans.has(e.span_id!)||usage.get(e.trace_id!)!==2||
          (found.length && scope(e)!==scope(found[0])))return;
-      traces.add(e.trace_id!);spans.add(e.span_id!);found.push(e);
+      if(traced) {
+        if(!verifiedTrace(e.trace_id,32)||!verifiedTrace(e.span_id,16)||
+           traces.has(e.trace_id!)||spans.has(e.span_id!)||usage.get(e.trace_id!)!==2)return;
+        traces.add(e.trace_id!);spans.add(e.span_id!);
+      } else if(e.trace_id!=null||e.span_id!=null)return;
+      found.push(e);
     }
     const at=found.map(e=>time(e.timestamp));
     if(Math.min(...at)!==time(i.first_seen)||Math.max(...at)!==time(i.last_seen)||
@@ -186,8 +211,77 @@ export function causeProofs(incidents:CauseIncident[], rows:CauseRow[], edges:Ed
     const children=clients.get(id)??new Set<string>();
     children.add(i.system_id);clients.set(id,children);
   }
+
+  // With no traces, a client-side outage report alone might describe a
+  // network path. Demand a measured outage at that exact provider AND
+  // separate failed work from the same caller, inside the measured interval.
+  const namedGroups=new Map<string,CauseProof>();
+  const namedRoots=new Map<string,{incident:CauseIncident;row:CauseRow;first:number;last:number}>();
+  for(const [system,list] of actions) {
+    const i=list[0],target=i.resource;
+    if(list.length!==1||i.kind!=='service_unavailable'||i.parent_id||i.data?.strong!==true||
+       !target||!named(target)||!qualified(target)||parents.has(system))continue;
+    const found=witnesses(i,false);
+    if(!found||measurements.get(target)!==found.length)continue;
+    const first=time(i.first_seen),last=time(i.last_seen),row=found[0];
+    if((row.service!==target&&row.host!==target)||!named(row.host)||returned(system,target,first)||
+       last-first<30000||last-first>180000)continue;
+    let shape:string|undefined,prev=first;
+    if(!found.sort((a,b)=>time(a.timestamp)-time(b.timestamp)).every(e=>{
+      if(e.score<.8||!e.message.startsWith('{')||time(e.timestamp)-prev>90000)return false;
+      const loss=operationalImpact(e.message,e.program);
+      if(loss?.resource!==target||loss.kind!=='service_unavailable')return false;
+      const {available_replicas,required_replicas,total_replicas}=JSON.parse(e.message);
+      shape??=JSON.stringify([required_replicas,total_replicas]);
+      prev=time(e.timestamp);
+      return available_replicas===0&&shape===JSON.stringify([required_replicas,total_replicas]);
+    })||new Set(found.map(e=>time(e.timestamp))).size!==found.length)continue;
+    namedRoots.set(system,{incident:i,row,first,last});
+  }
+  for(const i of incidents) {
+    const providers=parents.get(i.system_id);
+    if(providers?.size!==1||i.level!=='review'||i.kind!=='availability'||i.parent_id||
+       i.data?.strong!==false||actions.has(i.system_id))continue;
+    const root=namedRoots.get([...providers][0]);
+    const target=root?.incident.resource;
+    if(!root||!target||i.resource!==target||returned(i.system_id,target,root.first)||
+       time(i.first_seen)<=root.first||time(i.last_seen)>=root.last||time(i.last_seen)-time(i.first_seen)<15000)continue;
+    const found=witnesses(i,false);
+    if(!found||found.length>4||symptoms.get(JSON.stringify([i.system_id,target]))!==found.length)continue;
+    const sender=found[0],provider=root.row;
+    if(!named(sender.host)||sender.host!.toLowerCase()===provider.host!.toLowerCase()||
+       sender.host!.toLowerCase()===target||sender.service?.toLowerCase()===target||
+       (sender.service&&sender.service.toLowerCase()===provider.service?.toLowerCase())||
+       (sender.source_ip&&sender.source_ip===provider.source_ip)||sender.log_source_id===provider.log_source_id||
+       found.some(e=>e.score<Math.fround(.65)||e.score>=.8||e.message!=='Endpoint '+target+' is unavailable'))continue;
+    const calls=operations.get(JSON.stringify([i.system_id,target]));
+    if(!calls||calls.length!==found.length)continue;
+    const support:string[]=[];
+    let action:string|undefined;
+    for(const event of found) {
+      const near=calls.filter(c=>Math.abs(time(c.row.timestamp)-time(event.timestamp))<=5000);
+      if(near.length!==1)break;
+      const {row,op}=near[0];
+      if(op.outcome!=='failure'||!op.request||!op.uuid||requestCount.get(op.uuid)!==1||
+         (action&&op.action!==action)||scope(row)!==scope(sender)||claimed.has(row.id)||
+         row.blocked||row.trace_id!=null||row.span_id!=null||!validScore(row)||
+         row.score<Math.fround(.35)||row.score>=Math.fround(.65)||
+         time(row.timestamp)<=root.first||time(row.timestamp)>=root.last||support.includes(row.id))break;
+      action=op.action;
+      support.push(row.id);
+    }
+    if(support.length!==found.length)continue;
+    const id=root.incident.id;
+    const g:CauseProof=namedGroups.get(id)??{root:id,children:[],first:root.first,last:root.last,
+      observations:0,support:{},reason:'The provider measured zero available replicas before and after independent failed calls. The client also reported that exact endpoint unavailable. Check the provider first.'};
+    g.children.push(i.id);
+    g.observations+=support.length;
+    g.support![i.id]=support;
+    namedGroups.set(id,g);
+  }
+  for(const g of namedGroups.values())g.children.sort();
   return [...groups.values()].filter(g=>{
     g.children.sort();
     return clients.get(g.root)?.size===g.children.length&&g.observations===ids.get(g.root)!.evidence.length;
-  }).sort((a,b)=>a.root.localeCompare(b.root));
+  }).concat([...namedGroups.values()]).sort((a,b)=>a.root.localeCompare(b.root));
 }

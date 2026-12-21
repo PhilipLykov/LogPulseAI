@@ -141,3 +141,69 @@ test('same emitter, same request, or a successful call between the cause and fir
   rows.push({...row(5,'store'),message:request('unrelated','completed'),timestamp:new Date(start+200)});
   assert.equal(run().length,1);
 });
+
+function untraced() {
+  const target='stock.prod.internal';
+  const edges=[{system_id:'client',depends_on:'upstream'}];
+  const rows:CauseRow[]=[],incidents:CauseIncident[]=[];
+  const make=(seconds:number,message:string,score:number,client=false):CauseRow=>({
+    ...row(0,client?'client':undefined),trace_id:null,span_id:null,message,score,
+    service:client?'checkout':target,timestamp:new Date(start+1000*seconds)
+  });
+  const loss=JSON.stringify({resource:target,available_replicas:0,total_replicas:3,required_replicas:1});
+  const symptom='Endpoint '+target+' is unavailable';
+  const failed=()=>JSON.stringify({operation:'lookup',target,request_id:randomUUID(),outcome:'failed'});
+  rows.push(make(0,loss,.91),make(55,loss,.93),make(10,symptom,.7,true),make(40,symptom,.7,true),
+    make(11,failed(),.51,true),make(39,failed(),.48,true));
+  for(const system of ['upstream','client']) {
+    const facts=rows.filter(r=>r.system_id===system).map((r):Fact=>({
+      ...r,program:r.program!,host:r.host!,service:r.service!,source_ip:undefined,connector_id:undefined,axis:6,
+    }));
+    const items=reduceWindow([],facts,'scheduled',start+300_000);
+    assert.equal(items.length,1);
+    incidents.push(items[0]);
+  }
+  const run=()=>causeProofs(incidents,rows,edges);
+  return {run,edges,rows,incidents,make,target,loss,failed};
+}
+
+test('without traces, require zero capacity on both sides of separately witnessed failed work',()=>{
+  const {run,rows,incidents}=untraced();
+  const [root,child]=incidents;
+  assert.equal(root.level,'action');assert.equal(child.level,'review');
+  const proof=run();
+  assert.equal(proof.length,1);
+  assert.equal(proof[0].root,root.id);assert.deepEqual(proof[0].children,[child.id]);
+  assert.equal(proof[0].observations,2);
+  assert.deepEqual(proof[0].support?.[child.id],rows.slice(4).map(r=>r.id));
+  rows.reverse();
+  assert.deepEqual(run(),proof);
+});
+
+test('untraced dependencies fail closed under alternative explanations, retries and missing evidence',()=>{
+  const controls:Record<string,(s:ReturnType<typeof untraced>)=>void>={
+    'no calls':({rows})=>rows.splice(4),
+    'no named identity':({rows})=>rows.slice(0,2).forEach(e=>e.service=null),
+    'competing provider':({edges})=>edges.push({system_id:'client',depends_on:'other'}),
+    'intermediate':({edges})=>edges.push({system_id:'upstream',depends_on:'other'}),
+    'other observer':({rows})=>rows.push({...rows[0],id:randomUUID(),system_id:'another'}),
+    'quorum only':({rows})=>rows[1].message=rows[1].message.replace('replicas":0','replicas":1'),
+    'capacity change':({rows})=>rows[1].message=rows[1].message.replace('replicas":3','replicas":4'),
+    'same reporter':({rows})=>rows.slice(2).forEach(e=>e.host=rows[0].host),
+    'partial trace':({rows})=>rows[0].span_id='0123456789abcdef',
+    'partial call trace':({rows})=>rows[4].trace_id='',
+    'retry':({rows})=>rows[4].message=rows[5].message,
+    'nearby target':({rows})=>rows[5].message=rows[5].message.replace('stock','stock2'),
+    'wrong emitter':({rows})=>rows[4].program='other',
+    'missing scored proof':({rows})=>rows[4].blocked=true,
+    'separate issue':({rows})=>rows[4].score=.8,
+    'later calls':({rows})=>rows[5].timestamp=new Date(start+58000),
+    'caller restored':({rows,make,target})=>rows.push(make(49,'Endpoint '+target+' is available',.1,true)),
+    'later success':({rows,make,failed})=>rows.push(make(50,failed().replace('failed','success'),.1,true)),
+    'acknowledged':({incidents})=>incidents[1].state='acknowledged',
+    'partial history':({incidents})=>incidents[0].count=9,
+  };
+  for(const [reason,change] of Object.entries(controls)){
+    const s=untraced();change(s);assert.deepEqual(s.run(),[],reason);
+  }
+});

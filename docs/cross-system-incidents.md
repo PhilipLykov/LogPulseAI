@@ -23,9 +23,11 @@ Supported inputs include flat operation records and the validated JSON and key-v
 
 ## Probable cause and affected services
 
-Set a direct dependency from the client to its provider in the attention settings. Configure the producers to propagate [trace and span identifiers](https://opentelemetry.io/docs/specs/otel/logs/data-model/#field-traceid). A topology link establishes direction only. The service that first logged a warning is not necessarily the cause.
+Set a direct dependency from the client to its provider in the attention settings. Where possible, configure the producers to propagate [trace and span identifiers](https://opentelemetry.io/docs/specs/otel/logs/data-model/#field-traceid). A topology link establishes direction only. The service that first logged a warning is not necessarily the cause.
 
-This first conservative rule covers a provider with an open, strong operational action for measured unavailability or loss of quorum, and an affected client's open operational review for a failed call. An example from the provider is
+### Providers with distributed tracing
+
+This rule covers a provider with an open, strong operational action for measured unavailability or loss of quorum, and an affected client's open operational review for a failed call. An example from the provider is
 
 ```json
 {"resource":"warehouse","available_replicas":0,"required_replicas":1,"total_replicas":2}
@@ -40,6 +42,23 @@ The client can report
 Both records carry a matching 32-hex trace ID and distinct 16-hex span IDs in their log envelopes. The provider loss must precede the client failure by at most five seconds. At least two independent trace pairs spanning one second or more are required per client. The client target must exactly match the unavailable resource. Require a provider assessment of at least 0.80 and client evidence from 0.65 to below 0.80. These scores are prerequisites and are never overwritten by this rule.
 
 All retained incident witnesses must agree. A truncated history, an extra record in a trace, competing active providers, cycles, a second direct action, a contradictory successful call, an observed return or a missing endpoint prevents attribution. Several clients can share one provider when each has exclusive supporting traces. No transitive chains are inferred. A provider outage may itself have a deeper cause. Inspect it independently.
+
+### Providers that do not propagate traces
+
+A separate rule can identify a probable cause without trace IDs. It is intentionally narrow. Both ends must be fully untraced. Do not discard incomplete trace IDs to enable this rule. A client must have exactly one configured upstream, and the provider must have no upstream of its own. Each client qualifies independently.
+
+1. A provider reports zero available replicas of its own fully qualified endpoint at least twice. Its service or host must exactly equal the resource name, with at least three lowercase DNS labels. The required and total replica counts must remain fixed. The measurements must span 30 to 180 seconds with gaps of at most 90 seconds. Another recognized measurement of the same resource outside this card in the snapshot blocks the diagnosis.
+2. The same client process reports the exact endpoint unavailable two to four times over at least 15 seconds. Each observation must have one distinct failed operation within five seconds. All observations and calls must fall strictly between the first and last zero readings. Hosts and sources must differ between the two systems.
+3. Each separate call must carry a unique lowercase UUIDv4 request_id, the same operation and the exact target. Operational evidence for these supporting calls must score at least 0.35 and below 0.65. A separate incident, another operation to that endpoint in the client's snapshot, an ACK, a retry of a request or evidence of recovery blocks the association. The client availability observations themselves must score from 0.65 to below 0.80. Provider measurements require 0.80 or higher.
+4. The card counts matched failed calls. It links the measurements, endpoint failures and supporting calls for manual inspection. No general network outage or additional affected client is inferred.
+
+Example inputs from the provider and the client, respectively, are shown below. A single set of three lines cannot establish a cause. The second attempt must use a different request identifier.
+
+```text
+{"resource":"inventory.prod.internal","available_replicas":0,"required_replicas":1,"total_replicas":3}
+Endpoint inventory.prod.internal is unavailable
+{"operation":"reserve","target":"inventory.prod.internal","request_id":"c5679dbb-ef93-46ed-98b3-b3b5ec8bbdfa","outcome":"failed"}
+```
 
 ## Read path and verification
 

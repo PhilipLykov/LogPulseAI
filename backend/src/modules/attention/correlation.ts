@@ -37,14 +37,15 @@ export function projectGroups(incidents:CauseIncident[],rows:MirrorRow[],edges:E
     const members=new Map<string,Owner>();
     for(const id of [p.root,...p.children]){
       const i=byId.get(id);
-      if(!i || i.parent_id || linked.has(id) || i.state!=='open' ||
+      const support=p.support?.[id]??[];
+      if(!i || support.some(e=>owners.has(e)) || i.parent_id || linked.has(id) || i.state!=='open' ||
          !i.evidence.length || i.evidence.some(e=>owners.get(e)?.length!==1)) {
         members.clear();break;
       }
       const member:Owner=members.get(i.system_id)??{system_id:i.system_id,incident_ids:[],evidence:[],
         role:id===p.root?'cause':'affected'};
       member.incident_ids.push(i.id);
-      member.evidence.push(...i.evidence);
+      member.evidence.push(...i.evidence,...support);
       members.set(i.system_id,member);
     }
     if(members.size<2)continue;
@@ -130,7 +131,8 @@ export async function loadProjection(t:Knex,incidents:CauseIncident[],at:Date):P
       WHERE e.timestamp>=? AND e.timestamp<? AND
         (e.system_id=ANY(?::uuid[]) OR e.trace_id IS NOT NULL OR
          ((e.message LIKE '{%' OR e.message LIKE '- - {%') AND
-          (strpos(e.message,'"operation"')>0 OR strpos(e.message,'"action"')>0)) OR
+          (strpos(e.message,'"operation"')>0 OR strpos(e.message,'"action"')>0 OR
+           strpos(e.message,'"available_replicas"')>0)) OR
          e.message LIKE 'Gateway request failed %' OR e.message LIKE '- - Gateway request failed %' OR
          e.message LIKE '% HTTP/%')
       LIMIT ${limit+1}
