@@ -14,12 +14,14 @@ const row = (system_id,level,title) => ({
   updated_at:at, acknowledged_at:null,resolved_at:null,evidence:[randomUUID()],parent_id:null,
 });
 const root = row(A,'action','Writes blocked'), symptom = row(B,'review','Request failed');
+symptom.kind='availability';
+const failedCall=randomUUID();
 const source = randomUUID(), copy = randomUUID();
 const group = {
   id:randomUUID(), basis:'dependency',cause_system_id:A, observations:3,first_seen:before,last_seen:at,
   reason:'Two failed requests point to a configured upstream service.',
   systems:[
-    {system_id:B,incident_ids:[symptom.id],evidence:symptom.evidence,role:'affected'},
+    {system_id:B,incident_ids:[symptom.id],evidence:[...symptom.evidence,failedCall],role:'affected'},
     {system_id:A,incident_ids:[root.id],evidence:root.evidence,role:'cause'},
   ],
 };
@@ -94,6 +96,12 @@ const region = node => node.getByRole('region',{name:'Incidents',exact:true});
       const affected=board.getByRole('region',{name:'Affected · Report service'});
       assert.equal(await button(board,'Acknowledge incident').count(),2);
       assert.match(await affected.innerText(),/Request failed/);
+      for(const [label,ids] of [['failed calls',[failedCall]],['endpoint reports',symptom.evidence]]){
+        await button(affected,'Show '+label+' (1)').click();
+        await affected.getByText('matching evidence',{exact:true}).waitFor();
+        assert.deepEqual(state.reads.pop(),{ids,system_id:B});
+        await button(affected,'Hide '+label).click();
+      }
       await button(cause,/Show events/).click();
       await cause.getByText('matching evidence',{exact:true}).waitFor();
       assert.deepEqual(state.reads.pop(),{ids:root.evidence,system_id:A});
@@ -146,6 +154,9 @@ const region = node => node.getByRole('region',{name:'Incidents',exact:true});
     const [sym,core]=group.systems;
     for(const invalid of [
       {...group,cause_system_id:B},
+      {...group,systems:[{...sym,evidence:[failedCall]},core]},
+      {...group,systems:[sym,{...core,evidence:[...root.evidence,randomUUID()]}]},
+      {...group,systems:[{...sym,evidence:[...sym.evidence,randomUUID()]},core]},
       {...group,systems:[{...sym,incident_ids:[root.id]},core]},
       {...group,systems:[sym,{...core,system_id:randomUUID()}]},
       {...group,systems:[sym,{...core,evidence:sym.evidence}]},

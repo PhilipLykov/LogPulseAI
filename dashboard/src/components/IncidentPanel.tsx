@@ -38,7 +38,9 @@ function elapsed(item: Incident) {
     : minutes ? minutes + 'm' : Math.floor(span / 1000) + 's';
 }
 
-function Evidence({ row, sessionCurrent, onAuthError }: Pick<Props, 'sessionCurrent'|'onAuthError'> & { row: Pick<Incident,'system_id'|'evidence'> }) {
+type EvidenceKind = 'events' | 'failed calls' | 'endpoint reports';
+
+function Evidence({ row, sessionCurrent, onAuthError, kind = 'events' }: Pick<Props, 'sessionCurrent'|'onAuthError'> & { row: Pick<Incident,'system_id'|'evidence'>; kind?: EvidenceKind }) {
   const [data, setData] = useState<EventDetail[]>();
   const [failed, setFailed] = useState(false);
   const [pending, setPending] = useState(false);
@@ -71,7 +73,7 @@ function Evidence({ row, sessionCurrent, onAuthError }: Pick<Props, 'sessionCurr
   if (!ids.length || !sessionCurrent()) return null;
   if (!data) return <>
     <button type="button" className="btn btn-xs btn-outline" disabled={pending} onClick={load}>
-      {pending ? 'Loading events…' : 'Show events (' + ids.length + ')'}
+      {pending ? 'Loading ' + kind + '…' : 'Show ' + kind + ' (' + ids.length + ')'}
     </button>
     {failed && <span role="alert">Could not verify event evidence. Try again.</span>}
   </>;
@@ -82,7 +84,7 @@ function Evidence({ row, sessionCurrent, onAuthError }: Pick<Props, 'sessionCurr
       <pre>{e.message}</pre>
       <EventHistoryButton event={e}/>
     </div>)}
-    <button type="button" className="btn btn-xs btn-outline" onClick={() => setData(undefined)}>Hide events</button>
+    <button type="button" className="btn btn-xs btn-outline" onClick={() => setData(undefined)}>Hide {kind}</button>
   </div>;
 }
 
@@ -189,12 +191,12 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
     (current === 'history' ? 0 : Number('state' in a && a.state === 'acknowledged') -
       Number('state' in b && b.state === 'acknowledged')) || Date.parse(b.last_seen) - Date.parse(a.last_seen));
 
-  function evidence(row: Pick<Incident,'system_id'|'evidence'>, key: string) {
-    return canReadEvents && <Evidence key={key+'/'+row.evidence.join('/')} row={row}
+  function evidence(row: Pick<Incident,'system_id'|'evidence'>, key: string, kind?: EvidenceKind) {
+    return canReadEvents && <Evidence key={key+'/'+row.evidence.join('/')} row={row} kind={kind}
       sessionCurrent={sessionCurrent} onAuthError={onAuthError} />;
   }
 
-  function details(row: Incident, inGroup = false) {
+  function details(row: Incident, inGroup = false, kind?: EvidenceKind) {
     const system = names.get(row.system_id);
     return <div className="attention-detail">
       <p>{row.detail}</p>
@@ -211,7 +213,7 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
           <button type="button" className="btn btn-sm btn-outline" disabled={!!pending||blocked}
             onClick={()=>void ack(row,true)}>{pending === row.id ? 'Closing…' : 'Close incident'}</button>}
         {system && !inGroup && <button type="button" className="btn btn-sm btn-outline" onClick={() => onOpen(system)}>Open system</button>}
-        {evidence(row, row.id + '/' + row.updated_at)}
+        {evidence(row, row.id + '/' + row.updated_at, kind)}
       </div>
     </div>;
   }
@@ -245,18 +247,19 @@ export function IncidentPanel({ systems, refreshed, onOpen, canAcknowledge, canR
           const members = member.incident_ids.map(id => byId.get(id)!);
           const included = new Set(members.flatMap(row => row.evidence));
           const extra = member.evidence.filter(id => !included.has(id));
+          const calls = member.role === 'affected' && extra.length > 0;
           const role = member.role==='cause' ? 'Probable cause' : member.role==='affected' ? 'Affected' : 'Observer';
           return <section key={system.id} className="attention-member" aria-label={role+' · '+system.name}>
             <div className="attention-tools">
               <strong><small>{role}</small>{system.name}</strong>
               <button type="button" className="btn btn-sm btn-outline" onClick={() => onOpen(system)}>Open system</button>
-              {extra.length > 0 && evidence({system_id:system.id, evidence:extra}, system.id)}
+              {extra.length > 0 && evidence({system_id:system.id, evidence:extra}, system.id, calls ? 'failed calls' : 'events')}
             </div>
             {members.map(row => <div key={row.id} data-level={row.level}>
               <p className="attention-signal">{row.title}{row.resource && ' · ' + row.resource}
                 <span>{labels[row.level]}</span>
               </p>
-              {details(row,true)}
+              {details(row,true,calls ? 'endpoint reports' : 'events')}
             </div>)}
           </section>;
         })}

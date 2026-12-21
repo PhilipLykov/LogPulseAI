@@ -48,17 +48,31 @@ export function incidentGroups(
         if (!validId(id) || witnesses.has(id)) return fallback;
         witnesses.add(id);
       }
+      const covered = new Set<string>();
       for (const id of member.incident_ids) {
         const row = byId.get(id);
         if (!validId(id) || claimed.has(id) || !row || row.system_id !== member.system_id ||
             row.level === 'history' || row.state !== 'open') return fallback;
         if (row.level !== (member.role==='cause'?'action':'review')) return fallback;
+        if (group.basis === 'dependency') {
+          if (!row.evidence.length) return fallback;
+          for (const ref of row.evidence) {
+            if (!member.evidence.includes(ref) || covered.has(ref)) return fallback;
+            covered.add(ref);
+          }
+        }
         claimed.add(id);
         if (row.level === 'action') level = 'action';
         if (member.role === 'cause' && row.level === 'action') {
           if (cause) return fallback;
           cause = row;
         }
+      }
+      // Only an endpoint report may be supported by additional failed calls.
+      if (group.basis === 'dependency' && member.evidence.length !== covered.size) {
+        if (member.role !== 'affected' || member.incident_ids.length !== 1 ||
+            byId.get(member.incident_ids[0])?.kind !== 'availability' ||
+            member.evidence.length !== 2 * covered.size) return fallback;
       }
     }
     if (group.basis === 'dependency' && !cause) return fallback;
