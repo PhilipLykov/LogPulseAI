@@ -1,5 +1,5 @@
-import { useEffect, useState, useCallback } from 'react';
-import { type LlmUsageRecord, type LlmUsageTotals, type LlmUsageResponse, fetchLlmUsage, fetchSystems, type MonitoredSystem } from '../api';
+import { useEffect, useState, useLayoutEffect } from 'react';
+import { type LlmUsageResponse, ApiResponseError, captureSession, fetchLlmUsage, fetchSystems, type MonitoredSystem } from '../api';
 
 interface LlmUsageViewProps {
   onAuthError: () => void;
@@ -49,59 +49,49 @@ function getDateFrom(range: DateRange): string | undefined {
   return new Date(now.getTime() - hours * 3600_000).toISOString();
 }
 
+type UsageQuery = { dateRange: DateRange; systemFilter: string };
+type UsageResult = { query: UsageQuery; data?: LlmUsageResponse; error?: string };
+
 export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
-  const [records, setRecords] = useState<LlmUsageRecord[]>([]);
-  const [totals, setTotals] = useState<LlmUsageTotals | null>(null);
-  const [model, setModel] = useState('');
-  const [pricing, setPricing] = useState<{ input: number; output: number } | null>(null);
+  const [sessionCurrent] = useState(() => captureSession());
   const [systems, setSystems] = useState<MonitoredSystem[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState('');
-  const [dateRange, setDateRange] = useState<DateRange>('7d');
-  const [systemFilter, setSystemFilter] = useState('');
+  const [query, setQuery] = useState<UsageQuery>({ dateRange: '7d', systemFilter: '' });
+  const [result, setResult] = useState<UsageResult>();
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    setError('');
-    try {
-      const opts: { from?: string; system_id?: string } = {};
-      const from = getDateFrom(dateRange);
-      if (from) opts.from = from;
-      if (systemFilter) opts.system_id = systemFilter;
-
-      const data: LlmUsageResponse = await fetchLlmUsage(opts);
-      setRecords(data.records);
-      setTotals(data.totals);
-      setModel(data.current_model);
-      setPricing(data.pricing);
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.includes('Authentication') || msg.includes('401')) {
-        onAuthError();
-        return;
-      }
-      setError(msg);
-    } finally {
-      setLoading(false);
-    }
-  }, [dateRange, systemFilter, onAuthError]);
-
-  // Load systems list for filter dropdown
-  useEffect(() => {
-    fetchSystems()
-      .then(setSystems)
-      .catch(() => { /* swallow — filter just won't be populated */ });
-  }, []);
+  // A refresh or a return to the same filters still starts a distinct request.
+  // Invalidate stale callbacks on commit, including a late authentication error.
+  useLayoutEffect(() => {
+    if (!sessionCurrent()) return;
+    let active = true;
+    const from = getDateFrom(query.dateRange);
+    fetchLlmUsage({ from, system_id: query.systemFilter || undefined }).then(data => {
+      if (!active || !sessionCurrent()) return;
+      if (!Array.isArray(data?.records) || !data.totals) throw new Error('Incomplete usage report.');
+      setResult({ query, data });
+    }).catch((err: unknown) => {
+      if (!active || !sessionCurrent()) return;
+      if (err instanceof ApiResponseError && err.status === 401) return onAuthError();
+      setResult({ query, error: 'Could not load AI usage. Refresh to try again.' });
+    });
+    return () => { active = false; };
+  }, [query, onAuthError, sessionCurrent]);
 
   useEffect(() => {
-    loadData();
-  }, [loadData]);
+    if (!sessionCurrent()) return;
+    let active = true;
+    fetchSystems().then(rows => {
+      if (active && sessionCurrent() && Array.isArray(rows)) setSystems(rows);
+    }).catch(() => { /* AI usage permission is independent of system list access. */ });
+    return () => { active = false; };
+  }, [sessionCurrent]);
 
-  const totalInput = Number(totals?.total_input ?? 0);
-  const totalOutput = Number(totals?.total_output ?? 0);
-  const totalRequests = Number(totals?.total_requests ?? 0);
+  if (!sessionCurrent()) return <p role="alert">Session changed. Reload to view usage.</p>;
+  const current = result?.query === query ? result : undefined;
+  const { dateRange, systemFilter } = query;
+  const { data, error } = current ?? {};
+  const loading = !current;
+  const { records = [], totals, current_model: model, pricing } = data ?? {};
   const totalRuns = Number(totals?.total_runs ?? records.length);
-  const totalCost = totals?.total_cost ?? null;
 
   return (
     <div className="usage-view">
@@ -123,7 +113,7 @@ export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
           <select
             className="usage-filter-select"
             value={dateRange}
-            onChange={(e) => setDateRange(e.target.value as DateRange)}
+            onChange={(e) => setQuery({ ...query, dateRange: e.target.value as DateRange })}
             aria-label="Time range filter"
           >
             <option value="24h">Last 24 hours</option>
@@ -134,7 +124,7 @@ export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
           <select
             className="usage-filter-select"
             value={systemFilter}
-            onChange={(e) => setSystemFilter(e.target.value)}
+            onChange={(e) => setQuery({ ...query, systemFilter: e.target.value })}
             aria-label="System filter"
           >
             <option value="">All systems</option>
@@ -144,7 +134,7 @@ export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
           </select>
           <button
             className="btn btn-sm btn-outline"
-            onClick={loadData}
+            onClick={() => setQuery({ ...query })}
             disabled={loading}
             aria-label="Refresh usage data"
           >
@@ -156,52 +146,53 @@ export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
       {error && <div className="error-msg" role="alert">{error}</div>}
 
       {/* Summary cards */}
-      <div className="usage-summary">
+      {totals && <div className="usage-summary">
         <div className="usage-summary-card">
           <div className="usage-summary-label">Total Requests</div>
-          <div className="usage-summary-value">{totalRequests.toLocaleString()}</div>
+          <div className="usage-summary-value">{totals.total_requests?.toLocaleString() ?? '—'}</div>
         </div>
         <div className="usage-summary-card">
           <div className="usage-summary-label">Tokens In</div>
-          <div className="usage-summary-value">{formatTokens(totalInput)}</div>
+          <div className="usage-summary-value">{formatTokens(totals.total_input)}</div>
         </div>
         <div className="usage-summary-card">
           <div className="usage-summary-label">Tokens Out</div>
-          <div className="usage-summary-value">{formatTokens(totalOutput)}</div>
+          <div className="usage-summary-value">{formatTokens(totals.total_output)}</div>
         </div>
         <div className="usage-summary-card usage-summary-cost">
           <div className="usage-summary-label">Estimated Cost</div>
-          <div className="usage-summary-value">{formatCost(totalCost)}</div>
+          <div className="usage-summary-value">{formatCost(totals.total_cost)}</div>
           <div className="usage-summary-label">
             All {totalRuns.toLocaleString()} run{totalRuns !== 1 ? 's' : ''} in this period
           </div>
         </div>
-      </div>
+      </div>}
 
       {/* Records table */}
-      {loading && records.length === 0 ? (
+      {loading ? (
         <div className="loading" aria-live="polite">
           <div className="spinner" />
           Loading usage data...
         </div>
-      ) : records.length === 0 ? (
+      ) : error ? null : records.length === 0 ? (
         <div className="usage-empty">
-          <h3>No AI usage recorded yet</h3>
-          <p>
-            Usage data will appear here once the AI scoring pipeline has processed events.
-            Make sure <code>OPENAI_API_KEY</code> is configured in your backend environment.
-          </p>
+          <h3>No AI usage for these filters</h3>
+          <p>Choose another period or system to see other requests.</p>
         </div>
       ) : (
         <div className="table-responsive">
-          <table className="usage-table" aria-label="LLM API usage log">
+          <p id="usage-events-note">
+            Source events count the original events represented in a scoring request or the eligible events in a summary window.
+            {' '}Local cache hits are excluded from scoring requests. Retries can count the same event again.
+          </p>
+          <table className="usage-table" aria-label="LLM API usage log" aria-describedby="usage-events-note">
             <thead>
               <tr>
                 <th>Timestamp</th>
                 <th>Type</th>
                 <th>System</th>
                 <th>Model</th>
-                <th className="col-num">Events</th>
+                <th className="col-num">Source events</th>
                 <th className="col-num">Tokens In</th>
                 <th className="col-num">Tokens Out</th>
                 <th className="col-num">Requests</th>
@@ -219,7 +210,7 @@ export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
                   </td>
                   <td className="usage-system">{r.system_name ?? '—'}</td>
                   <td className="usage-model">{r.model}</td>
-                  <td className="col-num">{r.event_count}</td>
+                  <td className="col-num">{r.run_type === 'per_event' || r.run_type === 'meta' ? r.event_count : '—'}</td>
                   <td className="col-num">{Number(r.token_input || 0).toLocaleString()}</td>
                   <td className="col-num">{Number(r.token_output || 0).toLocaleString()}</td>
                   <td className="col-num">{r.request_count}</td>
