@@ -451,7 +451,15 @@ export interface DashboardSystem {
   /** Active event maxima became available after an empty scheduled report. */
   event_only?: boolean;
   peak_scores: Record<string, SystemScoreInfo & { window_id: string; from: string; to: string }>;
-  /** Active findings summary — present when the system has open (unhandled) findings. */
+  /** Open findings by evidence state, plus recovered findings in closed history. */
+  finding_states?: {
+    active: number;
+    unconfirmed: number;
+    archived: number;
+    recovered: number;
+    active_high: number;
+  };
+  /** Operator backlog including findings with no recent evidence. */
   active_findings?: ActiveFindingsCounts;
   updated_at: string;
 }
@@ -525,7 +533,15 @@ export interface ResolutionEvidence {
   corroborating_event_ids?: string[];
 }
 
+export type FindingState = 'active' | 'unconfirmed' | 'archived' | 'recovered';
 export interface Finding {
+  lifecycle?: {
+    state: FindingState;
+    reason: string;
+    observed_at: string | null;
+    checked_at: string | null;
+    event_ids: string[];
+  };
   opened_window_id?: string | null;
   opened_window_end?: string | null;
   id: string;

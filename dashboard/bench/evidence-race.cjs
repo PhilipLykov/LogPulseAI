@@ -104,7 +104,7 @@ const fixture = require('./fixture.cjs');
     assert.deepEqual(await messages(), ['Changed references']);
 
     const oldTab = await open('B');
-    await page.locator('.findings-tab').filter({ hasText: 'Resolved' }).click();
+    await page.locator('.findings-tab').filter({ hasText: 'Closed' }).click();
     await answer(oldTab, 'Hidden B');
     await page.locator('.findings-tab').filter({ hasText: 'Open' }).click();
     await button('B', /Show Events/).waitFor();

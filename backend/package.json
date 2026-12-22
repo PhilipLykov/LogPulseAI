@@ -1,6 +1,6 @@
 {
   "name": "logpulse-ai-backend",
-  "version": "0.11.1-beta",
+  "version": "0.11.2-beta",
   "description": "AI Log Audit and Analysis Solution - Backend",
   "private": true,
   "type": "module",

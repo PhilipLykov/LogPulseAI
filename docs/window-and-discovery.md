@@ -4,7 +4,7 @@
 
 The six scores describe one analysis window. Read the window end time and its status first. A completed window can have six zero scores. If the last window ended at least an hour ago, the card shows its age. Pending, missing and provisional scores require separate handling. The period peak can refer to a different window and criterion.
 
-**Open findings · All time** is a review list. It counts findings with status `open` for that system, including findings from older windows. The high or critical subtotal covers that same list. **New in latest window** counts only still-open findings first recorded in the displayed window. An older finding can recur without being new. Follow the count to **AI findings** to inspect the original window where available. Use **Incidents → Needs action** to investigate the current operational priorities.
+The [evidence states](finding-lifecycle.md) appear on the card. **Open** is the all-time review list. It counts findings with status `open` for that system, including findings from older windows. The high or critical subtotal covers that same list. **New in latest window** counts only still-open findings first recorded in the displayed window. An older finding can recur without being new. Follow the count to **AI findings** to inspect the original window where available. Use **Incidents → Needs action** to investigate the current operational priorities.
 
 For example, a system can have twelve open findings, zero new findings and six measured zeros. Check the time of the last observation for each finding. A quiet window alone establishes neither recovery nor ongoing failure. Keep historical findings available for review. Never raise a criterion solely to match a backlog count.
 

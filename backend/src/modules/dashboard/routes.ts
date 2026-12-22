@@ -1,3 +1,4 @@
+import { lifecycle } from '../pipeline/findingLifecycle.js';
 import type { FastifyInstance } from 'fastify';
 import type { Knex } from 'knex';
 import { getDb } from '../../db/index.js';
@@ -110,17 +111,31 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         .leftJoin(latestReports.as('recent'), function () {
           this.on('recent.id','=','f.meta_result_id').andOn('recent.system_id','=','f.system_id');
         })
-        .where('f.status','open')
-        .groupBy('f.system_id','f.severity')
-        .select('f.system_id','f.severity',db.raw('count(*)::int as cnt, count(recent.id)::int as opened'));
+        .whereIn('f.status',['open','resolved'])
+        .select('f.system_id','f.severity','f.status','recent.id as opened',
+          db.raw(`to_jsonb(f)->'observation' AS observation,
+            to_jsonb(f)->>'resolved_at' AS resolved_at,to_jsonb(f)->>'resolved_by_meta_id' AS resolved_by_meta_id,
+            to_jsonb(f)->'resolution_evidence' AS resolution_evidence`));
       const findingMap = new Map<string, Record<string, number>>();
+      const counts=()=>({active:0,unconfirmed:0,archived:0,recovered:0,active_high:0});
+      const stateMap=new Map<string,ReturnType<typeof counts>>();
+      const now=Date.now();
       for (const row of findingCountRows) {
+        const state=stateMap.get(row.system_id)??counts();
+        const view=lifecycle(row,now);
+        stateMap.set(row.system_id,state);
+        if (row.status==='resolved') {
+          if (view.state==='recovered') state.recovered++;
+          continue;
+        }
+        state[view.state]++;
         const entry = findingMap.get(row.system_id) ??
           { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0, opened_in_window: 0 };
         const sev = String(row.severity).toLowerCase();
-        if (['critical','high','medium','low','info'].includes(sev)) entry[sev] += row.cnt;
-        entry.total += row.cnt;
-        entry.opened_in_window += row.opened;
+        if (view.state==='active' && (sev==='critical'||sev==='high')) state.active_high++;
+        if (['critical','high','medium','low','info'].includes(sev)) entry[sev]++;
+        entry.total++;
+        if (row.opened) entry.opened_in_window++;
         findingMap.set(row.system_id,entry);
       }
 
@@ -145,6 +160,7 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
           peak_scores: latestWindow?.peak_scores ?? {},
           ...(latestWindow?.event_only ? {event_only:true} : {}),
           score_status: latestWindow?.score_status ?? 'no_data',
+          finding_states: stateMap.get(system.id)??counts(),
           active_findings: findingMap.has(system.id) ? findingMap.get(system.id) : undefined,
           updated_at: system.updated_at,
         };
@@ -344,6 +360,7 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
       }
 
       const rows = await query.select('f.*','w.id as opened_window_id','w.to_ts as opened_window_end');
+      const readAt=Date.now();
       const parsedRows = rows.map((row: any) => {
         const parseJson = (val: unknown) => {
           if (typeof val !== 'string') return val;
@@ -351,6 +368,8 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         };
         return {
           ...row,
+          observation: undefined,
+          lifecycle: lifecycle(row,readAt),
           key_event_ids: row.key_event_ids ? parseJson(row.key_event_ids) : null,
           mitre_techniques: row.mitre_techniques ? parseJson(row.mitre_techniques) : null,
         };
@@ -401,6 +420,8 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
       };
       return reply.send({
         ...updated,
+        observation: undefined,
+        lifecycle: lifecycle(updated),
         key_event_ids: updated.key_event_ids ? parseJson(updated.key_event_ids) : null,
         mitre_techniques: updated.mitre_techniques ? parseJson(updated.mitre_techniques) : null,
       });
@@ -448,6 +469,8 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
       };
       return reply.send({
         ...updated,
+        observation: undefined,
+        lifecycle: lifecycle(updated),
         key_event_ids: updated.key_event_ids ? parseJson(updated.key_event_ids) : null,
         mitre_techniques: updated.mitre_techniques ? parseJson(updated.mitre_techniques) : null,
       });

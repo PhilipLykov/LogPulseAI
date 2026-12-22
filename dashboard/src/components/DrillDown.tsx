@@ -12,6 +12,7 @@ import {
   type GroupEventDetail,
   type GroupedEventScoreRecord,
   type Finding,
+  type FindingState,
   type ResolutionEvidence,
   fetchResolutionWindows,
   CRITERIA,
@@ -212,8 +213,14 @@ async function pairedResolutionEvent(
   return rows.find(row => row.id === selected);
 }
 
+const stateLabels: Record<FindingState, string> = {
+  active: 'Active', unconfirmed: 'Unconfirmed', archived: 'Archived', recovered: 'Recovered',
+};
+const stateOrder: FindingState[] = ['active','unconfirmed','archived','recovered'];
+type EvidenceFilter = FindingState | 'all';
+
 function proofIdentity(f: Finding) {
-  return JSON.stringify([f.id, f.system_id, f.status, f.resolved_by_meta_id, f.resolved_at, f.key_event_ids, f.resolution_evidence]);
+  return JSON.stringify([f.id, f.system_id, f.status, f.resolved_by_meta_id, f.resolved_at, f.key_event_ids, f.resolution_evidence, f.lifecycle?.state, f.lifecycle?.event_ids]);
 }
 
 // Mounted only for the selected finding. Its key changes when a refresh
@@ -402,8 +409,11 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
   const [findingNotice, setFindingNotice] = useState('');
   const findingsRead = useRef(0);
   const findingWrite = useRef(false);
-  const [findingsTab, setFindingsTab] = useState<Finding['status']>('open');
-  const selectedFindingsTab = useRef<Finding['status']>('open');
+  const [findingsTab, setFindingsTab] = useState<Finding['status']>(() =>
+    focusFindings && !system.active_findings?.total && system.finding_states?.recovered ? 'resolved' : 'open');
+  const selectedFindingsTab = useRef<Finding['status']>(findingsTab);
+  const [stateFilter,setStateFilter] = useState<EvidenceFilter>(() =>
+    focusFindings && system.finding_states?.active ? 'active' : 'all');
   const [ackingId, setAckingId] = useState<string | null>(null);
 
   // ── "Mark as Normal Behavior" modal state ───────────────
@@ -1078,6 +1088,7 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
     setFindingsLoading(true);
     setFindingProofShown(null);
     setFindingNotice('');
+    setStateFilter('all');
     selectedFindingsTab.current = tab;
     setFindingsTab(tab);
   };
@@ -1086,10 +1097,31 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
   const openFindings = findings.filter((f) => f.status === 'open');
   const ackedFindings = findings.filter((f) => f.status === 'acknowledged');
   const resolvedFindings = findings.filter((f) => f.status === 'resolved');
-  const displayedFindings =
+  const tabFindings =
     findingsTab === 'open' ? openFindings :
     findingsTab === 'acknowledged' ? ackedFindings :
     resolvedFindings;
+  const stateCounts: Record<FindingState,number> = {active:0,unconfirmed:0,archived:0,recovered:0};
+  for (const f of tabFindings) {
+    if (f.lifecycle && stateOrder.includes(f.lifecycle.state)) stateCounts[f.lifecycle.state]++;
+  }
+  const hasStates = stateOrder.some(state => stateCounts[state] > 0);
+  // Keep all available rows visible on older servers. Activity requires explicit evidence.
+  const selectedState = hasStates ? stateFilter : 'all';
+  const displayedFindings = tabFindings.filter(f => selectedState === 'all' || f.lifecycle?.state === selectedState);
+  if (hasStates && findingsTab === 'open' && selectedState === 'all') {
+    const order = (f:Finding) => f.lifecycle ? stateOrder.indexOf(f.lifecycle.state) : 1;
+    displayedFindings.sort((a,b) => order(a)-order(b));
+  }
+  const assessed = openFindings.some(f => f.lifecycle);
+  const activeRows = openFindings.filter(f => f.lifecycle?.state === 'active');
+  const chooseState = (state:EvidenceFilter) => {
+    if (findingWrite.current) return;
+    closeProof();
+    setFindingProofShown(null);
+    setFindingNotice('');
+    setStateFilter(state);
+  };
 
   const findingsPanelRef = useRef<HTMLDivElement>(null);
   const jumpPending = useRef(focusFindings);
@@ -1100,8 +1132,8 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
     findingsPanelRef.current.scrollIntoView({block:'start'});
   }, [findingsLoading]);
 
-  // Severity breakdown for the banner (only count OPEN findings — acked are handled)
-  const severityBreakdown = openFindings.reduce<Record<string, number>>((acc, f) => {
+  // Older servers only expose the backlog. Never present that severity mix as current.
+  const severityBreakdown = (assessed ? activeRows : openFindings).reduce<Record<string, number>>((acc, f) => {
     const sev = (f.severity ?? 'info').toLowerCase();
     acc[sev] = (acc[sev] ?? 0) + 1;
     return acc;
@@ -1235,19 +1267,21 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
       {!findingsLoading && !findingsError && openFindings.length > 0 && (
         <div
           className="active-issues-banner"
-          onClick={() => { selectFindingsTab('open'); findingsPanelRef.current?.focus(); }}
+          onClick={() => { selectFindingsTab('open'); chooseState('all'); findingsPanelRef.current?.focus(); }}
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
               selectFindingsTab('open');
+              chooseState('all');
               findingsPanelRef.current?.focus();
             }
           }}
           title="Click to scroll to findings"
         >
           <span className="active-issues-count">
+            {assessed && <strong>{activeRows.length} active · </strong>}
             {openFindings.length}{openFindings.length >= FINDINGS_LIMIT ? '+' : ''} open finding{openFindings.length !== 1 ? 's' : ''} · all time
             {ackedFindings.length > 0 && (
               <span className="active-issues-detail">
@@ -1256,6 +1290,7 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
             )}
           </span>
           <span className="active-issues-breakdown">
+            {assessed && activeRows.length > 0 && <span>Active only</span>}
             {(['critical', 'high', 'medium', 'low', 'info'] as const)
               .filter((sev) => severityBreakdown[sev])
               .map((sev) => (
@@ -1654,17 +1689,17 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
                 disabled={ackingId !== null || batchFindingAck}
                 onClick={() => selectFindingsTab('resolved')}
               >
-                Resolved{resolvedFindings.length > 0 && <span className="findings-tab-count">{resolvedFindings.length}</span>}
+                Closed{resolvedFindings.length > 0 && <span className="findings-tab-count">{resolvedFindings.length}</span>}
               </button>
             </div>
-            {!findingsError && findingsTab === 'open' && openFindings.length > 0 && hasPermission(currentUser ?? null, 'events:acknowledge') && (
+            {!findingsError && findingsTab === 'open' && displayedFindings.length > 0 && hasPermission(currentUser ?? null, 'events:acknowledge') && (
               <button
                 className="btn btn-xs btn-ack"
-                onClick={() => void changeFindings(openFindings, false, true)}
+                onClick={() => void changeFindings(displayedFindings, false, true)}
                 disabled={batchFindingAck || ackingId !== null || findingsLoading}
                 title="Acknowledge displayed open findings"
               >
-                {batchFindingAck ? '...' : openFindings.length >= FINDINGS_LIMIT ? 'Ack shown' : 'Ack All'}
+                {batchFindingAck ? '...' : selectedState !== 'all' || openFindings.length >= FINDINGS_LIMIT ? 'Ack shown' : 'Ack All'}
               </button>
             )}
             <button className="btn btn-xs btn-outline" disabled={ackingId !== null || batchFindingAck}
@@ -1673,11 +1708,27 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
             </button>
           </div>
 
-          <p className="assessment-note">Findings stay open across windows. The scores above cover the latest window only. A zero score does not confirm recovery.</p>
+          <p className="assessment-note">The scores above cover the latest window only. Silence, a zero score or an acknowledgement cannot confirm recovery.</p>
+          {!findingsError && hasStates && (
+            <div className="finding-state-filters" role="group" aria-label="Filter findings by evidence state">
+              {(['all',...stateOrder] as const).map(state => {
+                const count = state === 'all' ? tabFindings.length : stateCounts[state];
+                if (count === 0 && selectedState !== state && (findingsTab === 'resolved'
+                  ? state !== 'recovered' : state === 'recovered')) return null;
+                return <button key={state} type="button" className="btn btn-sm btn-outline"
+                  aria-pressed={selectedState === state}
+                  onClick={() => chooseState(state)}
+                  disabled={batchFindingAck || ackingId !== null}>
+                  {state === 'all' ? 'All' : stateLabels[state]} <span>{count}</span>
+                </button>;
+              })}
+            </div>
+          )}
+          {findingsTab === 'resolved' && hasStates && <p className="assessment-note">Closed records include past decisions. Only Recovered has verified recovery evidence.</p>}
           {findingsError && <div className="error-msg" role="alert">{findingsError}</div>}
           {findingNotice && <div role="status">{findingNotice}</div>}
-          {!findingsError && displayedFindings.length >= FINDINGS_LIMIT && (
-            <p className="assessment-note">Showing the latest {FINDINGS_LIMIT} findings in this tab. Older findings may exist.</p>
+          {!findingsError && tabFindings.length >= FINDINGS_LIMIT && (
+            <p className="assessment-note">Counts and filters use the latest {FINDINGS_LIMIT} findings in this tab. Older findings may exist.</p>
           )}
           {findingsLoading && (
             <div className="settings-loading"><div className="spinner" /> Loading findings…</div>
@@ -1685,9 +1736,9 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
 
           {!findingsError && displayedFindings.length === 0 && !findingsLoading && (
             <div className="findings-empty">
-              {findingsTab === 'open' && 'No open findings for this system.'}
-              {findingsTab === 'acknowledged' && 'No acknowledged findings.'}
-              {findingsTab === 'resolved' && 'No resolved findings yet.'}
+              {selectedState !== 'all' ? 'No matching findings. Choose All to clear the filter.' :
+                findingsTab === 'open' ? 'No open findings for this system.' :
+                  findingsTab === 'acknowledged' ? 'No acknowledged findings.' : 'No closed findings yet.'}
             </div>
           )}
 
@@ -1697,10 +1748,17 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
                 const occurrences = Number(f.occurrence_count) || 1;
                 // Robust check: PostgreSQL boolean may arrive as true, 't', or 1 over JSON
                 const hasDecay = f.original_severity && f.original_severity !== f.severity;
-                const showLastSeen = occurrences > 1 && f.last_seen_at;
+                const life = f.lifecycle;
+                const showLastSeen = !life && occurrences > 1 && f.last_seen_at;
+                const observed = Array.isArray(life?.event_ids) && f.status !== 'resolved'
+                  && hasPermission(currentUser ?? null,'events:view')
+                  ? [...new Set(life.event_ids.filter(id => typeof id === 'string' && id && !f.key_event_ids?.includes(id)))].slice(0,20)
+                  : [];
+                const observationKey = 'observation-' + f.id;
                 return (
-                  <div key={f.id} className={`finding-card finding-status-${f.status}`}>
+                  <div key={f.id} className={`finding-card finding-status-${f.status}`} data-state={life?.state}>
                     <div className="finding-card-top">
+                      {life && <strong className="finding-state">{stateLabels[life.state]}</strong>}
                       <span className={`finding-severity finding-severity-${f.severity}`}>
                         {hasDecay && (
                           <span className="finding-severity-decay" title={`Originally ${f.original_severity}, decayed due to ${occurrences} occurrences`}>
@@ -1738,6 +1796,14 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
                       </span>
                     </div>
                     <p className="finding-text">{f.text}</p>
+                    {life && (
+                      <div className="finding-observation">
+                        <p>{life.reason}</p>
+                        {life.state === 'archived' && <strong>Archived without confirmed recovery.</strong>}
+                        {life.observed_at && <span>Observed {safeDate(life.observed_at)}</span>}
+                        {life.checked_at && <span>Checked {safeDate(life.checked_at)}</span>}
+                      </div>
+                    )}
                     {Array.isArray(f.mitre_techniques) && f.mitre_techniques.length > 0 && (
                       <div className="finding-mitre">
                         <span className="finding-mitre-label">MITRE:</span>
@@ -1754,7 +1820,7 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
                       </div>
                     )}
                     {/* Resolution evidence for resolved findings — with clickable event links */}
-                    {f.status === 'resolved' && f.resolution_evidence && (() => {
+                    {f.status === 'resolved' && (!life || life.state === 'recovered') && f.resolution_evidence && (() => {
                       let evidence: ResolutionEvidence;
                       try {
                         evidence = typeof f.resolution_evidence === 'string'
@@ -1824,10 +1890,17 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
                       )}
                       {f.status === 'resolved' && f.resolved_at && (
                         <span className="finding-resolved-info">
-                          Resolved by AI {safeDate(f.resolved_at)}
+                          Closed {safeDate(f.resolved_at)}
                         </span>
                       )}
-                      {/* Show Events button — available on all finding statuses when key_event_ids exist */}
+                      {observed.length > 0 && (
+                        <button type="button" className="btn btn-xs btn-outline"
+                          aria-expanded={findingProofShown === observationKey}
+                          onClick={() => setFindingProofShown(prev => prev === observationKey ? null : observationKey)}>
+                          {findingProofShown === observationKey ? 'Hide observation' : 'View observation'}
+                        </button>
+                      )}
+                      {/* Original evidence stays separately accessible. */}
                       {f.system_id === system.id && Array.isArray(f.key_event_ids) && f.key_event_ids.length > 0 && (
                         <button
                           className={`btn btn-xs btn-outline${findingProofShown === f.id ? ' btn-active' : ''}`}
@@ -1839,6 +1912,10 @@ function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError
                         </button>
                       )}
                     </div>
+                    {findingProofShown === observationKey && observed.length > 0 && (
+                      <FindingEvidence key={JSON.stringify([f.id,observed])}
+                        systemId={system.id} ids={observed} onAuthError={onAuthError} />
+                    )}
                     {/* Proof events panel — scoped to this finding only */}
                     {findingProofShown === f.id && f.system_id === system.id && Array.isArray(f.key_event_ids) && f.key_event_ids.length ? (
                       <FindingEvidence key={JSON.stringify([f.meta_result_id, f.key_event_ids])}

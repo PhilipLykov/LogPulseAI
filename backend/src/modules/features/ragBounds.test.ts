@@ -137,8 +137,11 @@ test('Ask AI evidence boundaries and empty results', async t => {
     const {userContent} = await buildRagContext(db,'rare operator signal',{systemId,from:'2025-02-01'});
     const result = JSON.parse(userContent.split('\n').find(l=>l.startsWith('{"system"'))!);
     assert.equal(result.text,'rare operator signal');
-    assert.equal(result.status,'resolved');
-    assert.equal(result.resolution,'confirmed restoration');
+    // Preserve the old record for search. Unsupported prose is not evidence.
+    assert.equal(result.status,'closed_without_verified_recovery');
+    assert.equal(result.evidence_state,'unconfirmed');
+    assert.equal(result.resolution,undefined);
+    assert.ok(!userContent.includes('confirmed restoration'));
     assert.ok(userContent.length < 33_000);
   });
 

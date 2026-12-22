@@ -185,3 +185,9 @@ The owner requested that mistakes from the review become project rules. Follow t
 - Validate the latest window, newly opened findings, the all-time open list and actionable incidents independently. Include a quiet window after an older failure, missing evidence, a low nonzero score, a delayed observation and an unrelated service with a similar warning. Keep original evidence reachable.
 - Treat a discovered system as a sender with many services. Test changed PIDs, two hosts behind a relay, a repeated hostname, missing fields, old pending records and explicit manual selectors. A service name alone cannot identify a system.
 - Check [discovery and history navigation](docs/window-and-discovery.md) in an authenticated fixture with long real-world lists, different roles, keyboard focus and multiple viewport widths. Verify the build actually served by the deployment address.
+
+## Finding state and operator review
+
+- [Finding evidence](docs/finding-lifecycle.md) is independent from review status. Silence, an empty window, stale data, a capacity eviction, a model assertion, a process start and an acknowledgement cannot establish recovery.
+- Verify event time, sender, service, resource and operation. Check contradictory arrivals across window boundaries. Keep the original citations, and verify retained repeats after exclusions or acknowledgements.
+- Compare an isolated read-only preview with the actual run. Check all open findings, including records outside the model context and dashboard limits. Test mixed producer data, a delayed report, a missing source and a subsequent failure.

@@ -35,6 +35,12 @@ Configurable PII masking with 11 built-in categories, custom regex patterns, fie
 
 ---
 
+## New in 0.11.2-beta
+
+[Finding evidence](docs/finding-lifecycle.md) distinguishes Active, Unconfirmed,
+Recovered and Archived. Select a system's findings to review the evidence and time.
+A quiet window cannot prove recovery. Acknowledgement remains an independent decision.
+
 ## New in 0.11.1-beta
 
 Compare the latest window with [open findings across all windows](docs/window-and-discovery.md).

@@ -1,3 +1,4 @@
+import {version as dashboardVersion} from '../package.json';
 import { DashboardUpdate } from './components/DashboardUpdate';
 import { useEffect, useState, useCallback, useRef } from 'react';
 import {
@@ -230,7 +231,7 @@ function Dashboard({ session, handleLogout }: {
         <div className="header-left">
           <h1>
             <span>Log</span>Pulse AI
-            <span className="version-tag">v0.11.1-beta</span>
+            <span className="version-tag">v{dashboardVersion}</span>
           </h1>
           <nav className="header-nav" role="tablist" aria-label="Main navigation">
             <button

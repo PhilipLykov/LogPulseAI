@@ -1105,7 +1105,30 @@ details.score-peaks { display: block; }
 }
 .finding-card.finding-status-open { border-left-color: var(--primary); }
 .finding-card.finding-status-acknowledged { border-left-color: var(--text-muted); opacity: 0.75; }
-.finding-card.finding-status-resolved { border-left-color: var(--green); opacity: 0.6; }
+.finding-card.finding-status-resolved { border-left-color: var(--text-muted); }
+.finding-card[data-state] { opacity: 1; border-left-color: var(--finding-color); overflow-wrap: anywhere; }
+.finding-card[data-state="active"] { --finding-color: #fba57a; }
+.finding-card[data-state="unconfirmed"] { --finding-color: #c4caff; }
+.finding-card[data-state="archived"] { --finding-color: var(--text-muted); }
+.finding-card[data-state="recovered"] { --finding-color: var(--green); }
+.finding-state { color: var(--finding-color); font-size: .85rem; }
+.finding-observation { display: flex; flex-wrap: wrap; gap: 4px 14px; color: var(--text-muted); margin-bottom: 12px; line-height: 1.5; font-size: .8rem; }
+.finding-observation p { flex-basis: 100%; margin: 0; }
+.finding-observation strong { color: var(--text); font-weight: 500; }
+.finding-state-filters { display: flex; flex-wrap: wrap; gap: 6px; margin: 12px 0; }
+.finding-state-filters button { gap: 7px; display: inline-flex; align-items: baseline; }
+.finding-state-filters button[aria-pressed="true"] { background: rgba(129,140,248,.15); color: #c4caff; border-color: var(--accent); }
+.finding-state-filters span { font-variant-numeric: tabular-nums; font-weight: 600; }
+.card-findings-count strong.findings-priority { color: var(--orange); }
+.findings-panel .finding-time { white-space: normal; overflow-wrap: anywhere; }
+.findings-tabs, .finding-card-actions, .finding-proof-event { flex-wrap: wrap; }
+@media (max-width: 640px) {
+  .findings-panel { padding: 12px; }
+  .findings-tabs { flex-basis: 100%; }
+  .findings-panel .btn, .findings-tab { min-height: 36px; }
+  .findings-panel .finding-time { margin-left: 0; flex-basis: 100%; }
+  .finding-card { padding: 12px; }
+}
 
 .finding-card-top {
   display: flex;

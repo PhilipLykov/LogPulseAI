@@ -1,3 +1,4 @@
+import { startFindingReview } from './findingReview.js';
 import type { Knex } from 'knex';
 import { startRuleAudit } from '../normalBehavior/ruleAudit.js';
 import { startTopologyHistory } from '../attention/topologyHistory.js';
@@ -437,6 +438,7 @@ export function startPipelineScheduler(
   const stopVectors = startVectorWorker(db);
   const stopHistory = startTopologyHistory(db);
   const stopAudit = startRuleAudit(db);
+  const stopFindingReview=startFindingReview(db);
 
   async function tick() {
     idleTimer = null;
@@ -577,6 +579,7 @@ export function startPipelineScheduler(
       if (midpointTimer) clearTimeout(midpointTimer);
       stopHistory();
       stopAudit();
+      stopFindingReview();
       stopVectors();
       clearInterval(deliveryTimer);
       if (currentTimer) clearTimeout(currentTimer);

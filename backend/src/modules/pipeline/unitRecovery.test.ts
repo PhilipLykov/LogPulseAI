@@ -494,6 +494,7 @@ test('scheduled recurrence closes on two verified systemd cycles with a matching
       const once=await run("DELETE FROM events WHERE id IN ('e4','e5','e6'); UPDATE findings SET text='jobs@night.service failed to start.'");
       assert.equal(once.status,'resolved');
       assert.deepEqual(JSON.parse(once.resolution_evidence),{
+        verifier:'sender-operation-v1',
         text:'systemd reported a completed run of the same task.',event_ids:['e2'],
       });
       assert.equal((await run("DELETE FROM events WHERE id IN ('e4','e5','e6'); UPDATE findings SET text='jobs@night.service failed to start.',occurrence_count=3")).status,'open');
@@ -700,6 +701,7 @@ test('scheduled recurrence closes on two verified systemd cycles with a matching
         last_seen_at=(SELECT to_ts FROM windows WHERE id='2')-interval '1 microsecond'`);
       assert.equal(earlier.status,'resolved');
       assert.deepEqual(JSON.parse(earlier.resolution_evidence),{
+        verifier:'sender-operation-v1',
         text:'systemd reported two completed runs of the same task.',event_ids:['e2'],corroborating_event_ids:['e5'],
       });
     }

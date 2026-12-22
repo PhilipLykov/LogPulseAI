@@ -172,7 +172,7 @@ const tick=p=>p.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requ
       await inspectFindings(p,count);
       assert.equal(await p.getByText('Old open incident',{exact:true}).count(),1);
       assert.equal(await p.getByRole('button',{name:/Show Events/}).count(),1);
-      await p.locator('.findings-tab').filter({hasText:'Resolved'}).click();
+      await p.locator('.findings-tab').filter({hasText:'Closed'}).click();
       await p.getByText('Resolved case 1',{exact:true}).waitFor();
       await p.locator('.findings-tab').filter({hasText:'Open'}).click();
       await p.getByText('Old open incident',{exact:true}).waitFor();

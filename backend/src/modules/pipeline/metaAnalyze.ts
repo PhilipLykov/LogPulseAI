@@ -1,3 +1,4 @@
+import { lifecycle } from './findingLifecycle.js';
 import type { FindingCandidate } from './findingDedup.js';
 import { prepareMetaStep } from './incrementalMeta.js';
 import { excludesFromAnalysis } from './normalBehavior.js';
@@ -168,6 +169,7 @@ interface ExtendedOpenFinding {
   mitre_techniques?: string[];
   status?: string; created_at?: string; last_seen_at?: string;
   occurrence_count?: number; reopen_count?: number; is_flapping?: boolean;
+  evidence_state?: string; observed_at?:string|null;
   _dbId: string; _fingerprint?: string; _occurrence_count: number; _consecutive_misses: number;
 }
 
@@ -953,6 +955,8 @@ export async function metaAnalyzeWindow(
         // Contradictory new claims cannot refresh the failure or silently
         // turn into permission for a model or two-run automatic resolution.
         if (!unit || unitConflicts.has(unit)) continue;
+        // Starting a process does not establish service readiness.
+        if (service && proofs.some(p=>!/(?:^| )Finished /.test(p.message))) continue;
         const owner = await trx('findings as f').join('meta_results as m','m.id','f.meta_result_id')
           .join('windows as w','w.id','m.window_id')
           .where({ 'f.id': open._dbId, 'f.system_id': system.id, 'w.system_id': system.id })
@@ -1042,6 +1046,19 @@ export async function metaAnalyzeWindow(
           corroboration = verifyCompletionRows(entry.verifyUnit,proofs[0],failureRows,rows);
           if (!corroboration) continue;
         }
+        // An older report can finish after new observations have arrived.
+        // Check later rows through publication. Abstain on an oversized tail.
+        const publication=Date.now();
+        if (!Number.isFinite(Date.parse(window.to_ts)) || Date.parse(window.to_ts)>publication) continue;
+        const later=await trx('events as e').where({'e.system_id':system.id,'e.host':current[0].host,
+            'e.source_ip':current[0].source_ip,'e.log_source_id':current[0].log_source_id})
+          .where('timestamp','>=',window.to_ts).where('timestamp','<=',new Date(publication))
+          .whereRaw('strpos(e.message, ?) > 0',[unit])
+          .select('e.program','e.message','e.severity').limit(65).forShare();
+        if (later.length>64 || later.some(r=>service ?
+          /\b(?:fail(?:ed|ure)?|error|exit(?:ed)?|timeout|restart|killed|stopped|unavailable)\b/i.test(r.message)
+            || /^(?:warning|error|critical|alert|emergency)$/i.test(r.severity??'')
+          : blocksForwardRecovery(r,unit))) continue;
         const changed = await trx('findings').where({ id: open._dbId, system_id: system.id })
           .whereIn('status', entry.verifyUnit ? ['open'] : ['open', 'acknowledged'])
           // last_seen_at records publication, not the source event. Allow a
@@ -1057,7 +1074,7 @@ export async function metaAnalyzeWindow(
           .whereRaw("date_trunc('milliseconds',last_seen_at) IS NOT DISTINCT FROM ?::timestamptz", [open.last_seen_at ?? null])
           .update({
             status: 'resolved', resolved_at: nowIso, resolved_by_meta_id: metaId,
-            resolution_evidence: JSON.stringify({ text: proofText, event_ids: proofs.map(p => p.id),
+            resolution_evidence: JSON.stringify({ verifier:'sender-operation-v1',text: proofText, event_ids: proofs.map(p => p.id),
               ...(corroboration ? { corroborating_event_ids:[corroboration] } : {}),
               ...(previousId ? { prior_finding_id:previousId } : {}) }),
           });
@@ -1345,7 +1362,8 @@ async function buildMetaContext(
     .limit(Math.max(1, Math.min(30, options?.findingLimit ?? 30)))
     .select('id', 'text', 'severity', 'criterion_slug', 'confidence', 'mitre_techniques', 'fingerprint',
             'occurrence_count', 'consecutive_misses', 'status',
-            'created_at', 'last_seen_at', 'reopen_count', 'is_flapping');
+            'created_at', 'last_seen_at', 'reopen_count', 'is_flapping',
+            db.raw("to_jsonb(findings)->'observation' AS observation"));
 
   const openFindings = openRows.map((f: any, i: number) => ({
     index: i,
@@ -1361,6 +1379,8 @@ async function buildMetaContext(
     status: f.status,
     created_at: f.created_at ?? undefined,
     last_seen_at: f.last_seen_at ?? undefined,
+    evidence_state: lifecycle(f).state,
+    observed_at: lifecycle(f).observed_at,
     occurrence_count: Number(f.occurrence_count) || 1,
     reopen_count: Number(f.reopen_count) || 0,
     is_flapping: Boolean(f.is_flapping),

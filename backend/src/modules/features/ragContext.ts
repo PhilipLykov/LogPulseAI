@@ -1,3 +1,4 @@
+import { lifecycle } from '../pipeline/findingLifecycle.js';
 import type { Knex } from 'knex';
 import { CRITERIA } from '../../types/index.js';
 import { filterText, loadPrivacyFilterConfig } from '../llm/llmPrivacyFilter.js';
@@ -127,7 +128,7 @@ export async function buildRagContext(db: Knex, question: string, options: RagSc
     // Do not reveal a later acknowledgement, recurrence or resolution as past fact.
     const findings: {
       system_id: string; text: string; resolution: string | null;
-      criterion_slug: string | null; status: string;
+      criterion_slug: string | null; status: string; observation:unknown; resolution_meta:string|null; resolved_at?:unknown;
     }[] = await db('findings as f')
       .join('meta_results as m', 'm.id', 'f.meta_result_id')
       .join('windows as w', 'w.id', 'm.window_id')
@@ -144,13 +145,18 @@ export async function buildRagContext(db: Knex, question: string, options: RagSc
         "f.last_seen_at DESC NULLS LAST, f.id")
       .limit(128).select('f.system_id', 'f.severity', 'f.status', 'f.criterion_slug', 'f.created_at',
         'f.last_seen_at', 'f.acknowledged_at', 'f.resolved_at', 'f.occurrence_count', 'f.reopen_count', 'f.is_flapping',
-        db.raw('left(f.text, 1000) AS text, left(f.resolution_evidence, 500) AS resolution'));
+        db.raw("to_jsonb(f)->'observation' AS observation,to_jsonb(f)->>'resolved_by_meta_id' AS resolution_meta,"+
+          "left(f.text, 1000) AS text, left(f.resolution_evidence, 500) AS resolution"));
     const ranked = findings.map(f => {
-      const { system_id, text, resolution, status, ...dates } = f;
+      const { system_id, text, resolution, status, observation, resolution_meta, ...dates } = f;
+      const seen=lifecycle({status,observation,resolved_at:f.resolved_at,resolved_by_meta_id:resolution_meta,
+        resolution_evidence:resolution},Date.parse(until));
       // Reopen clears the previous acknowledgement. A mutable snapshot
       // cannot prove that the finding was still open on a past date.
-      const record = { system: names.get(system_id), ...dates, status: historical ? undefined : status,
-        text: clean(text, 650), resolution: resolution && status === 'resolved' ? clean(resolution, 300) : undefined };
+      const record = { system: names.get(system_id), ...dates, status: historical ? undefined :
+          status==='resolved' && seen.state!=='recovered'?'closed_without_verified_recovery':status,
+        evidence_state:historical ? undefined : seen.state, observed_at:historical ? undefined : seen.observed_at,
+        text: clean(text, 650), resolution: !historical && resolution && seen.state === 'recovered' ? clean(resolution, 300) : undefined };
       return { line: encoded(record), rank: relevance([record.system, record.text, record.resolution, f.criterion_slug].join(' ')) };
     });
     ranked.sort((a, b) => b.rank - a.rank);
@@ -282,7 +288,7 @@ export async function buildRagContext(db: Knex, question: string, options: RagSc
   // list of unrelated open issues must not bury the first historical match.
   const findingTitle = historical
     ? '=== TRACKED FINDINGS (historical status cannot be reconstructed, lifetime counts) ==='
-    : '=== TRACKED FINDINGS (lifecycle timestamps, counts over lifetime) ===';
+    : '=== TRACKED FINDINGS (review status and lifetime counts. Only evidence_state=recovered proves recovery. Active means recently observed.) ===';
   const summaryTitle = '=== ANALYSIS SUMMARIES (event time) ===';
   const context = [
     `Sample only. Requested UTC range: ${from ?? "earliest retained"} to ${until}. Systems sampled: ${scope.length}/${bounds.length}.`,
