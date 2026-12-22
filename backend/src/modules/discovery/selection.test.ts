@@ -92,7 +92,7 @@ test('CRUD, grouping, auto-accept and merge route all use stable source identiti
       ip_pattern text,program_patterns jsonb, sample_messages jsonb,event_count int,first_seen_at timestamptz,last_seen_at timestamptz,
       status text,dismissed_until timestamptz,merge_target_id uuid,created_at timestamptz,updated_at timestamptz);
     INSERT INTO discovery_buffer(host,source_ip,program,message_sample) VALUES
-      ('app','192.0.2.3','114','a'),('app','192.0.2.3','225','b'),
+      ('app','192.0.2.3','os','a'),('app','192.0.2.3','225','b'),
       ('app','192.0.2.4','daemon','c'), ('app','192.0.2.4','daemon','d');
   `);
   const handlers = new Map<string,Function>();
@@ -143,13 +143,15 @@ test('CRUD, grouping, auto-accept and merge route all use stable source identiti
   await runGroupingEngine(db);
   assert.equal((await db('monitored_systems')).length,3);
   assert.equal((await db('discovery_buffer')).length,4);
-  await call('PUT discovery/config',{split_by_program:true,auto_accept:false,min_events_threshold:1});
+  assert.equal((await call('PUT discovery/config',{split_by_program:true})).code,400);
+  await call('PUT discovery/config',{auto_accept:false,min_events_threshold:1});
   await pg.exec("INSERT INTO discovery_buffer(host,source_ip,program,message_sample) VALUES ('db','192.0.2.8','sql','x'),('db','192.0.2.8','job','y')");
   await runGroupingEngine(db);
   const pending = await db('discovery_suggestions').where({status:'pending'});
-  assert.equal(pending.length,2);
-  const row = pending.find(r=>r.program_patterns[0]==='sql');
-  assert.deepEqual(row.sample_messages,['x']);
+  assert.equal(pending.length,1);
+  const row=pending[0];
+  assert.deepEqual(row.program_patterns,['job','sql']);
+  assert.deepEqual(row.sample_messages.sort(),['x','y']);
   const external = {event_source:'elasticsearch',es_connection_id:'00000000-0000-0000-0000-000000000001',
     es_config:{index_pattern:'test-*'}};
   const rejected = await call('PUT systems/:id',external,system.id);
@@ -161,20 +163,20 @@ test('CRUD, grouping, auto-accept and merge route all use stable source identiti
   assert.equal((await call('PUT systems/:id',external,other.id)).code,200);
   assert.equal((await call('POST sources',{...payload,system_id:other.id})).code,400);
   // Simulate a switch after the API pre-check but before the merge transaction.
-  assert.equal(await commitSuggestion(db,row,identify(row,true)!,'stale',other.id),null);
+  assert.equal(await commitSuggestion(db,row,identify(row,false)!,'stale',other.id),null);
   assert.equal((await db('discovery_suggestions').where({id:row.id}).first()).status,'pending');
   assert.equal((await db('log_sources').where({system_id:other.id})).length,0);
   // Legacy local rules on an external system must not steal events or
   // suppress the same suggestion when merging it into a local system.
   const stored = await db('log_sources').where({id:source.id}).first();
-  await db('log_sources').insert({...stored,id:other.id,system_id:other.id,selector:identify(row,true)!.selector});
+  await db('log_sources').insert({...stored,id:other.id,system_id:other.id,selector:identify(row,false)!.selector});
   invalidateSourceCache();
   assert.equal(await find('db','192.0.2.8','sql'),null);
   // A stale split must never convert a per-program match to an entire host.
   const acceptUrl = 'POST discovery/suggestions/:id/accept';
   const mergeUrl = 'POST discovery/suggestions/:id/merge';
-  const savedIdentity = identify(row,true)!;
-  await call('PUT discovery/config',{split_by_program:false});
+  const savedIdentity = identify(row,false)!;
+  await call('PUT discovery/config',{group_by_ip:false});
   const stale = {system_id:system.id,expected_split_by_program:true};
   assert.equal((await call(mergeUrl,stale,row.id)).code,409);
   assert.equal((await call(acceptUrl,stale,row.id)).code,409);
@@ -182,16 +184,17 @@ test('CRUD, grouping, auto-accept and merge route all use stable source identiti
   assert.equal(await commitSuggestion(db,row,identify(row,false)!,'auto-disabled',undefined,true),null);
   assert.equal((await db('discovery_suggestions').where({id:row.id}).first()).status,'pending');
   assert.equal(await find('db','192.0.2.8','job'),null);
-  await call('PUT discovery/config',{split_by_program:true});
+  await call('PUT discovery/config',{group_by_ip:true});
   const merged = await call('POST discovery/suggestions/:id/merge',{system_id:system.id},row.id);
   assert.equal(merged.code,200);
   await db('log_sources').where({system_id:other.id}).del();
   assert.equal((await call('PUT systems/:id',{event_source:'postgresql'},other.id)).code,200);
   assert.equal((await find('db','192.0.2.8','sql'))?.system_id,system.id);
-  assert.equal(await find('db','192.0.2.8','job'),null);
-  assert.equal(await commitSuggestion(db,row,identify(row,true)!,'duplicate'),null);
+  assert.equal((await find('db','192.0.2.8','job'))?.system_id,system.id);
+  assert.equal((await find('db','192.0.2.8','new-service'))?.system_id,system.id);
+  assert.equal(await commitSuggestion(db,row,identify(row,false)!,'duplicate'),null);
   await runGroupingEngine(db);
-  assert.equal((await db('discovery_suggestions').where({status:'pending'})).length,1);
+  assert.equal((await db('discovery_suggestions').where({status:'pending'})).length,0);
   await pg.exec(`
     CREATE TABLE effective_scores(system_id uuid);
     CREATE TABLE meta_results(window_id uuid);
@@ -257,5 +260,34 @@ test('CRUD, grouping, auto-accept and merge route all use stable source identiti
     assert.equal((await db('log_sources').where({ system_id: accepted.merge_target_id }).first()).priority, 39);
     assert.equal((await route('error', 'other'))?.log_source_id, watch.data.id);
     assert.equal((await route('info', 'other'))?.log_source_id, fallback.data.id);
+  });
+  await t.test('misaligned PID headers, obsolete proposals, relays and prior decisions',async()=>{
+    await call('PUT discovery/config',{auto_accept:false,min_events_threshold:1,min_rate_per_hour:0});
+    await pg.exec(`
+      TRUNCATE discovery_buffer,discovery_suggestions;
+      INSERT INTO discovery_suggestions(group_key,host_pattern,status,event_count,last_seen_at) VALUES
+        ('old','scheduler','pending',700,now()),('ancient','other','pending',20,now()-interval '1 year'),
+        ('gone','optout','dismissed',200,now()),('kept','retained','accepted',20,now());
+      INSERT INTO discovery_buffer(host,source_ip,program) VALUES
+        ('node','192.0.2.51','scheduler'),('NODE','192.0.2.51','printer'),
+        ('scheduler','192.0.2.51','123'),('printer','192.0.2.51','-'),
+        ('192.0.2.51','192.0.2.51',NULL),('optout','192.0.2.52','scheduler'),
+        ('north','192.0.2.53','syslog'),('south','192.0.2.53','syslog');
+    `);
+    const discover=async()=>{
+      await runGroupingEngine(db);
+      return (await db('discovery_suggestions').where({status:'pending'}));
+    };
+    const rows=await discover();
+    assert.deepEqual(rows.map(r=>r.host_pattern.toLowerCase()).sort(),['node','north','south']);
+    assert.deepEqual(rows.find(r=>r.ip_pattern==='192.0.2.51').program_patterns,['printer','scheduler']);
+    assert.equal((await db('discovery_suggestions').where({status:'superseded'})).length,2);
+    assert.equal((await db('discovery_suggestions').where({status:'dismissed'})).length,1);
+    assert.equal((await db('discovery_suggestions').where({status:'accepted'})).length,1);
+    assert.equal((await call('GET discovery/suggestions/count',{})).data.count,3);
+    await db('discovery_suggestions').where({status:'pending'}).update({last_seen_at:db.raw("now()-interval '1 year'")});
+    assert.equal((await call('GET discovery/suggestions/count',{})).data.count,0);
+    await call('PUT discovery/config',{group_by_host:false});
+    assert.equal((await discover()).length,0,'shared IP never merges relay hosts');
   });
 });

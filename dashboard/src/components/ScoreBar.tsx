@@ -61,12 +61,13 @@ export function ScoreBars({ scores, provisional, onCriterionClick, selectedCrite
         }
         const value = Number(raw);
         const pct = Math.round(value * 100);
+        const display = value > 0 && pct === 0 ? '<1' : pct;
         const adjustment = provisional ? undefined : impactForScore(slug, info);
         const review = adjustment?.kind === 'criterion';
         const color = review ? 'var(--orange)' : provisional && value < 0.25 ? 'var(--text-muted)' : scoreColor(value);
         const level = provisional ? 'Provisional event maximum' : review ? 'Review' : scoreLevel(value);
         const change = adjustment ? ' · raised for repeated observations' : '';
-        const description = `${label}: ${pct}% — ${level}${change}`;
+        const description = `${label}: ${display}% — ${level}${change}`;
         const isClickable = !!onCriterionClick;
         const isSelected = selectedCriterion === slug;
 
@@ -89,7 +90,7 @@ export function ScoreBars({ scores, provisional, onCriterionClick, selectedCrite
             <div
               className="score-bar-bg"
               role="progressbar"
-              aria-valuenow={pct}
+              aria-valuenow={value*100}
               aria-valuemin={0}
               aria-valuemax={100}
               aria-labelledby={`${scoreId}-${slug}`}
@@ -99,14 +100,14 @@ export function ScoreBars({ scores, provisional, onCriterionClick, selectedCrite
               <div
                 className="score-bar-fill"
                 style={{
-                  width: `${pct}%`,
+                  width: `${value*100}%`,
                   backgroundColor: color,
                   minWidth: value === 0 ? 0 : undefined,
                 }}
               />
             </div>
             <span className="score-value" style={{ color }} aria-hidden="true" title={description}>
-              {adjustment && <span className="score-raised">↑</span>}{pct}%
+              {adjustment && <span className="score-raised">↑</span>}{display}%
             </span>
           </div>
         );
@@ -146,6 +147,9 @@ export function SystemScores({ system, historyDays, ...barProps }: SystemScoresP
       {status === 'pending' && <p className="assessment-note">The latest window has no complete scores yet.</p>}
       {status === 'no_data' && <p className="assessment-note">No eligible data is available for a current score.</p>}
       {measured && <ScoreBars scores={system.scores} provisional={status === 'provisional'} {...barProps} />}
+      {status === 'ready' && system.active_findings && system.active_findings.total > 0 &&
+        CRITERIA_ORDER.every(slug => system.scores[slug]?.effective === 0) &&
+        <p className="assessment-note">All six scores were zero in this window. Earlier findings remain open until reviewed or recovery is confirmed.</p>}
       {headline && <ScoreImpact slug={headline} label={CRITERIA_LABELS[headline]}
         score={system.scores[headline]} extra={raised.length - 1} />}
       {highest && (historyDays != null ? (

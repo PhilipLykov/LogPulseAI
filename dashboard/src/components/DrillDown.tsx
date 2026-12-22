@@ -59,6 +59,8 @@ export interface ScoreNotice {
 }
 
 interface DrillDownProps {
+  onHistory: () => void;
+  focusFindings?: boolean;
   system: DashboardSystem;
   onBack: () => void;
   onAuthError: () => void;
@@ -354,7 +356,7 @@ export function DrillDown(props: DrillDownProps) {
   return <SystemDrillDown key={props.system.id + '/' + props.currentUser?.id} {...props} />;
 }
 
-function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale, scoreBusy, scoreNotice, onScoreNotice, beginScoreWrite, onRefreshSystem }: DrillDownProps) {
+function SystemDrillDown({ system, focusFindings, onBack, onHistory, onAuthError, currentUser, scoresStale, scoreBusy, scoreNotice, onScoreNotice, beginScoreWrite, onRefreshSystem }: DrillDownProps) {
   const [sessionCurrent] = useState(() => captureSession(currentUser?.id));
   const manual = useManualReport(system.id, currentUser, onAuthError, sessionCurrent);
   const manualReport = manual.report;
@@ -363,6 +365,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
   const scoreBlocked = scoreBusy || !!scoresStale || manual.loading;
   const [days, setDays] = useState(system.reeval_window_days);
   const periodChanged = days !== system.reeval_window_days;
+  const canUseHistory = system.event_source === 'postgresql' && hasPermission(currentUser ?? null, 'events:view');
   const [scopeHours, setScopeHours] = useState<1 | 24 | 168>(24);
   const [revision, refreshGroups] = useState(0);
   const [action, setAction] = useState<'report' | 'events' | null>(null);
@@ -1089,6 +1092,13 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
     resolvedFindings;
 
   const findingsPanelRef = useRef<HTMLDivElement>(null);
+  const jumpPending = useRef(focusFindings);
+  useEffect(() => {
+    if (findingsLoading || !jumpPending.current || !findingsPanelRef.current) return;
+    jumpPending.current = false;
+    findingsPanelRef.current.focus({preventScroll:true});
+    findingsPanelRef.current.scrollIntoView({block:'start'});
+  }, [findingsLoading]);
 
   // Severity breakdown for the banner (only count OPEN findings — acked are handled)
   const severityBreakdown = openFindings.reduce<Record<string, number>>((acc, f) => {
@@ -1119,8 +1129,9 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
             <p className="drill-down-description">{system.description}</p>
           )}
         </div>
-        {hasPermission(currentUser ?? null, 'events:acknowledge') && (
-          <div className="review-actions">
+        <div className="review-actions">
+          {canUseHistory && <button type="button" className="btn btn-sm btn-outline" onClick={onHistory}>Event history</button>}
+          {hasPermission(currentUser ?? null, 'events:acknowledge') && <>
             <button className="btn btn-sm btn-outline" onClick={handleRecalculate}
               disabled={scoreBlocked || recalcLoading} title="Refresh the system using stored event and AI scores. No AI call.">
               {recalcLoading ? 'Recalculating…' : 'Recalculate scores'}
@@ -1136,8 +1147,8 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
               disabled={scoreBlocked || recalcLoading}>
               Manage events
             </button>
-          </div>
-        )}
+          </>}
+        </div>
       </div>
       {action && (
         <dialog ref={dialog} className="review-dialog" aria-labelledby="review-title"
@@ -1220,25 +1231,24 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
         </div>
       )}
 
-      {/* ── Active Issues Summary banner ── */}
-      {/* Only show the alarming banner when there are OPEN findings.
-          If all findings are acknowledged, the user has already handled them. */}
+      {/* Backlog across all windows. ACK and recovery remain separate. */}
       {!findingsLoading && !findingsError && openFindings.length > 0 && (
         <div
           className="active-issues-banner"
-          onClick={() => findingsPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' })}
+          onClick={() => { selectFindingsTab('open'); findingsPanelRef.current?.focus(); }}
           role="button"
           tabIndex={0}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault();
-              findingsPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+              selectFindingsTab('open');
+              findingsPanelRef.current?.focus();
             }
           }}
           title="Click to scroll to findings"
         >
           <span className="active-issues-count">
-            {openFindings.length} open issue{openFindings.length !== 1 ? 's' : ''}
+            {openFindings.length}{openFindings.length >= FINDINGS_LIMIT ? '+' : ''} open finding{openFindings.length !== 1 ? 's' : ''} · all time
             {ackedFindings.length > 0 && (
               <span className="active-issues-detail">
                 {' '}(+ {ackedFindings.length} ack'd)
@@ -1428,6 +1438,8 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
                               ) : (
                                 <span className="criterion-count-single">1</span>
                               )}
+                              {canUseHistory && grp.event_id &&
+                                <EventHistoryButton event={{id:grp.event_id, system_id:system.id, timestamp:grp.timestamp}}/>}
                             </td>
                             <td>
                               <EventSeverity value={grp.severity} />
@@ -1507,7 +1519,9 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
                                       {Math.round((Number(ev.score) || 0) * 100)}%
                                     </span>
                                   </td>
-                                  <td></td>
+                                  <td className="criterion-count-cell">
+                                    {canUseHistory && <EventHistoryButton event={{id:ev.event_id, system_id:system.id, timestamp:ev.timestamp}}/>}
+                                  </td>
                                   <td>
                                     <EventSeverity value={ev.severity} />
                                   </td>
@@ -1617,7 +1631,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
       )}
 
       {/* ── Persistent Findings panel ── */}
-        <div className="findings-panel" ref={findingsPanelRef}>
+        <div className="findings-panel" ref={findingsPanelRef} tabIndex={-1} role="region" aria-label="AI findings">
           <div className="findings-panel-header">
             <h4>AI Findings</h4>
             <div className="findings-tabs">
@@ -1626,7 +1640,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
                 disabled={ackingId !== null || batchFindingAck}
                 onClick={() => selectFindingsTab('open')}
               >
-                Open{openFindings.length > 0 && <span className="findings-tab-count">{openFindings.length}</span>}
+                Open{openFindings.length > 0 && <span className="findings-tab-count">{openFindings.length}{openFindings.length >= FINDINGS_LIMIT ? '+' : ''}</span>}
               </button>
               <button
                 className={`findings-tab${findingsTab === 'acknowledged' ? ' active' : ''}`}
@@ -1659,6 +1673,7 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
             </button>
           </div>
 
+          <p className="assessment-note">Findings stay open across windows. The scores above cover the latest window only. A zero score does not confirm recovery.</p>
           {findingsError && <div className="error-msg" role="alert">{findingsError}</div>}
           {findingNotice && <div role="status">{findingNotice}</div>}
           {!findingsError && displayedFindings.length >= FINDINGS_LIMIT && (
@@ -1713,7 +1728,8 @@ function SystemDrillDown({ system, onBack, onAuthError, currentUser, scoresStale
                         </span>
                       )}
                       <span className="finding-time">
-                        {safeDate(f.created_at)}
+                        {f.opened_window_id && f.opened_window_id === system.latest_window?.id && 'New in latest window · '}
+                        {f.opened_window_end ? 'First window ended ' + safeDate(f.opened_window_end) : 'Recorded ' + safeDate(f.created_at)}
                         {showLastSeen && (
                           <span className="finding-last-seen" title="Last seen at">
                             {' '}| last: {safeDate(f.last_seen_at!)}

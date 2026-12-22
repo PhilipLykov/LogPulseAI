@@ -40,7 +40,6 @@ interface DiscoveryPanelProps {
 export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSystem }: DiscoveryPanelProps) {
   const [config, setConfig] = useState<DiscoveryConfig | null>(null);
   const [savedConfig, setSavedConfig] = useState<DiscoveryConfig | null>(null);
-  const savedSplit = savedConfig?.split_by_program === true;
   const [mustRefresh, setMustRefresh] = useState(false);
   const requestId = useRef(0);
   const [suggestions, setSuggestions] = useState<DiscoverySuggestion[]>([]);
@@ -92,7 +91,7 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
         refreshSystems ? fetchSystems() : null,
       ]);
       if (id !== requestId.current || !mounted.current || !sessionCurrent()) return;
-      if ((refresh && (!cfg || typeof cfg.split_by_program !== 'boolean' || typeof cfg.auto_accept !== 'boolean')) ||
+      if ((refresh && (!cfg || cfg.split_by_program !== false || typeof cfg.auto_accept !== 'boolean')) ||
           (refreshSystems && !Array.isArray(targets))) {
         throw new Error('Invalid Discovery settings.');
       }
@@ -192,8 +191,8 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
       if (action === 'accept' || action === 'merge') {
         const name = nameFor(s);
         const result = action === 'merge'
-          ? await mergeDiscoverySuggestion(s.id, targetId, savedSplit)
-          : await acceptDiscoverySuggestion(s.id, { name, replay_events: false, expected_split_by_program: savedSplit });
+          ? await mergeDiscoverySuggestion(s.id, targetId, false)
+          : await acceptDiscoverySuggestion(s.id, { name, replay_events: false, expected_split_by_program: false });
         if (!currentBatch()) return;
         setAcceptedSystem({ id: result.system_id, name: result.name });
         setSuccess(action === 'merge' ? `Merged into "${result.name}".` : `System "${result.name}" created successfully.`);
@@ -265,7 +264,7 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
         if (!currentBatch()) return;
         if (action === 'accept') {
           await acceptDiscoverySuggestion(s.id, {
-            name: nameFor(s), replay_events: false, expected_split_by_program: savedSplit,
+            name: nameFor(s), replay_events: false, expected_split_by_program: false,
           });
         } else {
           await dismissDiscoverySuggestion(s.id, action);
@@ -291,7 +290,6 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
 
   if (loading) return <div className="loading"><div className="spinner" /> Loading discovery settings...</div>;
 
-  const splitByProgram = savedSplit;
 
   return (
     <div className="discovery-panel">
@@ -322,11 +320,12 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
 
       {/* ── Configuration ── */}
       <div className="discovery-config-section">
-        <h3>Auto-Discovery Configuration</h3>
+        <h3>System discovery</h3>
+        <p className="discovery-intro">Accept creates one system for the sender. Merge adds its logs to an existing system. Services stay together, including new ones that appear later.</p>
         {!canManage && <p className="field-hint">Read only. Managing settings and suggestions requires system management permission.</p>}
         <p className="field-hint">{mustRefresh || !savedConfig
           ? 'Refresh to check the current configuration before making changes.'
-          : `Saved auto-accept is ${savedConfig.enabled && savedConfig.auto_accept ? 'on' : 'off'}. Program splitting is ${savedSplit ? 'on' : 'off'}.${dirty ? ' Changes are not saved yet.' : ''}`}</p>
+          : `Saved auto-accept is ${savedConfig.enabled && savedConfig.auto_accept ? 'on' : 'off'}.${dirty ? ' Changes are not saved yet.' : ''}`}</p>
         {config && (
           <fieldset className="discovery-config-grid" disabled={batchBusy} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
             <div className="discovery-config-col">
@@ -359,15 +358,6 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
               <label className="discovery-toggle">
                 <input
                   type="checkbox"
-                  checked={config.split_by_program}
-                  onChange={e => setConfig({ ...config, split_by_program: e.target.checked })}
-                  disabled={!config.enabled}
-                />
-                Split by program
-              </label>
-              <label className="discovery-toggle">
-                <input
-                  type="checkbox"
                   checked={config.auto_accept}
                   onChange={e => setConfig({ ...config, auto_accept: e.target.checked })}
                   disabled={!config.enabled}
@@ -377,7 +367,7 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
                   <span className="discovery-auto-accept-warn">Only unambiguous host and IP pairs. Up to 10 systems per cycle.</span>
                 )}
               </label>
-              <p className="field-hint">With both grouping options enabled, the host and IP must match together. Split by program only when names are stable. Numeric PIDs are ignored.</p>
+              <p className="field-hint">A system includes all of its services. With both options enabled, the host and IP must match together. Programs are examples only.</p>
             </div>
             <div className="discovery-config-col">
               <div className="form-group">
@@ -437,7 +427,7 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
       {/* ── Suggestions ── */}
       <div className="discovery-suggestions-section">
         <div className="discovery-suggestions-header">
-          <h3>Discovered Sources</h3>
+          <h3>Discovered systems</h3>
           <div className="discovery-status-filters">
             {['pending', 'accepted', 'dismissed', 'all'].map(st => (
               <button
@@ -591,9 +581,9 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
                       </span>
                     )}
                     {(s.program_patterns ?? []).length > 0 && (
-                      <span className="discovery-meta-tag" title={splitByProgram ? 'Programs' : 'Programs observed on this host'}>
+                      <span className="discovery-meta-tag" title="Examples of services on this system. All programs are included.">
                         <span className="discovery-meta-label">
-                          {splitByProgram ? 'Program' : 'Observed'}
+                          Services
                         </span>
                         {(s.program_patterns ?? []).filter(p => !/^\d+$/.test(p)).join(', ') || 'No stable program'}
                       </span>
@@ -613,8 +603,8 @@ export function DiscoveryPanel({ ownerId, canManage, onAuthError, onNavigateToSy
                 {canManage && s.status === 'pending' && (
                   <div className="discovery-card-actions">
                     <span className="field-hint">Exact match on {[
-                      s.host_pattern && 'host', s.ip_pattern && 'IP', splitByProgram && 'program',
-                    ].filter(Boolean).join(' + ') || 'no stable source'}</span>
+                      s.host_pattern && 'host', s.ip_pattern && 'IP',
+                    ].filter(Boolean).join(' + ') || 'no stable source'} · all services</span>
                     <button className="btn btn-sm" disabled={batchBusy || !canCreate(s)} onClick={() => handleSuggestion(s, 'accept')}>Accept</button>
                     <div className="discovery-merge-group">
                       <select

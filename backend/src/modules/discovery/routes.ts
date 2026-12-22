@@ -7,15 +7,24 @@ import { PERMISSIONS } from '../../middleware/permissions.js';
 import { localTimestamp } from '../../config/index.js';
 import { logger } from '../../config/logger.js';
 import { writeAuditLog, getActorName } from '../../middleware/audit.js';
-import { DISCOVERY_DEFAULTS, loadDiscoveryConfig, type DiscoveryConfig } from './groupingEngine.js';
+import { DISCOVERY_DEFAULTS, loadDiscoveryConfig, systemConfig, type DiscoveryConfig } from './groupingEngine.js';
 import { computeNormalizedHash } from '../ingest/normalize.js';
 import { lockBatchSources } from '../ingest/sourceMatch.js';
-import { identify, commitSuggestion } from './selection.js';
+import { identify, commitSuggestion, SYSTEM_KEY_PREFIX } from './selection.js';
 import { filterText, loadPrivacyFilterConfig } from '../llm/llmPrivacyFilter.js';
 import { resolveAiConfig } from '../llm/aiConfig.js';
 import { estimateCost, parseTokenUsage } from '../llm/pricing.js';
 import { completeChatText } from '../llm/chatText.js';
 import { buildChatCompletionBody, shouldRetryWithoutReasoningEffort } from '../llm/reasoning.js';
+
+function visiblePending(q: Knex.QueryBuilder, cfg: DiscoveryConfig) {
+  q.where('status','pending').whereLike('group_key', SYSTEM_KEY_PREFIX + '%')
+    .where('last_seen_at','>=',new Date(Date.now()-cfg.buffer_ttl_hours*3600_000))
+    .where('event_count','>=',cfg.min_events_threshold);
+  if (!cfg.enabled) q.whereRaw('false');
+  if (cfg.group_by_host) q.whereNotNull('host_pattern'); else q.whereNull('host_pattern');
+  if (cfg.group_by_ip) q.whereNotNull('ip_pattern'); else q.whereNull('ip_pattern');
+}
 
 export async function registerDiscoveryRoutes(app: FastifyInstance): Promise<void> {
   const db = getDb();
@@ -31,7 +40,7 @@ export async function registerDiscoveryRoutes(app: FastifyInstance): Promise<voi
         if (row) {
           parsed = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
         }
-        return reply.send({ ...DISCOVERY_DEFAULTS, ...parsed });
+        return reply.send(systemConfig(parsed));
       } catch (err: any) {
         logger.error(`[${localTimestamp()}] Failed to load discovery config: ${err.message}`);
         return reply.code(500).send({ error: 'Failed to load discovery config.' });
@@ -51,10 +60,12 @@ export async function registerDiscoveryRoutes(app: FastifyInstance): Promise<voi
         if (existing) {
           const parsed = typeof existing.value === 'string' ? JSON.parse(existing.value) : existing.value;
           if (parsed && typeof parsed === 'object') {
-            current = { ...current, ...parsed };
+            current = { ...systemConfig(parsed) };
           }
         }
 
+        if (body.split_by_program === true) return reply.code(400).send({
+          error:'Discovery groups systems. Programs are examples of services on a system.' });
         // Validate and merge
         const allowedKeys = Object.keys(DISCOVERY_DEFAULTS);
         for (const [key, value] of Object.entries(body)) {
@@ -106,17 +117,16 @@ export async function registerDiscoveryRoutes(app: FastifyInstance): Promise<voi
     { preHandler: requireAuth(PERMISSIONS.SYSTEMS_VIEW) },
     async (request, reply) => {
       try {
-        const { status } = request.query as { status?: string };
+        const { status } = (request.query ?? {}) as { status?: string };
         let query = db('discovery_suggestions')
           .orderBy('event_count', 'desc')
           .orderBy('last_seen_at', 'desc');
 
-        if (status && status !== 'all') {
-          query = query.where('status', status);
-        } else if (!status) {
-          query = query.where('status', 'pending');
-        }
-
+        const cfg = await loadDiscoveryConfig(db);
+        if (!status || status === 'pending') query = query.modify(visiblePending, cfg);
+        else if (status === 'all') query = query.whereIn('status', ['accepted','merged','dismissed']).orWhere(q=>visiblePending(q,cfg));
+        else if (['accepted','merged','dismissed'].includes(status)) query = query.where('status', status);
+        else return reply.code(400).send({error:'Invalid suggestion status.'});
         const suggestions = await query.limit(100);
 
         // Parse JSONB fields
@@ -144,8 +154,9 @@ export async function registerDiscoveryRoutes(app: FastifyInstance): Promise<voi
     { preHandler: requireAuth(PERMISSIONS.SYSTEMS_VIEW) },
     async (_request, reply) => {
       try {
+        const cfg = await loadDiscoveryConfig(db);
         const result = await db('discovery_suggestions')
-          .where('status', 'pending')
+          .modify(visiblePending,cfg)
           .count('id as cnt')
           .first();
         return reply.send({ count: Number((result as any)?.cnt ?? 0) });
@@ -343,8 +354,9 @@ export async function registerDiscoveryRoutes(app: FastifyInstance): Promise<voi
           dismissedUntil = new Date(now.getTime() + 365 * 10 * 24 * 3600_000).toISOString();
         }
 
+        const cfg = await loadDiscoveryConfig(db);
         const changed = await db('discovery_suggestions')
-          .where({ id, status: 'pending' })
+          .where({id}).modify(visiblePending,cfg)
           .update({
             status: 'dismissed',
             dismissed_until: dismissedUntil,

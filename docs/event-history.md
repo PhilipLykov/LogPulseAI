@@ -1,6 +1,6 @@
 # Event history
 
-Open **Event history** from a stored event in Events, a window, an incident or a trace. The dialog keeps the original text and its owner visible. It reads retained PostgreSQL events with the `events:view` permission. External Elasticsearch history is outside this view. No scoring, acknowledgement, deduplication or notification changes occur on opening it.
+Choose **Event history** in the top bar, filter by system or message and select **View history**. You can also open **Event history** from a stored event in Events, a window, an incident or a trace. Use **Find tools** and search for `периодичность` to return here. The dialog keeps the original text and its owner visible. It reads retained PostgreSQL events with the `events:view` permission. External Elasticsearch history is outside this view. No scoring, acknowledgement, deduplication or notification changes occur on opening it.
 
 ## Reading the result
 

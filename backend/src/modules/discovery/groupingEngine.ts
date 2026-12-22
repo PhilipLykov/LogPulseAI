@@ -1,8 +1,7 @@
 import type { Knex } from 'knex';
-import crypto from 'crypto';
 import { localTimestamp } from '../../config/index.js';
 import { logger } from '../../config/logger.js';
-import { identify, coverage, commitSuggestion, canAutoAccept } from './selection.js';
+import { identify, coverage, commitSuggestion, canAutoAccept, systemGroupKey } from './selection.js';
 import { localSourceRules } from '../ingest/sourceMatch.js';
 import { writeAuditLog } from '../../middleware/audit.js';
 
@@ -30,12 +29,20 @@ export const DISCOVERY_DEFAULTS: DiscoveryConfig = {
   ignore_patterns: [],
 };
 
+export function systemConfig(raw: Partial<DiscoveryConfig> = {}):DiscoveryConfig {
+  const cfg = { ...DISCOVERY_DEFAULTS, ...raw };
+  // A previous permission to create program-specific rules cannot imply
+  // permission to create a whole host automatically.
+  if (cfg.split_by_program) cfg.auto_accept = false;
+  return { ...cfg, split_by_program:false };
+}
+
 export async function loadDiscoveryConfig(db: Knex): Promise<DiscoveryConfig> {
   try {
     const row = await db('app_config').where({ key: 'discovery_config' }).first('value');
     if (!row) return { ...DISCOVERY_DEFAULTS };
     const raw = typeof row.value === 'string' ? JSON.parse(row.value) : row.value;
-    return { ...DISCOVERY_DEFAULTS, ...(raw as Partial<DiscoveryConfig>) };
+    return systemConfig(raw);
   } catch {
     return { ...DISCOVERY_DEFAULTS };
   }
@@ -48,31 +55,9 @@ export async function purgeDiscoveryBuffer(db: Knex, ttlHours: number): Promise<
   return typeof result === 'number' ? result : 0;
 }
 
-/** Generate a friendly system name from host/ip/program. */
-function generateSuggestedName(host: string | null, ip: string | null, program: string | null): string {
-  let name = '';
-  if (host && host !== ip) {
-    name = host
-      .replace(/\.localdomain$/i, '')
-      .replace(/\.local$/i, '')
-      .replace(/\.internal$/i, '')
-      .replace(/\.home$/i, '');
-  } else if (ip) {
-    name = `Host ${ip}`;
-  } else {
-    name = 'Unknown Source';
-  }
-
-  if (program) {
-    name += ` / ${program}`;
-  }
-  return name;
-}
-
-/** Compute group key hash for dedup. */
-function computeGroupKey(host: string | null, ip: string | null, program: string | null): string {
-  const canonical = `${host ?? ''}|${ip ?? ''}|${program ?? ''}`.toLowerCase();
-  return crypto.createHash('sha256').update(canonical).digest('hex').slice(0, 32);
+function generateSuggestedName(host: string | null, ip: string | null): string {
+  if (!host || host === ip) return 'Host ' + (ip ?? host);
+  return host.replace(/\.(?:localdomain|local|internal|home)$/i,'') || host;
 }
 
 /** Check if a value matches any of the ignore patterns. */
@@ -89,11 +74,11 @@ function matchesIgnorePatterns(value: string | null, patterns: string[]): boolea
 interface BufferGroup {
   host: string | null;
   source_ip: string | null;
-  program: string | null;
   event_count: number;
   first_seen: string;
   last_seen: string;
-  sample_messages: string[];
+  shared_ip:boolean;
+  repeated_name:boolean;
   programs: string[];
 }
 
@@ -112,23 +97,34 @@ export async function runGroupingEngine(db: Knex): Promise<{ created: number; up
   }
 
   if (!cfg.group_by_host && !cfg.group_by_ip) return { created: 0, updated: 0, purged, suppressed: 0 };
-  // Keep the joint identity when both dimensions are enabled. Numeric PROCIDs
-  // change at every restart, so they never partition the buffer or bind a rule.
-  const stable = "CASE WHEN btrim(program) !~ '^([0-9]+|-)$' THEN NULLIF(btrim(program),'') END";
+  // Group by the complete sender first. Host-only rules must not capture
+  // different hosts with the same name and IP-only rules must not capture
+  // unrelated senders on a relay. Numeric process IDs and NILVALUE by
+  // themselves are not evidence of a host (misaligned legacy headers).
   const { rows } = await db.raw(`
-    WITH base AS (
-      SELECT ${cfg.group_by_host ? "NULLIF(btrim(host),'')" : 'NULL::text'} AS host,
-             ${cfg.group_by_ip ? "NULLIF(btrim(source_ip),'')" : 'NULL::text'} AS source_ip,
-             ${stable} AS observed, received_at FROM discovery_buffer
+    WITH pairs AS (
+      SELECT min(host) AS host, lower(host) AS machine, source_ip, COUNT(*)::int AS event_count,
+        MIN(received_at) AS first_seen, MAX(received_at) AS last_seen,
+        bool_or(observed IS NULL OR observed !~ '^([0-9]+|-)$') AS credible,
+        (array_agg(DISTINCT observed ORDER BY observed) FILTER (WHERE observed !~ '^([0-9]+|-)$'))[1:30] AS programs
+      FROM (
+        SELECT NULLIF(btrim(host),'') AS host, NULLIF(btrim(source_ip),'') AS source_ip,
+          NULLIF(btrim(program),'') AS observed, received_at FROM discovery_buffer
+      ) b GROUP BY lower(host),source_ip
+    ), identities AS (
+      SELECT *, count(*) OVER (PARTITION BY source_ip)>1 AS shared_ip,
+        count(*) OVER (PARTITION BY machine)>1 AS repeated_name FROM pairs
     )
-    SELECT host, source_ip, ${cfg.split_by_program ? 'observed' : 'NULL::text'} AS program,
-           COUNT(*)::int AS event_count, MIN(received_at) AS first_seen, MAX(received_at) AS last_seen,
-           (array_agg(DISTINCT observed) FILTER (WHERE observed IS NOT NULL))[1:30] AS programs
-    FROM base WHERE host IS NOT NULL OR source_ip IS NOT NULL
-    GROUP BY host, source_ip${cfg.split_by_program ? ', observed' : ''}
-    HAVING COUNT(*) >= ?
-  `, [cfg.min_events_threshold]);
-  let groups: BufferGroup[] = rows.map((r: BufferGroup) => ({ ...r, programs: r.programs ?? [], sample_messages: [] }));
+    SELECT * FROM identities WHERE credible AND event_count >= ?
+  `,[cfg.min_events_threshold]);
+  let groups: BufferGroup[] = rows.filter((r:BufferGroup) =>
+    (cfg.group_by_host ? !!r.host : !r.shared_ip) &&
+    (cfg.group_by_ip ? !!r.source_ip : !r.repeated_name) &&
+    !(r.shared_ip && r.host===r.source_ip));
+  const keep:string[] = [];
+  const decisions=await db('discovery_suggestions').where('status','dismissed')
+    .andWhere(q=>q.whereNull('dismissed_until').orWhere('dismissed_until','>',new Date()))
+    .select('host_pattern','ip_pattern');
 
   // 3. Filter by ignore patterns and rate
   groups = groups.filter(g => {
@@ -153,20 +149,23 @@ export async function runGroupingEngine(db: Knex): Promise<{ created: number; up
   const now = new Date().toISOString();
 
   for (const g of groups) {
-    const candidate = { host_pattern: g.host, ip_pattern: g.source_ip, program_patterns: g.programs };
-    const identity = identify(candidate, cfg.split_by_program);
+    const candidate = { host_pattern: cfg.group_by_host ? g.host : null,
+      ip_pattern: cfg.group_by_ip ? g.source_ip : null, program_patterns: g.programs ?? [] };
+    const identity = identify(candidate, false);
     if (!identity) continue;
-    const key = computeGroupKey(g.host, g.source_ip, g.program);
+    const key = systemGroupKey(identity.host,identity.ip);
     const match = coverage(identity, sources);
-    if (match.covered) {
-      // Let TTL purge the buffer. Deleting by host/IP would lose unrelated programs.
-      await db('discovery_suggestions').where({ group_key: key, status: 'pending' }).del();
+    if (match.covered || decisions.some(d=>(d.host_pattern || d.ip_pattern) &&
+        (!d.host_pattern || d.host_pattern.toLowerCase()===g.host?.toLowerCase()) &&
+        (!d.ip_pattern || d.ip_pattern===g.source_ip))) {
       suppressed++;
       continue;
     }
-    const samples = await db('discovery_buffer').where(identity.fields)
+    keep.push(key);
+    const samples = await db('discovery_buffer').where({source_ip:g.source_ip})
+      .modify(q=>{if (g.host) q.whereRaw('lower(host)=lower(?)',[g.host]); else q.whereNull('host');})
       .whereNotNull('message_sample').orderBy('received_at', 'desc').limit(5).pluck('message_sample');
-    const name = Array.from(generateSuggestedName(g.host, g.source_ip, g.program)).slice(0,255).join('');
+    const name = Array.from(generateSuggestedName(identity.host,identity.ip)).slice(0,255).join('');
     const fields = {
       program_patterns: JSON.stringify(identity.programs), sample_messages: JSON.stringify(samples),
       event_count: g.event_count, last_seen_at: g.last_seen, updated_at: now,
@@ -175,18 +174,18 @@ export async function runGroupingEngine(db: Knex): Promise<{ created: number; up
     if (existing?.status === 'dismissed' && (!existing.dismissed_until || new Date(existing.dismissed_until) > new Date())) continue;
     let saved;
     if (existing) {
-      if (!['pending','dismissed'].includes(existing.status)) continue;
+      if (!['pending','dismissed','superseded'].includes(existing.status)) continue;
       [saved] = await db('discovery_suggestions').where({ id: existing.id, status: existing.status })
         .update({ ...fields, status: 'pending', dismissed_until: null }).returning('*');
       if (saved) updated++;
     } else {
       [saved] = await db('discovery_suggestions').insert({
-        ...fields, group_key: key, suggested_name: name, host_pattern: g.host,
-        ip_pattern: g.source_ip, first_seen_at: g.first_seen, status: 'pending', created_at: now,
+        ...fields, group_key: key, suggested_name: name, host_pattern: identity.host,
+        ip_pattern: identity.ip, first_seen_at: g.first_seen, status: 'pending', created_at: now,
       }).onConflict('group_key').ignore().returning('*');
       if (saved) created++;
     }
-    if (saved && cfg.auto_accept === true && accepted < 10 && !match.overlap && canAutoAccept(identity)) {
+    if (saved && cfg.auto_accept === true && accepted < 10 && !g.shared_ip && !match.overlap && canAutoAccept(identity)) {
       const added = await commitSuggestion(db, saved, identity, name, undefined, true);
       if (!added) continue;
       accepted++;
@@ -196,6 +195,12 @@ export async function runGroupingEngine(db: Knex): Promise<{ created: number; up
     }
   }
 
+  // Keep past decisions and the legacy evidence for review. Never touch
+  // concurrent approvals or a newer refresh from another scheduler.
+  await db('discovery_suggestions').where({status:'pending'})
+    .whereRaw('NOT (group_key = ANY(?::text[]))',[keep])
+    .andWhere(q=>q.whereNull('updated_at').orWhere('updated_at','<=',now))
+    .update({status:'superseded',updated_at:now});
   if (created > 0 || updated > 0 || suppressed > 0) {
     logger.info(
       `[${localTimestamp()}] Discovery grouping: ${created} new, ${updated} updated, ${suppressed} suppressed (already covered)`,

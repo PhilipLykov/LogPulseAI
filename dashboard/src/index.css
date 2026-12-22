@@ -2351,6 +2351,7 @@ details.score-peaks { display: block; }
 
 .settings-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   margin-bottom: 24px;
   border-bottom: 1px solid var(--border);
@@ -4123,11 +4124,6 @@ tr.event-row-acked:hover {
     font-size: 1.2rem;
   }
 
-  .settings-tabs {
-    overflow-x: auto;
-    -webkit-overflow-scrolling: touch;
-  }
-
   .settings-tab {
     white-space: nowrap;
     padding: 8px 14px;
@@ -5865,38 +5861,51 @@ tr.event-row-acked:hover {
 
 /* ── Active Findings Badge (SystemCard) ──────────────── */
 .active-findings-badge {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 6px 10px;
-  margin: 6px 0;
-  background: var(--surface-alt, rgba(239, 68, 68, 0.08));
-  border: 1px solid var(--border, #334155);
-  border-left: 3px solid #ef4444;
-  border-radius: 6px;
-  font-size: 0.82rem;
+  display: grid;
+  width: 100%;
+  text-align: left;
+  gap: 4px;
+  background: transparent;
+  color: var(--text);
+  border: 0;
+  border-top: 1px solid var(--border);
+  font: inherit;
+  font-size: .85rem;
+  padding: 12px 0 0;
+  margin-top: 14px;
+  cursor: pointer;
 }
-.active-findings-count {
-  font-weight: 700;
-  color: #ef4444;
-  white-space: nowrap;
+.card-name {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  text-align: left;
+  font: inherit;
+  overflow-wrap: anywhere;
+  cursor: pointer;
 }
-.active-findings-breakdown {
+.active-findings-badge:hover strong, .card-name:hover { text-decoration: underline; }
+.active-findings-badge:focus-visible, .card-name:focus-visible { outline: 2px solid var(--accent); outline-offset: 4px; }
+.card-findings-count, .card-findings-detail {
   display: flex;
-  gap: 6px;
+  gap: 2px 8px;
+  align-items: baseline;
   flex-wrap: wrap;
-  font-size: 0.76rem;
-  color: var(--text-muted, #94a3b8);
 }
-.active-findings-breakdown span {
-  padding: 1px 6px;
-  border-radius: 4px;
-  font-weight: 600;
-}
-.af-critical { background: rgba(239, 68, 68, 0.18); color: #fca5a5; }
-.af-high { background: rgba(249, 115, 22, 0.18); color: #fdba74; }
-.af-medium { background: rgba(234, 179, 8, 0.18); color: #fde047; }
-.af-low { background: rgba(148, 163, 184, 0.12); color: #94a3b8; }
+.card-findings-count strong, .card-findings-count span:last-child { color: #b1bcff; }
+.card-findings-count span:last-child { margin-left: auto; }
+.card-findings-count span:first-of-type, .card-findings-detail { font-size: .77rem; color: var(--text-muted); }
+.card-findings-detail span + span::before { content: '· '; }
+.opened-here, .assessment-age { color: var(--yellow); }
+.assessment-age { font-size: .78rem; margin-bottom: .3rem; }
+.discovery-intro { font-size: .88rem; max-width: 85ch; margin: 6px 0; }
+.discovery-card .discovery-meta-tag { white-space: normal; overflow-wrap: anywhere; min-width: 0; max-width: 100%; }
+.findings-panel { scroll-margin-top: 1rem; }
+.findings-panel:focus { outline: 2px solid var(--accent); outline-offset: 4px; }
+.active-issues-banner { flex-wrap: wrap; background: var(--surface); border-color: var(--border); }
+.active-issues-banner:hover { background: var(--bg-hover); }
+.active-issues-count { color: var(--text); white-space: normal; }
 
 /* ── Resolution Evidence (DrillDown Findings) ─────────── */
 .finding-resolution-evidence {
@@ -7145,4 +7154,25 @@ dialog.mark-ok-overlay::backdrop { background: transparent; }
   .attention-panel, .attention-edit, .attention-deps { padding: 12px; }
   .attention-detail { padding: 0 0 6px; }
   .attention-filters button { font-size: .78rem; padding: 5px 6px; }
+}
+
+/* A suggestion represents a whole system and can list many services. */
+.discovery-card-header, .discovery-card-event-count, .discovery-status-filters,
+.discovery-batch-bar, .discovery-batch-actions, .discovery-card-dates,
+.discovery-card-actions { flex-wrap: wrap; }
+.discovery-card-name { flex: 1 1 220px; }
+.discovery-card-title { overflow-wrap: anywhere; }
+.discovery-card-meta-row, .discovery-card-event-count, .discovery-card-dates,
+.discovery-merge-group { min-width: 0; max-width: 100%; }
+.discovery-name-input, .discovery-merge-select { min-width: 0; }
+.discovery-card .discovery-meta-tag { display: inline-block; }
+.discovery-meta-label { margin-right: 6px; white-space: nowrap; }
+.discovery-card-actions > .field-hint { flex: 1 1 220px; }
+@media (max-width: 640px) {
+  .discovery-name-input { width: 100%; }
+  .discovery-card-actions > .field-hint { flex-basis: 100%; }
+  .discovery-card-actions .btn, .discovery-card-actions select { min-height: 36px; }
+  .discovery-card-actions > * { flex: 1 0 100%; max-width: none; }
+  .discovery-merge-select { flex: 1; max-width: none; }
+  .discovery-batch-actions { margin-left: 0; }
 }

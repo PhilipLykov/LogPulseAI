@@ -4,7 +4,7 @@ import { selected, type Example } from './metaEvidence.js';
 
 type Card = Pick<OpenFinding,'id'|'text'|'criterion_slug'>;
 type Claim = FindingCandidate | Card;
-type Source = { id:string; owner:string; host:string|null; source_ip:string|null; log_source_id:string|null };
+type Source = { program:string|null; id:string; owner:string; host:string|null; source_ip:string|null; log_source_id:string|null };
 const uuid = /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i;
 
 /**
@@ -47,6 +47,15 @@ export function findingScope(db:Knex, window:{system_id:string;from_ts:string;to
       if (!resolved) for (let k=0;k<i;k++) consider(a,candidates[k]);
       for (const b of cards) consider(a,b);
     }
+    await load(needed,prior,resolved);
+  }
+
+  async function prepareActivity(pairs:{claim:FindingCandidate;card:Card}[]) {
+    const ids = pairs.flatMap(p=>current(p.claim));
+    await load(new Set(ids),new Map(pairs.map(p=>[p.card.id,p.card])),false);
+  }
+
+  async function load(needed:Set<string>,prior:Map<string,Card>,resolved:boolean) {
     if (!needed.size) return;
 
     const reads:Knex.QueryBuilder[] = [];
@@ -55,11 +64,11 @@ export function findingScope(db:Knex, window:{system_id:string;from_ts:string;to
       reads.push(db('events').where('system_id',window.system_id)
         .where('timestamp','>=',lo).where('timestamp','<',hi).whereIn('id',ids)
         .whereNull('acknowledged_at').whereNotNull('scored_at')
-        .select('id','host','source_ip','log_source_id',db.raw('?::text AS owner',[owner])));
+        .select('id','host','source_ip','log_source_id','program',db.raw('?::text AS owner',[owner])));
     };
     read('',window.from_ts,window.to_ts,[...needed].filter(id=>!sources.get('')?.has(id)));
     if (prior.size) {
-      // The callers supply at most 30 open or 50 resolved cards. Bind each
+      // The callers supply at most 60 open or 50 resolved cards. Bind each
       // event lookup to its own original window (including microseconds).
       const original = await db('findings as f').join('meta_results as m','m.id','f.meta_result_id')
         .join('windows as w','w.id','m.window_id')
@@ -85,9 +94,14 @@ export function findingScope(db:Knex, window:{system_id:string;from_ts:string;to
       const tuple = [row.host,row.source_ip,row.log_source_id];
       // Missing, duplicate or mixed evidence cannot attest a single sender.
       const known = !byId.has(row.id) && tuple.every(v=>v?.trim() && v.trim()!=='-');
-      byId.set(row.id,known ? JSON.stringify(tuple) : undefined);
+      // Different services on the same node can report identical failures.
+      // PID-only labels change on restart. Keep legacy sources with no tag
+      // comparable to each other, never to a known, named program.
+      const program = row.program?.trim().replace(/\[\d+\]$/,'');
+      const service = program && !/^(?:-|\d+)$/.test(program) ? program : null;
+      byId.set(row.id,known ? JSON.stringify([...tuple,service]) : undefined);
     }
   }
 
-  return {prepare,matches};
+  return {prepare,prepareActivity,matches};
 }

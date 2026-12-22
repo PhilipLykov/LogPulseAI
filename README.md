@@ -35,6 +35,13 @@ Configurable PII masking with 11 built-in categories, custom regex patterns, fie
 
 ---
 
+## New in 0.11.1-beta
+
+Compare the latest window with [open findings across all windows](docs/window-and-discovery.md).
+Use **Event history** in the top bar to explore repeats, or **Find tools** to locate
+a feature by name or keyword. **Discovery** now suggests a whole system with
+its observed services. Review the sender once, even when new programs appear.
+
 ## New in 0.11.0-beta
 
 Inspect event history, review potentially overbroad exclusions and track incidents
@@ -55,7 +62,7 @@ Migration 042 adds a prioritized incident board, five Mark as OK modes, explicit
 system dependencies and measured resource deadlines. See the [operator guide](docs/attention.md)
 for the upgrade order, telemetry inputs, evidence limits and acknowledgement workflow.
 
-Open [Event history](docs/event-history.md) from an event to compare exact and
+Open [Event history](docs/event-history.md) from the top bar or an event to compare exact and
 similar messages across systems. Use the timeline, weekday heatmap and arrival
 time to investigate recurrence and delayed reports. The [Telegram guide](docs/attention.md#telegram-and-delayed-reports)
 explains corroboration, sender attribution and evidence of a return.
@@ -69,7 +76,7 @@ restart analysis separately for each system. General analysis remains active.
 ### AI-Powered Analysis
 
 - **6-Criteria Event Scoring** — Eligible events receive assessments from local evidence, reusable template decisions or the model across IT Security, Performance Degradation, Failure Prediction, Anomaly Detection, Compliance/Audit, and Operational Risk. Each criterion uses a dedicated, tunable system prompt so domain experts can calibrate the AI's judgment without touching code.
-- **Meta-Analysis with Findings** — A sliding-window pipeline aggregates per-event scores into holistic assessments, producing structured findings with full lifecycle management: automatic deduplication (TF-IDF + Jaccard similarity + LLM-level duplicate prevention), severity decay, and auto-resolution when issues no longer recur. Findings now carry optional AI confidence (0-1) and MITRE ATT&CK technique IDs when relevant.
+- **Meta-Analysis with Findings** — A sliding-window pipeline aggregates per-event scores into holistic assessments, producing structured findings with full lifecycle management: automatic deduplication (TF-IDF + Jaccard similarity + LLM-level duplicate prevention), severity tracking, and a review queue with links to the original analysis windows. Findings now carry optional AI confidence (0-1) and MITRE ATT&CK technique IDs when relevant.
 - **Content-Based Severity Enrichment** — Syslog header severity is often inaccurate (e.g., Docker logs everything as "info"). The platform scans message bodies for error/warning indicators and upgrades severity automatically, so events like `error: permission denied` are correctly classified.
 - **RAG "Ask AI"** — Natural language interface to query your entire event history. Ask questions like *"Were there any failed SSH logins last night?"* or *"Summarize the Docker container issues from the past week"* with persistent chat history.
 - **Token Optimization** — Intelligent deduplication via template extraction, score caching, severity pre-filtering, and configurable batch sizing reduce LLM costs by up to 80% without sacrificing analysis quality. Real-time usage tracking with per-model cost estimation keeps spending visible. If the provider reports exhausted credits, analysis pauses instead of writing fake zero scores, then retries automatically after the balance is restored.
@@ -110,7 +117,7 @@ restart analysis separately for each system. General analysis remains active.
 ### Enterprise-Grade Features
 
 - **Multi-System Monitoring** — Monitor unlimited systems from a single deployment. Each system has independent log source selectors (regex-based field matching with priority ordering), retention policies, and AI analysis pipelines.
-- **Automatic System Discovery** — Unmatched incoming events are automatically buffered and grouped by host, source IP, and program. The system detects new log sources, generates smart names, filters noise with configurable thresholds and regex ignore patterns, checks for existing system affinity, and presents suggestions in a dashboard banner. Users can accept (creates a new system + log source), merge into an existing system, or dismiss suggestions — all from the UI. Fully configurable: group-by toggles, minimum event threshold, rate filters, buffer TTL, and auto-accept mode.
+- **Automatic System Discovery** — Group buffered events by stable sender identity. Review one suggestion per system with its observed services. Accept a new system, merge with an existing one or dismiss it. Configure host and IP grouping, thresholds, retention and automatic acceptance in [Discovery](docs/window-and-discovery.md#review-a-sender-once).
 - **DST-Aware Timezone Support** — Each monitored system can specify an IANA timezone (e.g., `Europe/Berlin`) for automatic DST-aware timestamp correction. The system computes the correct UTC offset at each event's timestamp, handling summer/winter time transitions automatically. Three-mode picker: None, IANA Timezone (DST-aware), or Fixed UTC offset.
 - **Auto Timezone Detection Assistant** — For non-ES systems, the system can propose timezone settings by comparing event `timestamp` vs `received_at` drift (minimum 20 events over at least 3 hours). The UI shows confidence stats, suggested offset, and optional IANA timezone before applying changes.
 - **Flexible Log Source Matching with OR Groups** — Regex-based selectors match incoming events to systems by any combination of fields (host, source_ip, service, program, facility). Multiple AND-condition groups can be combined with OR logic, enabling complex routing like "match (host=web-01 AND program=nginx) OR (host=web-02 AND program=nginx)". Priority ordering ensures specific rules take precedence over catch-all rules.

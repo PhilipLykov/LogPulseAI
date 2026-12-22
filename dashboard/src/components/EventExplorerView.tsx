@@ -13,7 +13,12 @@ import { MultiSelect } from './MultiSelect';
 import { EuDateInput } from './EuDateInput';
 import { euToIso, isoToEu } from '../utils/dateTime';
 
+type System = { id:string; name:string; event_source?:string };
 interface Props {
+  historyMode:boolean;
+  systems:System[];
+  initialSystem?:System;
+  onBack?:()=>void;
   onAuthError: () => void;
 }
 
@@ -132,12 +137,15 @@ function eventToClipboardText(e: LogEvent): string {
   return lines.join('\n');
 }
 
-export function EventExplorerView({ onAuthError }: Props) {
+export function EventExplorerView({ onAuthError, historyMode, systems, initialSystem, onBack }: Props) {
+  // Both modes share the same search, including filters, page and receipt cutoff.
+  const [initial] = useState(() => initialSystem ? { ...EMPTY, system_id:initialSystem.id } : EMPTY);
+  const external = new Set(systems.filter(s => s.event_source === 'elasticsearch').map(s => s.id));
   // ── Facets (for filter dropdowns) ────────────────────────
   const [facets, setFacets] = useState<EventFacets | null>(null);
 
   // Edits stay separate from the filters that produced the visible page.
-  const [draft, setDraft] = useState(EMPTY);
+  const [draft, setDraft] = useState(initial);
   const [result, setResult] = useState<Results | null>(null);
   const [loading, setLoading] = useState<'search' | 'count' | null>(null);
   const [error, setError] = useState('');
@@ -233,21 +241,21 @@ export function EventExplorerView({ onAuthError }: Props) {
 
   useEffect(() => {
     let mounted = true;
-    searchInputRef.current?.focus();
+    searchInputRef.current?.focus({preventScroll:true});
     // Cancel React's development preflight before it can issue duplicate reads.
     queueMicrotask(() => {
       if (!mounted) return;
       fetchEventFacets().then(data => { if (mounted) setFacets(data); }).catch(err => {
         if (mounted && err.message?.includes('Authentication')) onAuthError();
       });
-      void doSearch(EMPTY);
+      void doSearch(initial);
     });
     return () => {
       mounted = false;
       active.current?.controller.abort();
       active.current = null;
     };
-  }, [doSearch, onAuthError]);
+  }, [doSearch, initial, onAuthError]);
 
   const changed = !!result && JSON.stringify(result.filters) !== JSON.stringify(draft);
   const locked = !!loading || changed;
@@ -313,6 +321,8 @@ export function EventExplorerView({ onAuthError }: Props) {
   const jump = Number(pageInput);
   const canJump = totalPages != null && Number.isInteger(jump) && jump >= 1 && jump <= totalPages && jump !== page;
   const activeHighlight = result?.filters.q_mode === 'contains' ? result.filters.q.trim() : '';
+  const appliedSystem = result?.filters.system_id;
+  const systemName = (id:string) => systems.find(s => s.id === id)?.name ?? facets?.systems.find(s => s.id === id)?.name ?? id;
   const hasActiveFilters = result && JSON.stringify(result.filters) !== JSON.stringify(EMPTY);
 
   /** Render message with optional keyword highlighting. */
@@ -323,6 +333,13 @@ export function EventExplorerView({ onAuthError }: Props) {
 
   return (
     <div className="event-explorer">
+      <div className="ee-heading">
+        {initialSystem && onBack && <button className="link-button" type="button" onClick={onBack}>← Back to {initialSystem.name}</button>}
+        <h2>{historyMode ? 'Event history' : 'Events'}</h2>
+        {historyMode
+          ? <p>Choose a message to see repeats over 24 hours, 7 days, a month or a year. Compare similar messages by system, weekday and hour.</p>
+          : <p>Select a row for details and tracing. Use <strong>Event history</strong> to see when a message repeats.</p>}
+      </div>
       {/* ── Search bar ───────────────────────────────────── */}
       <div className="ee-search-bar">
         <div className="ee-search-input-group">
@@ -370,6 +387,8 @@ export function EventExplorerView({ onAuthError }: Props) {
             <label htmlFor="ee-system">System</label>
             <select id="ee-system" value={draft.system_id} onChange={(e) => edit({ system_id: e.target.value })}>
               <option value="">All systems</option>
+              {draft.system_id && !facets?.systems.some(s => s.id === draft.system_id) &&
+                <option value={draft.system_id}>{systemName(draft.system_id)}</option>}
               {facets?.systems.map((s) => (
                 <option key={s.id} value={s.id}>{s.name}</option>
               ))}
@@ -450,6 +469,7 @@ export function EventExplorerView({ onAuthError }: Props) {
             {result.received_through && (
               <span className="ee-showing" title="Search again to include new arrivals."> · Received through {formatEuDate(result.received_through)}</span>
             )}
+            {appliedSystem && <span className="ee-showing"> · {systemName(appliedSystem)}</span>}
             {hasActiveFilters && <span className="ee-filtered-badge">Filtered</span>}
             {result.applied_from ? (
               <span className="ee-showing"> · From {formatEuDate(result.applied_from)} (30-day default)</span>
@@ -474,7 +494,29 @@ export function EventExplorerView({ onAuthError }: Props) {
       )}
 
       {/* ── Results table ────────────────────────────────── */}
-      {result && result.events.length > 0 && (
+      {result && result.events.length > 0 && (historyMode ? (
+        <ul className="eh-picker" aria-label="Choose a reference event">
+          {result.events.map(e => (
+            <li key={e.system_id+'/'+e.id+'/'+e.timestamp}>
+              {external.has(e.system_id)
+                ? <span className="ee-unavailable">{systemName(e.system_id)} · History unavailable for external events.</span>
+                : <EventHistoryButton event={e}>
+                  <span className="eh-pick-event">
+                    <span className="eh-pick-meta">
+                      <time dateTime={e.timestamp}>{formatEuDate(e.timestamp)}</time>
+                      <strong>{e.system_name ?? systemName(e.system_id)}</strong>
+                      {e.host && <span>{e.host}</span>}
+                      {e.program && <span>{e.program}</span>}
+                      {e.severity && <span className={`severity-badge ${e.severity.toLowerCase()}`}>{e.severity}</span>}
+                      {e.acknowledged_at && <span className="ee-ack-badge">ACK</span>}
+                    </span>
+                    <span className="eh-pick-text">{renderMessage(e.message)}</span>
+                  </span>
+                </EventHistoryButton>}
+            </li>
+          ))}
+        </ul>
+      ) : (
         <div className="table-responsive">
           <table className="events-table ee-table" aria-label="Event search results">
             <thead>
@@ -528,6 +570,7 @@ export function EventExplorerView({ onAuthError }: Props) {
                     onClick={() => toggleRow(eventKey)}
                     tabIndex={0}
                     onKeyDown={(ev) => {
+                      if (ev.target !== ev.currentTarget) return;
                       if (ev.key === 'Enter' || ev.key === ' ') {
                         ev.preventDefault();
                         toggleRow(eventKey);
@@ -535,11 +578,12 @@ export function EventExplorerView({ onAuthError }: Props) {
                     }}
                     aria-expanded={expandedRow === eventKey}
                   >
-                    <td style={{ whiteSpace: 'nowrap' }}>
-                      {formatEuDate(e.timestamp)}
+                    <td className="ee-when">
+                      <time dateTime={e.timestamp}>{formatEuDate(e.timestamp)}</time>
                       {e.acknowledged_at && (
                         <span className="ee-ack-badge" title={`Acknowledged at ${formatEuDate(e.acknowledged_at)}`}>ACK</span>
                       )}
+                      {!external.has(e.system_id) && <EventHistoryButton event={e}/>}
                     </td>
                     <td>
                       <span className="ee-system-tag">{e.system_name ?? '\u2014'}</span>
@@ -665,7 +709,6 @@ export function EventExplorerView({ onAuthError }: Props) {
                           )}
 
                           <div className="ee-detail-actions">
-                            <EventHistoryButton event={e}/>
                             <button
                               className={`btn btn-sm ${copiedId === e.id ? 'btn-success-outline' : 'btn-outline'}`}
                               onClick={(ev) => { ev.stopPropagation(); handleCopyEvent(e); }}
@@ -697,7 +740,7 @@ export function EventExplorerView({ onAuthError }: Props) {
             </tbody>
           </table>
         </div>
-      )}
+      ))}
 
       {/* ── Empty state ──────────────────────────────────── */}
       {result && result.events.length === 0 && !loading && (

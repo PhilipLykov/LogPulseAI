@@ -1,3 +1,4 @@
+import { DashboardUpdate } from './components/DashboardUpdate';
 import { useEffect, useState, useCallback, useRef } from 'react';
 import {
   type DashboardSystem,
@@ -23,9 +24,11 @@ import { EventExplorerView } from './components/EventExplorerView';
 import { AskAiPanel } from './components/AskAiPanel';
 import { hasPermission } from './utils/permissions';
 import { canManageNormalRules } from './utils/normalBehavior';
+import { FindTools } from './components/FindTools';
 import './index.css';
+import './navigation.css';
 
-type View = 'dashboard' | 'settings' | 'ai-usage' | 'events';
+type View = 'dashboard' | 'settings' | 'ai-usage' | 'events' | 'history';
 
 function dashboardSession(currentUser: CurrentUser | null, validating = false) {
   return { currentUser, validating, sessionCurrent: captureSession(currentUser?.id) };
@@ -96,6 +99,7 @@ function Dashboard({ session, handleLogout }: {
   const { currentUser, sessionCurrent } = session;
   const [view, setView] = useState<View>('dashboard');
   const [systems, setSystems] = useState<DashboardSystem[]>([]);
+  const [reviewFindings, setReviewFindings] = useState(false);
   const [selectedSystem, setSelectedSystem] = useState<DashboardSystem | null>(null);
   // A committed ACK or recalculation invalidates both the card and the open
   // details. Only a successful, current dashboard response can restore them.
@@ -201,10 +205,11 @@ function Dashboard({ session, handleLogout }: {
     setSelectedSystem(null);
   };
 
-  const switchToEvents = () => {
-    setView('events');
-    setSelectedSystem(null);
+  const showSettings = (tab:string) => {
+    setSettingsInitialTab(tab);
+    switchToSettings();
   };
+  const canSeeEvents = hasPermission(currentUser, 'events:view');
 
   // Permission checks for UI visibility
   // Include custom roles with only one of the tabs supported by SettingsView.
@@ -225,7 +230,7 @@ function Dashboard({ session, handleLogout }: {
         <div className="header-left">
           <h1>
             <span>Log</span>Pulse AI
-            <span className="version-tag">v0.11.0-beta</span>
+            <span className="version-tag">v0.11.1-beta</span>
           </h1>
           <nav className="header-nav" role="tablist" aria-label="Main navigation">
             <button
@@ -236,14 +241,12 @@ function Dashboard({ session, handleLogout }: {
             >
               Dashboard
             </button>
-            <button
-              className={`nav-tab${view === 'events' ? ' active' : ''}`}
-              onClick={switchToEvents}
-              role="tab"
-              aria-selected={view === 'events'}
-            >
-              Events
-            </button>
+            {canSeeEvents && <>
+              <button className={`nav-tab${view === 'events' ? ' active' : ''}`}
+                onClick={() => setView('events')} role="tab" aria-selected={view === 'events'}>Events</button>
+              <button className={`nav-tab${view === 'history' ? ' active' : ''}`}
+                onClick={() => setView('history')} role="tab" aria-selected={view === 'history'}>Event history</button>
+            </>}
             {canViewAiUsage && (
               <button
                 className={`nav-tab${view === 'ai-usage' ? ' active' : ''}`}
@@ -265,6 +268,17 @@ function Dashboard({ session, handleLogout }: {
               </button>
             )}
           </nav>
+          <FindTools links={[
+            {title:'Event history', description:'Repeats, similar messages, timeline and heatmap', keywords:'frequency recurrence periodicity история периодичность повторы карта', show:canSeeEvents, open:()=>setView('history')},
+            {title:'Search events', description:'Messages, filters and traces', keywords:'логи события поиск', show:canSeeEvents, open:()=>setView('events')},
+            {title:'Incidents and service map', description:'Needs action, review and related systems', keywords:'инциденты связи',show:canSeeEvents && hasPermission(currentUser,'dashboard:view'),open:switchToDashboard},
+            {title:'Systems and sources',description:'Add a system or edit its routing and description',keywords:'источники системы',show:hasPermission(currentUser,'systems:view'),open:()=>showSettings('systems')},
+            {title:'System discovery',description:'Review new senders and their services',keywords:'source autodiscovery автообнаружение поиск источников',show:hasPermission(currentUser,'systems:view'),open:()=>showSettings('discovery')},
+            {title:'Mark as OK',description:'Review normal behavior rules and their impact',keywords:'правила шум исключения',show:canManageNormalRules(currentUser),open:()=>showSettings('normal-behavior')},
+            {title:'Notifications',description:'Alert thresholds and Telegram delivery',keywords:'тревоги уведомления телеграм',show:hasPermission(currentUser,'notifications:view'),open:()=>showSettings('notifications')},
+            {title:'AI models',description:'Provider and analysis settings',keywords:'модели промпты',show:hasPermission(currentUser,'ai_config:view'),open:()=>showSettings('ai-model')},
+            {title:'AI usage',description:'Requests, tokens and cost',keywords:'цена расходы стоимость',show:canViewAiUsage,open:switchToAiUsage},
+          ]} />
         </div>
         <div className="header-actions">
           {view === 'dashboard' && lastRefreshed && (
@@ -295,11 +309,14 @@ function Dashboard({ session, handleLogout }: {
           </button>
         </div>
       </header>
+      <DashboardUpdate />
 
       {error && <div className="error-msg" role="alert">{error}</div>}
 
-      {view === 'events' ? (
-        <EventExplorerView onAuthError={handleLogout} />
+      {canSeeEvents && (view === 'events' || view === 'history') ? (
+        <EventExplorerView onAuthError={handleLogout} historyMode={view === 'history'}
+          initialSystem={selectedSystem?.event_source === 'postgresql' ? selectedSystem : undefined}
+          onBack={selectedSystem ? () => setView('dashboard') : undefined} systems={systems} />
       ) : view === 'ai-usage' ? (
         <LlmUsageView onAuthError={handleLogout} />
       ) : view === 'settings' ? (
@@ -308,6 +325,8 @@ function Dashboard({ session, handleLogout }: {
       ) : selectedSystem ? (
         <DrillDown
           system={selectedSystem}
+          focusFindings={reviewFindings}
+          onHistory={() => { setReviewFindings(false); setView('history'); }}
           onBack={() => setSelectedSystem(null)}
           onAuthError={handleLogout}
           currentUser={currentUser}
@@ -344,7 +363,7 @@ function Dashboard({ session, handleLogout }: {
           )}
 
           {lastRefreshed && systems.length > 0 && hasPermission(currentUser, 'dashboard:view') && hasPermission(currentUser, 'events:view') && (
-            <IncidentPanel systems={systems} refreshed={lastRefreshed} onOpen={setSelectedSystem}
+            <IncidentPanel systems={systems} refreshed={lastRefreshed} onOpen={s=>{ setReviewFindings(false); setSelectedSystem(s); }}
               canViewMap={hasPermission(currentUser, 'systems:view')}
               canManageMap={hasPermission(currentUser, 'systems:manage') && hasPermission(currentUser, 'events:acknowledge')}
               sessionCurrent={sessionCurrent} onAuthError={handleLogout}
@@ -352,10 +371,10 @@ function Dashboard({ session, handleLogout }: {
               canAcknowledge={hasPermission(currentUser, 'events:acknowledge')} />
           )}
 
-          {discoveryCount > 0 && (
+          {discoveryCount > 0 && hasPermission(currentUser, 'systems:view') && (
             <div className="discovery-banner" role="status">
               <span>
-                <strong>{discoveryCount}</strong> new log source{discoveryCount !== 1 ? 's' : ''} detected
+                <strong>{discoveryCount}</strong> new system{discoveryCount !== 1 ? 's' : ''} to review
               </span>
               <button className="btn btn-sm" onClick={() => { setSettingsInitialTab('discovery'); setView('settings'); }}>
                 Review Suggestions
@@ -371,7 +390,9 @@ function Dashboard({ session, handleLogout }: {
                 scoresStale={staleScores.has(s.id)}
                 scoreBusy={busySystems.has(s.id)}
                 reviewUpdate={scoreNotices.get(s.id)?.review}
-                onClick={() => setSelectedSystem(s)}
+                refreshedAt={lastRefreshed}
+                onReview={() => { setReviewFindings(true); setSelectedSystem(s); }}
+                onClick={() => { setReviewFindings(false); setSelectedSystem(s); }}
               />
             ))}
           </div>

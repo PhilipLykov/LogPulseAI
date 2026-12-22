@@ -17,12 +17,14 @@ const server = require('./fixture.cjs');
     p.setDefaultTimeout(5000);
     const errors=[], writes=[], prompts=[];
     const systemId='aa222222-2222-4222-a222-222222222222';
-    const config={enabled:true,group_by_host:true,group_by_ip:true,split_by_program:true,
+    const config={enabled:true,group_by_host:true,group_by_ip:true,split_by_program:false,
       min_events_threshold:5,min_rate_per_hour:1,buffer_ttl_hours:24,auto_accept:false,ignore_patterns:[]};
     let viewer=false, allow=true, failOn=Infinity, release;
     let pending=[1,2,3].map(n=>({id:'lab-'+n,status:'pending',suggested_name:'Host '+n,
       host_pattern:'lab-'+n,ip_pattern:'192.0.2.'+n,program_patterns:['daemon'],sample_messages:['Synthetic sample'],
       event_count:10,first_seen_at:new Date().toISOString(),last_seen_at:new Date().toISOString()}));
+    pending[0].program_patterns=Array.from({length:25},(_,i)=>'service-example-'+i);
+    pending[0].event_count=322686;
     p.on('pageerror',e=>errors.push(e.message));
     p.on('dialog',d=>{prompts.push(d.message());return allow?d.accept():d.dismiss()});
     await p.route('**/*',async r=>{
@@ -62,6 +64,36 @@ const server = require('./fixture.cjs');
     await p.goto(url);await enter();
     const names=panel.getByLabel('Suggested system name');
     const first=panel.locator('.discovery-card').first();
+    const fits=async()=>{
+      const metrics=await first.evaluate(card=>{
+        const box=sel=>card.querySelector(sel).getBoundingClientRect();
+        const name=box('.discovery-name-input'), count=box('.discovery-card-event-count');
+        const label=Array.from(card.querySelectorAll('.discovery-meta-label')).at(-1);
+        const bounds=card.getBoundingClientRect();
+        return {
+          documentFits:document.body.scrollWidth<=innerWidth,
+          separate:name.right<=count.left || name.bottom<=count.top,
+          labelFits:label.getClientRects().length===1,
+          controlsFit:[...card.querySelectorAll('input,select,button')].every(el=>{
+            const b=el.getBoundingClientRect();
+            return b.left>=bounds.left && b.right<=bounds.right;
+          }),
+        };
+      });
+      assert.deepEqual(metrics,{documentFits:true,separate:true,labelFits:true,controlsFit:true});
+    };
+    await p.setViewportSize({width:390,height:844});
+    await fits();
+    await first.locator('.discovery-card-checkbox').check();
+    const mobileTarget=first.getByLabel('Merge into system');
+    await mobileTarget.selectOption(systemId);
+    await fits();
+    await mobileTarget.selectOption('');
+    await first.locator('.discovery-card-checkbox').uncheck();
+    for (const width of [768,1024,1366]) {
+      await p.setViewportSize({width,height:900});
+      await fits();
+    }
     const draft='Проверка 01';
     await names.first().fill(draft);
     await btn('All').click();await first.waitFor();

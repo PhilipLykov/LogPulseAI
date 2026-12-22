@@ -123,4 +123,34 @@ test('ordinary findings require compatible outcomes and an unambiguous reporting
       assert.ok(rows.every(r=>r.occurrence_count===1));
     }
   });
+  await t.test('an exact repeat outside prompt history still needs the same emitting service',async()=>{
+    for (const program of ['app','other-daemon']) {
+      await run('batch',first,{});
+      await db('events').where('id',ids[1]).update({program,
+        timestamp:db.raw("(SELECT from_ts FROM windows WHERE id='2')+interval '2 seconds'")});
+      await db('findings').update({key_event_ids:JSON.stringify([ids[0]]),
+        last_seen_at:db.raw("now()-interval '1 day'")});
+      await pg.exec(`INSERT INTO findings(id,system_id,status,severity,text,last_seen_at)
+        SELECT 'filler-'||n,'a','open','low','unrelated '||n,now() FROM generate_series(1,35) n`);
+      await metaAnalyzeWindow(db,llm,'2');
+      const matches=await db('findings').where({text:first}).orderBy('occurrence_count','desc');
+      assert.equal(matches.length,program==='app'?1:2);
+      assert.equal(matches[0].occurrence_count,program==='app'?2:1);
+    }
+  });
+  await t.test('still-active evidence cannot refresh a different host or service',async()=>{
+    for(const [host,program,proven] of [['node','app',true],['node','other',false],['alias','app',false]] as const){
+      await run('batch',first,{});
+      await db('events').where('id',ids[1]).update({host,program,
+        timestamp:db.raw("(SELECT from_ts FROM windows WHERE id='2')+interval '1 second'")});
+      await db('findings').update({key_event_ids:JSON.stringify([ids[0]]),consecutive_misses:4});
+      await metaAnalyzeWindow(db,{async metaAnalyze(events:any[]){
+        const answer=await llm.metaAnalyze(events);
+        Object.assign(answer.result,{findings:[],stillActiveFindingIndices:[0],activeEvidence:[{index:0,event_refs:[1]}]});
+        return answer;
+      }} as any,'2');
+      assert.equal((await db('findings').first()).consecutive_misses,proven?0:4);
+    }
+  });
+
 });

@@ -37,7 +37,7 @@ const tick=p=>p.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requ
       CREATE TABLE discovery_suggestions(id uuid DEFAULT gen_random_uuid(),group_key text UNIQUE,suggested_name text,host_pattern text,
         ip_pattern text,program_patterns jsonb, sample_messages jsonb,event_count int,first_seen_at timestamptz,last_seen_at timestamptz,
         status text,dismissed_until timestamptz,merge_target_id uuid,created_at timestamptz,updated_at timestamptz);
-      CREATE TABLE findings(id text,system_id uuid,status text,severity text,text text,created_at timestamptz,acknowledged_at timestamptz,acknowledged_by text,key_event_ids jsonb);
+      CREATE TABLE findings(id text,system_id uuid,status text,severity text,text text,created_at timestamptz,acknowledged_at timestamptz,acknowledged_by text,key_event_ids jsonb,meta_result_id uuid);
       INSERT INTO findings VALUES ('open-id','${A}','open','critical','Old open incident',now()-interval '1 day',NULL,NULL,'["${uid}"]');
       INSERT INTO findings SELECT i::text,'${A}','resolved','low','Resolved case '||i,now()-i*interval '1 second' FROM generate_series(1,200) i;
       CREATE TABLE windows(id uuid,system_id uuid,trigger text,from_ts timestamptz,to_ts timestamptz,created_at timestamptz);

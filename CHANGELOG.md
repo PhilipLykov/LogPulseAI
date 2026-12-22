@@ -5,6 +5,13 @@ All notable changes to LogPulse AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.1-beta] - 2026-12-22
+
+- Separate the latest assessment from all open findings. Show newly opened findings, window age and original window references. Check producer identity when evaluating continued activity.
+- Add a top-level event history picker, row and system shortcuts, permission-aware tool search and an optional dashboard reload prompt.
+- Discover systems by sender identity. Retire superseded per-program suggestions, preserve manual decisions and prevent old clients from silently widening routes.
+- Keep the discovery controls and settings tabs accessible on narrow screens, including senders with many services.
+
 ## [0.11.0-beta] - 2026-12-22
 
 - Add service analysis modules, six-axis impact checks, an incident board, evidence-based relationship suggestions, dependency mapping and conservative cross-system grouping.

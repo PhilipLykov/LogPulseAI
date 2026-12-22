@@ -32,7 +32,7 @@ const A='aa222222-2222-4222-a222-222222222222',B='bb222222-2222-4222-a222-222222
       CREATE TABLE event_scores(event_id text,criterion_id int,score real,score_type text DEFAULT 'event',severity_label text,reason_codes jsonb,created_at timestamptz DEFAULT now());
       CREATE TABLE windows(id text PRIMARY KEY,system_id text,from_ts timestamptz,to_ts timestamptz,trigger text DEFAULT 'time',created_at timestamptz DEFAULT now());
       CREATE TABLE effective_scores(window_id text,system_id text,criterion_id int,meta_score real,max_event_score real,effective_value real,updated_at timestamptz);
-      CREATE TABLE findings(id text,system_id text,status text,severity text,created_at timestamptz);
+      CREATE TABLE findings(id text,system_id text,status text,severity text,created_at timestamptz,meta_result_id text);
       CREATE TABLE meta_results(id text,window_id text,meta_scores jsonb,key_event_ids jsonb);
       INSERT INTO windows VALUES ('00000000-0000-4000-8000-000000000003','${A}',now()-interval '1 hour',now()-interval '1 minute');
       INSERT INTO effective_scores VALUES ('00000000-0000-4000-8000-000000000003','${A}',1,0.2,0,0.2,now());

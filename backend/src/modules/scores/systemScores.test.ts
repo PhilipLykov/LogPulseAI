@@ -25,7 +25,7 @@ test('system scores use the latest automatic interval and match dashboard state'
     CREATE TABLE monitored_systems(id text PRIMARY KEY, name text, event_source text);
     INSERT INTO monitored_systems VALUES ('a','A','postgresql'),('b','B','postgresql');
     CREATE TABLE log_sources(id text, system_id text);
-    CREATE TABLE findings(system_id text, status text, severity text);
+    CREATE TABLE findings(system_id text, status text, severity text,meta_result_id text);
     CREATE TABLE windows(id text PRIMARY KEY, system_id text, from_ts timestamptz, to_ts timestamptz,
       trigger text, created_at timestamptz DEFAULT now());
     INSERT INTO windows(id,system_id,from_ts,to_ts,trigger)
@@ -45,7 +45,11 @@ test('system scores use the latest automatic interval and match dashboard state'
     ALTER TABLE events ADD COLUMN message text, ADD COLUMN host text, ADD COLUMN program text;
     CREATE TABLE normal_behavior_templates(system_id text,enabled boolean,pattern_regex text,host_pattern text,program_pattern text);
     CREATE TABLE meta_results(window_id text,meta_scores jsonb DEFAULT '{"it_security":0}');
+    ALTER TABLE meta_results ADD COLUMN id text;
     INSERT INTO meta_results VALUES ('1'),('2'),('4');
+    UPDATE meta_results SET id='m'||window_id;
+    INSERT INTO findings VALUES ('a','open','high','m1'),('a','open','medium','m4'),
+      ('a','acknowledged','critical','m3'),('a','resolved','low','m3'),('b','open','critical','m3');
   `);
   const routes = new Map<string, (q?:object) => Promise<any[]>>();
   const fake = {
@@ -60,6 +64,8 @@ test('system scores use the latest automatic interval and match dashboard state'
     score_display_window_days:30, reeval_window_days:2, reeval_max_events:350, unrelated:true,
   }});
   const [operatorCard] = await routes.get('/api/v1/dashboard/systems')!();
+  assert.deepEqual(operatorCard.active_findings,
+    {total:2,high:1,medium:1,low:0,info:0,critical:0,opened_in_window:0});
   assert.equal(operatorCard.score_display_window_days,30);
   assert.equal(operatorCard.reeval_window_days,2);
   assert.ok(!('unrelated' in operatorCard) && !('reeval_max_events' in operatorCard));
@@ -88,7 +94,12 @@ test('system scores use the latest automatic interval and match dashboard state'
   const provisional = await check('provisional');
   assert.deepEqual(provisional.it_security,{effective:0.25,meta:null,max_event:0.25});
   assert.equal(provisional.anomaly.effective,0);
-  await pg.exec("INSERT INTO meta_results VALUES ('3','{}')");
+  await pg.exec("INSERT INTO meta_results VALUES ('3','{}','m3')");
+  await db('findings').insert({system_id:'a',status:'open',severity:'low',meta_result_id:'m3'});
+  const [latestCard,otherCard] = await routes.get('/api/v1/dashboard/systems')!();
+  assert.equal(latestCard.active_findings.opened_in_window,1);
+  assert.equal(latestCard.active_findings.total,3);
+  assert.equal(otherCard.active_findings.opened_in_window,0);
   assert.deepEqual(await check('provisional'),provisional);
   assert.equal((await api())[0].event_only,true);
   await pg.exec("UPDATE events SET message='quiet' WHERE id='current'; INSERT INTO normal_behavior_templates VALUES (NULL,true,'^quiet$',NULL,NULL)");

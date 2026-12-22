@@ -100,19 +100,28 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         }
       }
 
-      // 5. Open findings per system (only unhandled — acknowledged are excluded)
-      const findingCountRows = await db('findings')
-        .where('status', 'open')
-        .groupBy('system_id', 'severity')
-        .select('system_id', 'severity', db.raw('COUNT(*)::int as cnt'));
+      // Count the operator backlog separately from findings first opened by
+      // this exact scheduled report. Publication time is not observation time.
+      // A late historical report, ACK or a different system can never qualify.
+      const latestReports = db('meta_results as m').join('windows as w','w.id','m.window_id')
+        .whereIn('w.id', current.map(s => s.window_id))
+        .select('m.id','w.system_id');
+      const findingCountRows = await db('findings as f')
+        .leftJoin(latestReports.as('recent'), function () {
+          this.on('recent.id','=','f.meta_result_id').andOn('recent.system_id','=','f.system_id');
+        })
+        .where('f.status','open')
+        .groupBy('f.system_id','f.severity')
+        .select('f.system_id','f.severity',db.raw('count(*)::int as cnt, count(recent.id)::int as opened'));
       const findingMap = new Map<string, Record<string, number>>();
       for (const row of findingCountRows) {
-        let entry = findingMap.get(row.system_id);
-        if (!entry) { entry = { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0 }; findingMap.set(row.system_id, entry); }
-        const count = Number(row.cnt) || 0;
-        const sev = (row.severity as string).toLowerCase();
-        if (sev in entry) entry[sev] = count;
-        entry.total += count;
+        const entry = findingMap.get(row.system_id) ??
+          { total: 0, critical: 0, high: 0, medium: 0, low: 0, info: 0, opened_in_window: 0 };
+        const sev = String(row.severity).toLowerCase();
+        if (['critical','high','medium','low','info'].includes(sev)) entry[sev] += row.cnt;
+        entry.total += row.cnt;
+        entry.opened_in_window += row.opened;
+        findingMap.set(row.system_id,entry);
       }
 
       // ── Assemble response ───────────────────────────────────
@@ -318,9 +327,13 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
       const rawLimit = Number(request.query.limit ?? 100);
       const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(1, rawLimit), 500) : 100;
 
-      let query = db('findings')
-        .where({ system_id: id })
-        .orderBy('created_at', 'desc')
+      let query = db('findings as f')
+        .leftJoin('meta_results as m','m.id','f.meta_result_id')
+        .leftJoin('windows as w',function () {
+          this.on('w.id','=','m.window_id').andOn('w.system_id','=','f.system_id');
+        })
+        .where({ 'f.system_id': id })
+        .orderBy('f.created_at', 'desc').orderBy('f.id','desc')
         .limit(limit);
 
       if (statusFilter === 'active') {
@@ -330,7 +343,7 @@ export async function registerDashboardRoutes(app: FastifyInstance): Promise<voi
         query = query.where({ status: statusFilter });
       }
 
-      const rows = await query.select('*');
+      const rows = await query.select('f.*','w.id as opened_window_id','w.to_ts as opened_window_end');
       const parsedRows = rows.map((row: any) => {
         const parseJson = (val: unknown) => {
           if (typeof val !== 'string') return val;

@@ -179,3 +179,9 @@ The owner requested that mistakes from the review become project rules. Follow t
 - Show one expandable group only with unambiguous evidence. Test a third candidate, unrelated high signals, late events, ACK and competing explanations. Never propagate closure or notification suppression through a proposed relationship.
 - Follow the [cross-system verification procedure](docs/cross-system-incidents.md) before changing thresholds.
 - Keep [service roles and operator confirmations](docs/service-map.md) scoped to the affected client and current evidence. Never infer that a standby failed from silence. Test stale decisions, incomplete coverage and an unrelated broken route.
+
+## Keep the time range and the producer visible
+
+- Validate the latest window, newly opened findings, the all-time open list and actionable incidents independently. Include a quiet window after an older failure, missing evidence, a low nonzero score, a delayed observation and an unrelated service with a similar warning. Keep original evidence reachable.
+- Treat a discovered system as a sender with many services. Test changed PIDs, two hosts behind a relay, a repeated hostname, missing fields, old pending records and explicit manual selectors. A service name alone cannot identify a system.
+- Check [discovery and history navigation](docs/window-and-discovery.md) in an authenticated fixture with long real-world lists, different roles, keyboard focus and multiple viewport widths. Verify the build actually served by the deployment address.

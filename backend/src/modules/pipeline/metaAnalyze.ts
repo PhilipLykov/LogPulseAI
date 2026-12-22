@@ -1,3 +1,4 @@
+import type { FindingCandidate } from './findingDedup.js';
 import { prepareMetaStep } from './incrementalMeta.js';
 import { excludesFromAnalysis } from './normalBehavior.js';
 import { scopedAttempt, groundAttempt } from '../attention/attemptScope.js';
@@ -712,6 +713,23 @@ export async function metaAnalyzeWindow(
     ? (await import('./findingScope.js')).findingScope(db,window,representatives) : undefined;
 
   if (metaCfg.finding_dedup_enabled && result.findings.length > 0) {
+    // The prompt budget is not the identity search horizon. Look outside it
+    // for exact repeats only. Never feed the extra rows back to the LLM.
+    const extraIds = new Set<string>();
+    if (scope && !options?.resetContext && context.openFindings.length >=
+        Math.min(30,metaCfg.max_open_findings_per_system)) {
+      const prior = await db('findings').where({system_id:system.id})
+        .whereIn('status',effectiveExcludeAcked ? ['open'] : ['open','acknowledged'])
+        .whereIn('fingerprint',[...new Set(grouped.ordinary.map(f=>computeFingerprint(f.text)))])
+        .whereNotIn('id',context.openFindings.map(f=>f._dbId))
+        .orderByRaw('last_seen_at DESC NULLS LAST, created_at DESC, id').limit(30)
+        .select('id','text','severity','criterion_slug','fingerprint','occurrence_count','consecutive_misses');
+      for (const old of prior) {
+        if (!grouped.ordinary.some(f => f.text===old.text && (f.criterion??null)===old.criterion_slug)) continue;
+        extraIds.add(old.id);
+        openFindingsForDedup.push(old);
+      }
+    }
     const units = guardUnits ? await unitMatchGuard(db,window,representatives,grouped.ordinary,openFindingsForDedup) : undefined;
     await scope?.prepare(grouped.ordinary,openFindingsForDedup,metaCfg.finding_dedup_threshold);
     const dedupResult = deduplicateFindings(
@@ -719,7 +737,8 @@ export async function metaAnalyzeWindow(
       openFindingsForDedup,
       metaCfg.finding_dedup_threshold,
       metaCfg.max_new_findings_per_window,
-      (a,b) => (!units || units(a,b)) && (!scope || scope.matches(a,b)),
+      (a,b) => (!('id' in b) || !extraIds.has(b.id) || a.text===b.text)
+        && (!units || units(a,b)) && (!scope || scope.matches(a,b)),
     );
     findingsToInsert = dedupResult.toInsert;
     findingsToUpdate = dedupResult.toUpdate;
@@ -1054,7 +1073,26 @@ export async function metaAnalyzeWindow(
     // refresh last_seen_at so they are clearly marked as recently observed.
     const stillActiveDbIds = new Set<string>();
     if (result.stillActiveFindingIndices.length > 0 && context.openFindings.length > 0) {
+      // A model citation proves neither the original host nor the service.
+      // Check the original and current windows in one scoped batch. Keep
+      // the original references intact for eventual recovery validation.
+      const proofs = new Map<number,{claim:FindingCandidate; card:OpenFinding}>();
+      const activity = guardUnits
+        ? (await import('./findingScope.js')).findingScope(trx,window,representatives) : undefined;
+      if (activity) {
+        for (const idx of result.stillActiveFindingIndices) {
+          const row = context.openFindings.find(f=>f.index===idx);
+          const card = row && openFindingsForDedup.find(f=>f.id===row._dbId);
+          const refs = result.activeEvidence?.find(e=>e.index===idx)?.event_refs;
+          if (card && refs?.length && !matchedOpenIds.has(card.id)) {
+            proofs.set(idx,{card,claim:{text:card.text,severity:'info',criterion:card.criterion_slug??undefined,event_refs:refs}});
+          }
+        }
+        await activity.prepareActivity([...proofs.values()]);
+      }
       for (const idx of result.stillActiveFindingIndices) {
+        const proof = proofs.get(idx);
+        if (activity && (!proof || !activity.matches(proof.claim,proof.card))) continue;
         const openF = context.openFindings.find((f) => f.index === idx);
         if (!openF?._dbId) continue;
         // A sampled route cannot prove that a specific old item is still failing.

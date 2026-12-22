@@ -425,6 +425,8 @@ export interface SystemScoreInfo {
 
 /** Counts of open (unhandled) findings by severity for the dashboard overview. */
 export interface ActiveFindingsCounts {
+  /** Subset created by the exact latest scheduled window. Repeats keep their original owner. */
+  opened_in_window?: number;
   total: number;
   critical: number;
   high: number;
@@ -524,6 +526,8 @@ export interface ResolutionEvidence {
 }
 
 export interface Finding {
+  opened_window_id?: string | null;
+  opened_window_end?: string | null;
   id: string;
   system_id: string;
   meta_result_id: string;

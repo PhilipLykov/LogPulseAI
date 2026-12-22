@@ -12,14 +12,16 @@ type Reference = Pick<LogEvent, 'id' | 'system_id'> & { timestamp?:string };
 type Access = {sessionCurrent: () => boolean; onAuthError: () => void};
 const OpenHistory = createContext<((anchor:Reference)=>void)|null>(null);
 
-export function EventHistoryButton({event}: {event:Reference}) {
+export function EventHistoryButton({event, children}: {event:Reference; children?:ReactNode}) {
   const open = useContext(OpenHistory);
   if (!open || !event.id || !event.system_id) return null;
-  return <button type="button" className="btn btn-sm btn-outline eh-launch"
+  return <button type="button" className={children ? 'eh-pick' : 'btn btn-sm btn-outline eh-launch'}
+    aria-haspopup="dialog" title="Compare exact and similar messages on a timeline and heatmap"
     onClick={e=>{e.stopPropagation();open({id:event.id,system_id:event.system_id,timestamp:event.timestamp});}}>
-    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
+    {children}
+    <span className="eh-pick-action"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" aria-hidden="true">
       <path d="M3 5v5h5M3 10a9 9 0 1 1 2 8M12 7v5l3 2"/>
-    </svg>Event history
+    </svg>{children ? 'View history' : 'Event history'}</span>
   </button>;
 }
 

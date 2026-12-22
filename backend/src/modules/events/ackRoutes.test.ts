@@ -473,7 +473,7 @@ test('transactional ACK / undo through the event and grouped score handlers', as
       DELETE FROM monitored_systems WHERE id='es';
       INSERT INTO monitored_systems(id,name,event_source) VALUES('r','Report','postgresql');
       CREATE TABLE log_sources(id text,system_id text,label text);
-      CREATE TABLE findings(id text,system_id text,status text,severity text);
+      CREATE TABLE findings(id text,system_id text,status text,severity text,meta_result_id text);
       CREATE TABLE meta_results(id text,window_id text,meta_scores jsonb,analysis_confidence real,summary text,
         findings jsonb,recommended_action text,key_event_ids jsonb);
       INSERT INTO windows(id,system_id,from_ts,to_ts) VALUES('scheduled','r',now()-interval '1 hour',now()-interval '5 minutes');

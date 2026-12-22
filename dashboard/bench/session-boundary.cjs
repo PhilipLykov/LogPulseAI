@@ -79,7 +79,7 @@ const server = require('./fixture.cjs');
       await p.goto(url);
       await login('alice');
       await p.getByText('alice system 1',{exact:true}).first().waitFor();
-      assert.match(await p.locator('.discovery-banner').innerText(), /17 new log sources/);
+      assert.match(await p.locator('.discovery-banner').innerText(), /17 new systems to review/);
       await refresh();
       await click('Logout');
       await p.locator('input[type=password]').waitFor();

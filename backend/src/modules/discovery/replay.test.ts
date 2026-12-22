@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { PGlite } from '@electric-sql/pglite';
 import { getDb, closeDb } from '../../db/index.js';
 import { invalidateSourceCache } from '../ingest/sourceMatch.js';
+import { systemGroupKey } from './selection.js';
 import { registerDiscoveryRoutes } from './routes.js';
 
 test('Discovery replay rechecks the accepted owner and source before each commit',async t=>{
@@ -17,13 +18,15 @@ test('Discovery replay rechecks the accepted owner and source before each commit
     CREATE TABLE log_sources(id uuid PRIMARY KEY,system_id uuid REFERENCES monitored_systems ON DELETE CASCADE,
       label text,selector jsonb,priority int,created_at timestamptz,updated_at timestamptz);
     CREATE TABLE discovery_suggestions(id uuid PRIMARY KEY,status text DEFAULT 'pending',host_pattern text,
-      suggested_name text,program_patterns jsonb,merge_target_id uuid,updated_at timestamptz DEFAULT now());
+      suggested_name text,program_patterns jsonb,merge_target_id uuid,updated_at timestamptz DEFAULT now(),
+      group_key text,last_seen_at timestamptz DEFAULT now(),event_count int DEFAULT 502);
     CREATE TABLE discovery_buffer(host text,source_ip text,program text,facility text,severity text,
       message_sample text,received_at timestamptz DEFAULT now());
     INSERT INTO discovery_buffer(host,message_sample) SELECT 'worker','log '||n FROM generate_series(1,501) n;
     INSERT INTO discovery_buffer SELECT * FROM discovery_buffer LIMIT 1;
     INSERT INTO discovery_buffer(host,message_sample) VALUES ('other','ignored');
     CREATE TABLE app_config(key text PRIMARY KEY,value jsonb);
+    INSERT INTO app_config VALUES ('discovery_config','{"group_by_ip":false}');
     CREATE TABLE audit_log(id uuid,actor text,action text,resource_type text,resource_id text,details jsonb,
       ip text,user_id text,session_id text);
     -- Production partitioned events have no foreign key to their owner or source.
@@ -63,7 +66,7 @@ test('Discovery replay rechecks the accepted owner and source before each commit
   const replay=async(beforeFirst='',afterFirst='')=>{
     await pg.exec('TRUNCATE events,log_sources,monitored_systems,discovery_suggestions');
     const id=randomUUID();
-    await db('discovery_suggestions').insert({id,host_pattern:'worker',suggested_name:'worker'});
+    await db('discovery_suggestions').insert({id,host_pattern:'worker',group_key:systemGroupKey('worker',null),suggested_name:'worker'});
     before=beforeFirst;
     between=afterFirst;
     inserted=commits=0;

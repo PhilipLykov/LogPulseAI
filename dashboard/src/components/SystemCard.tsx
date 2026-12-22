@@ -7,52 +7,57 @@ interface SystemCardProps {
   scoreBusy?: boolean;
   reviewUpdate?: boolean;
   onClick: () => void;
+  onReview?: () => void;
+  refreshedAt?: Date | null;
 }
 
-export function SystemCard({ system, scoresStale, scoreBusy, reviewUpdate, onClick }: SystemCardProps) {
-  const handleKeyDown = (e: React.KeyboardEvent) => {
-    if (e.key === 'Enter' || e.key === ' ') {
-      e.preventDefault();
-      onClick();
-    }
-  };
-
+export function SystemCard({ system, scoresStale, scoreBusy, reviewUpdate, onClick, onReview, refreshedAt }: SystemCardProps) {
   const eventCount = Number.isFinite(system.event_count) ? system.event_count : 0;
+  const open = system.active_findings;
+  const end = system.latest_window?.to;
+  const ageHours = refreshedAt && end ? Math.floor((refreshedAt.getTime()-Date.parse(end))/3600000) : 0;
+  const ready = !scoreBusy && !scoresStale && system.score_status === 'ready' && !!end;
+  const newlyOpened = ready ? open?.opened_in_window : undefined;
+  const high = open ? open.critical + open.high : 0;
 
   return (
-    <div
-      className="system-card"
-      onClick={onClick}
-      onKeyDown={handleKeyDown}
-      role="listitem"
-      tabIndex={0}
-      aria-label={`View details for ${system.name}`}
-    >
-      <h3>{system.name}</h3>
+    <div className="system-card" role="listitem" aria-label={`View details for ${system.name}`} onClick={onClick}>
+      <h3><button type="button" className="card-name">
+        {system.name}
+      </button></h3>
       <div className="meta">
         {system.source_count} source{system.source_count !== 1 ? 's' : ''}
-        {' · '}
-        {eventCount.toLocaleString()} events
+        {' · '}{eventCount.toLocaleString()} events
+        {system.score_display_window_days ? ` / ${system.score_display_window_days}d` : ''}
       </div>
-      {/* Active findings badge */}
-      {system.active_findings && system.active_findings.total > 0 && (
-        <div className="active-findings-badge">
-          <span className="active-findings-count">{system.active_findings.total} active issue{system.active_findings.total !== 1 ? 's' : ''}</span>
-          <span className="active-findings-breakdown">
-            {system.active_findings.critical > 0 && <span className="af-critical">{system.active_findings.critical} critical</span>}
-            {system.active_findings.high > 0 && <span className="af-high">{system.active_findings.high} high</span>}
-            {system.active_findings.medium > 0 && <span className="af-medium">{system.active_findings.medium} medium</span>}
-            {(system.active_findings.low > 0 || system.active_findings.info > 0) && (
-              <span className="af-low">{(system.active_findings.low || 0) + (system.active_findings.info || 0)} low/info</span>
-            )}
-          </span>
-        </div>
-      )}
       {scoreBusy ? <p role="status">Updating scores and events…</p> : (
         <>
           {reviewUpdate && <p role="status" className="assessment-note">Review the last update in system details.</p>}
-          {scoresStale ? <p role="status">Waiting for updated scores.</p> : <SystemScores system={system} />}
+          {scoresStale ? <p role="status">Waiting for updated scores.</p> : (
+            <>
+              {ageHours >= 1 && <p className="assessment-age">Last window ended {ageHours}h ago</p>}
+              <SystemScores system={system} />
+            </>
+          )}
         </>
+      )}
+      {open && open.total > 0 && (
+        <button type="button" className="active-findings-badge" onClick={event=>{
+          event.stopPropagation();
+          (onReview ?? onClick)();
+        }} title="Review open findings across all windows. Scores above cover one window only.">
+          <span className="card-findings-count">
+            <strong>{open.total} open finding{open.total !== 1 ? 's' : ''}</strong>
+            <span>All time</span>
+            <span aria-hidden="true">→</span>
+          </span>
+          <span className="card-findings-detail">
+            {newlyOpened != null && <span className={newlyOpened > 0 ? 'opened-here' : ''}>
+              {newlyOpened} new in latest window
+            </span>}
+            {high > 0 && <span>{high} high or critical overall</span>}
+          </span>
+        </button>
       )}
     </div>
   );
