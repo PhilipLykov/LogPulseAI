@@ -6257,10 +6257,10 @@ dialog.mark-ok-overlay::backdrop { background: transparent; }
 }
 .nb-audit-filters button:disabled { color: var(--text-muted); cursor: default; }
 .nb-audit-filters button.nb-priority:enabled { color: var(--yellow); }
-.nb-audit-filters button.nb-priority[aria-pressed=true] { background: var(--yellow); color: var(--bg); }
 .nb-audit-filters button b { font-variant-numeric: tabular-nums; }
 .nb-audit-filters button[aria-pressed=true],
 .nb-audit-filters button:enabled:hover { color: var(--accent); border-color: currentColor; }
+.nb-audit-filters button.nb-priority[aria-pressed=true] { background: var(--yellow); color: #111827; border-color: var(--yellow); transition: none; }
 .nb-audit .link-button { margin-top: 6px; }
 .nb-table .nb-finding {
   max-width: 190px;

@@ -114,6 +114,18 @@ const tick = p => p.evaluate(() => new Promise(done => requestAnimationFrame(() 
       ['Failures 1',[5]],['Starts or warnings 1',[5]],['Recoveries 1',[6]],['After visible failure 1',[6]],
     ]) {
       await button(audit,label).click();
+      if(label==='Review first 2') {
+        const selected=button(audit,label);
+        await selected.hover();
+        const contrast=await selected.evaluate(el=>{
+          const luminance=color=>color.match(/\d+/g).slice(0,3).map(v=>Number(v)/255)
+            .map(v=>v<=0.04045?v/12.92:((v+0.055)/1.055)**2.4)
+            .reduce((sum,v,i)=>sum+v*[.2126,.7152,.0722][i],0);
+          const style=getComputedStyle(el);
+          return (luminance(style.backgroundColor)+.05)/(luminance(style.color)+.05);
+        });
+        assert.ok(contrast>=4.5,'Hover must preserve the contrast of the selected priority filter');
+      }
       assert.deepEqual(await rows.evaluateAll(list=>list.map(el=>el.id)),ids.map(i=>'nb-rule-'+rules[i].id));
     }
     await button(audit,'Go to first rule · Check history').click();
