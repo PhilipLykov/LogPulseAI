@@ -10,7 +10,7 @@ import { claimAnalysisJob, completeAnalysisJob, deferAnalysisJob, nextAnalysisWa
 import { createWindows } from './windowing.js';
 import { EsEventSource } from '../../services/EsEventSource.js';
 import { startWindowScanner } from './orchestrator.js';
-import { runWindowWorkers, windowConcurrency } from './windowWorkers.js';
+import { runWindowWorkers, windowConcurrency, WindowProviderPaused } from './windowWorkers.js';
 import { classifyLlmHttpError } from '../llm/llmErrors.js';
 import { WindowNotReadyError } from './metaAnalyze.js';
 
@@ -667,6 +667,19 @@ test('bounded dispatch with one shared DB connection', { timeout: 20_000 }, asyn
     assert.equal(job.lease_id, null);
     assert.equal(job.attempts, 3);
     assert.equal((await queueStatus(db)).ready, 2);
+  });
+  await t.test('a pause after preparing a summary keeps the job without spending attempts or alerting', async () => {
+    const [candidate] = await reset([1]);
+    let alerts=0;
+    const done=await runWindowWorkers(db, {
+      paused:unpaused, async analyze(){throw new WindowProviderPaused();}, async alert(){alerts++;}
+    });
+    const job=await db('analysis_jobs').where({window_id:candidate.id}).first();
+    assert.equal(done,0);
+    assert.equal(alerts,0);
+    assert.equal(job.problem,'provider_pause');
+    assert.equal(job.attempts,0);
+    assert.equal(job.lease_id,null);
   });
   await t.test('separate errors retain their own attempt counts, committed meta is reused', async () => {
     const [waiting, failed, delivery] = await reset([1, 1, 1, 1]);

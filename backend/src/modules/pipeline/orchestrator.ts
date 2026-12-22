@@ -12,7 +12,7 @@ import { scoringRetries } from './scoringRetries.js';
 import { createWindows } from './windowing.js';
 import { refreshReopenedScores } from '../events/recalcQueue.js';
 import { nextAnalysisWake, withPipelineLeader } from './analysisQueue.js';
-import { runWindowWorkers } from './windowWorkers.js';
+import { runWindowWorkers, WindowProviderPaused } from './windowWorkers.js';
 import { metaAnalyzeWindow } from './metaAnalyze.js';
 import { sweepAttention } from '../attention/windows.js';
 import { evaluateAlerts, drainAlertOutbox } from '../alerting/evaluator.js';
@@ -80,7 +80,14 @@ interface PipelineResult {
 async function workWindows(db: Knex, llm: LlmAdapter, weight: number) {
   return runWindowWorkers(db, {
     paused: async () => isLlmPaused(await getLlmHealth(db)),
-    analyze: async job => { await metaAnalyzeWindow(db, llm, job.window_id, { wMeta: weight, historical: job.historical }); },
+    analyze: async job => {
+      await metaAnalyzeWindow(db, llm, job.window_id, { wMeta: weight, historical: job.historical,
+        canDispatch: async () => {
+          if (isLlmPaused(await getLlmHealth(db))) throw new WindowProviderPaused();
+          return true;
+        },
+      });
+    },
     alert: async job => { await evaluateAlerts(db, job.window_id); },
   });
 }
@@ -320,7 +327,33 @@ export function startPipelineScheduler(
         if (!llm.isConfigured()) return;
       }
       const health = await getLlmHealth(db);
-      if (!unchanged() || isLlmPaused(health)) return;
+      if (!unchanged()) return;
+      if (isLlmPaused(health)) {
+        const eligible = () => unchanged() && why === 'pause' && health.reason === 'quota'
+          && timeForLocalPage(startedAt) && Date.parse(health.pause_until!) - Date.now() >= LOCAL_MARGIN_MS;
+        if (localRun || !eligible()) return;
+        // Run at most once per completed minute scan. Keep the exact paid
+        // wakeup and the same ownership lock as the foreground scheduler.
+        localRun = withPipelineLeader(db, async () => {
+          if (!eligible()) return;
+          const cfg = await loadPipelineConfig(db);
+          if (!eligible()) return;
+          const before = performance.now();
+          localPageStats.quota_passes++;
+          try {
+            const result = await runPerEventScoringJob(db, llm, {
+              quotaOnly: true, chunkSize: Math.min(1000, cfg.scoring_chunk_size),
+              normalizeSql: cfg.normalize_sql_statements,
+            });
+            if (result.errors) localPageStats.quota_errors++;
+          } finally { localPageStats.quota_ms += Math.round(performance.now() - before); }
+        }).then(() => {}).catch(() => {
+          localPageStats.quota_errors++;
+          logger.warn('Local quota pass deferred');
+        });
+        try { await localRun; } finally { localRun = undefined; }
+        return;
+      }
       // A read failure returns default health. Require positive evidence of
       // recovery before advancing a pause timer, even if a window is ready.
       if (why === 'pause' && (health.state !== 'ok' || !health.recovered_at)) return;

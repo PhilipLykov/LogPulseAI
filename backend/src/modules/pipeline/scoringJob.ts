@@ -8,7 +8,7 @@ import { v4 as uuidv4 } from 'uuid';
 import type { Knex } from 'knex';
 import { localTimestamp } from '../../config/index.js';
 import {
-  groupTemplateEvents, isAccessCandidate, linkTemplateGroups, reserveLocalPage, lockScoreOwners, TEMPLATE_BATCH,
+  groupTemplateEvents, isAccessCandidate, isShortSort, linkTemplateGroups, reserveLocalPage, lockScoreOwners, TEMPLATE_BATCH,
   type TemplateRepresentative, type TemplateEvent,
 } from './dedup.js';
 import { accountingCandidate, accountingRepresentative, coversPeak, hasMeasurementLimit, priorZeroCovers, retainZeroPeaks } from './numericTemplates.js';
@@ -246,10 +246,11 @@ export function liveBatchDeadline(
 export async function runPerEventScoringJob(
   db: Knex,
   llm: LlmAdapter,
-  options?: { chunkSize?: number; systemId?: string; normalizeSql?: boolean; maxChunks?: number; passMs?: number; prioritizeLive?: boolean; localOnly?: boolean; batchLive?: boolean },
+  options?: { chunkSize?: number; systemId?: string; normalizeSql?: boolean; maxChunks?: number; passMs?: number; prioritizeLive?: boolean; localOnly?: boolean; quotaOnly?: boolean; batchLive?: boolean },
 ): Promise<{ scored: number; templates: number; errors: number; llmPaused: boolean; morePending?: boolean; deferredErrors?: number; batchWakeAt?: number }> {
   const chunkSize = Math.max(1, Math.floor(options?.chunkSize ?? DEFAULT_CHUNK_SIZE));
-  const localOnly = options?.localOnly === true;
+  const quotaOnly = options?.quotaOnly === true;
+  const localOnly = quotaOnly || options?.localOnly === true;
   const maxChunks = localOnly ? 1 : options?.maxChunks === undefined ? Infinity : Math.max(0, Math.floor(options.maxChunks));
   const normalizeSql = options?.normalizeSql ?? false;
   const jobStart = Date.now();
@@ -263,7 +264,14 @@ export async function runPerEventScoringJob(
   logger.debug(`[${localTimestamp()}] Per-event scoring job started (chunkSize=${chunkSize})`);
 
   const health = await getLlmHealth(db);
-  if (isLlmPaused(health)) {
+  // An explicitly requested local quota pass cannot turn into a recovery
+  // probe. If the pause ends, return control to the normal scheduler.
+  if (quotaOnly) {
+    if (options?.systemId || health.reason !== 'quota' || !isLlmPaused(health) ||
+        Date.parse(health.pause_until!) - Date.now() < 15_000 || !(await legacyScoreRepairDone(db))) {
+      return { scored: 0, templates: 0, errors: 0, llmPaused: isLlmPaused(health) };
+    }
+  } else if (isLlmPaused(health)) {
     logger.warn(
       `[${localTimestamp()}] Per-event scoring skipped: LLM provider paused` +
       `${health.reason ? ` (${health.reason})` : ''} until ${health.pause_until}. ` +
@@ -272,13 +280,14 @@ export async function runPerEventScoringJob(
     return { scored: 0, templates: 0, errors: 0, llmPaused: true };
   }
 
-  let probePending = health.state === 'paused' || (health.consecutive_failures || 0) > 0;
+  let probePending = !quotaOnly && (health.state === 'paused' || (health.consecutive_failures || 0) > 0);
   // Never consume a provider recovery probe or its cache repair on an idle scan.
   // Fetch once before loading configuration so an empty queue costs one indexed read.
-  const idlePage = localOnly && !probePending
+  const idlePage = quotaOnly ? await new PgEventSource(db).getQuotaCandidates(chunkSize)
+    : localOnly && !probePending
     ? await new PgEventSource(db).getIdleCandidates(chunkSize, options?.systemId) : undefined;
   if (localOnly && !idlePage?.length) {
-    return { scored: 0, templates: 0, errors: 0, llmPaused: false };
+    return { scored: 0, templates: 0, errors: 0, llmPaused: quotaOnly };
   }
   if (probePending && !(await legacyScoreRepairDone(db))) {
     // Older builds could persist outage zeros. Do not consume them before repair.
@@ -303,16 +312,19 @@ export async function runPerEventScoringJob(
 
   // Track ES-backed systems once; cache system metadata and source labels
   const liveStarts = new Map<string, string>();
+  const recentStarts = new Map<string, string>();
   const liveEnds = new Map<string, number>();
   if (!localOnly && options?.prioritizeLive && !options.systemId) {
     const { rows } = await db.raw(`
-      SELECT j.system_id, min(w.from_ts)::text AS start, max(j.to_ts)::text AS finish
+      SELECT j.system_id, min(w.from_ts)::text AS start, max(j.to_ts)::text AS finish,
+        min(w.from_ts) FILTER (WHERE j.to_ts>=now()-interval '1 hour')::text AS recent_start
       FROM analysis_jobs j JOIN windows w ON w.id=j.window_id
       WHERE NOT j.held AND NOT j.historical AND j.to_ts>=now()-interval '7 days'
       GROUP BY j.system_id
     `);
     for (const row of rows) {
       liveStarts.set(row.system_id, row.start);
+      recentStarts.set(row.system_id, row.recent_start ?? row.start);
       liveEnds.set(row.system_id, Date.parse(row.finish));
     }
   }
@@ -395,21 +407,21 @@ export async function runPerEventScoringJob(
 
   // Source notes can define limits inside otherwise small measurement bands.
   // Exclude such sources even when privacy filtering removes their limits.
-  let accountingMode: boolean | undefined;
-  const accountingSources = new Set<string>();
-  const canGroupAccounting = groupConnections && !customPrompts.ragSystemPrompt &&
+  let measurementMode: boolean | undefined;
+  const measurementSources = new Set<string>();
+  const canGroupMeasurements = groupConnections && !customPrompts.ragSystemPrompt &&
     Number.isFinite(opt.score_cache_ttl_minutes) && opt.message_max_length >= 512 &&
     !(opt.severity_filter_enabled && opt.severity_skip_levels?.some(s => s.toLowerCase() === 'info'));
-  if (canGroupAccounting) {
+  if (canGroupMeasurements) {
     for (const sys of allSystems) {
       if (sys.event_source !== 'postgresql' || hasMeasurementLimit(sys.description ?? '')) continue;
       for (const src of sourcesBySystem.get(sys.id) ?? []) {
-        if (!hasMeasurementLimit(src.label + ' ' + (src.description ?? ''))) accountingSources.add(sys.id + '/' + src.id);
+        if (!hasMeasurementLimit(src.label + ' ' + (src.description ?? ''))) measurementSources.add(sys.id + '/' + src.id);
       }
     }
   }
-  const eligibleAccounting = (event:TemplateEvent) => accountingCandidate(event) &&
-    accountingSources.has(event.system_id + '/' + event.log_source_id) &&
+  const eligibleMeasurement = (event:TemplateEvent) => (accountingCandidate(event) || isShortSort(event)) &&
+    measurementSources.has(event.system_id + '/' + event.log_source_id) &&
     filterText(event.message, privacyConfig) === event.message;
 
   const retries = scheduled ? scoringRetries(db) : undefined;
@@ -427,7 +439,7 @@ export async function runPerEventScoringJob(
   let totalTokenInput = 0;
   let totalTokenOutput = 0;
   let iterations = 0;
-  let llmPaused = false;
+  let llmPaused = quotaOnly;
   let morePending = false;
   let batchWakeAt: number | undefined;
   let previousBatch = '';
@@ -504,7 +516,8 @@ export async function runPerEventScoringJob(
       const severity = String(event?.severity ?? '').toLowerCase();
 
       if (opt.severity_filter_enabled && severity && skipSeverities.has(severity)) {
-        severitySkipped.push({ rep, score: emptyScoreResult(opt.severity_default_score) });
+        if (quotaOnly) needsScoring.push(rep);
+        else severitySkipped.push({ rep, score: emptyScoreResult(opt.severity_default_score) });
         continue;
       }
 
@@ -525,7 +538,7 @@ export async function runPerEventScoringJob(
       if (meta?.last_scored_at) {
         const ageMs = now - new Date(meta.last_scored_at).getTime();
         // A high prior score or a new extreme requires a new assessment.
-        const covered = !rep.peak ||
+        const covered = rep.exactDuration ? maxScore(meta.cached_scores) === 0 : !rep.peak ||
           (maxScore(meta.cached_scores) < 0.2 && coversPeak(meta.cached_scores, rep.peak)) ||
           (maxScore(meta.cached_scores) === 0 && priorZeroCovers(meta.cached_scores, rep.peak, now, cacheTtlMs));
         if (covered && ageMs >= 0 && ageMs < cacheTtlMs) {
@@ -559,7 +572,7 @@ export async function runPerEventScoringJob(
       `${lowScoreSkipped.length} low-skip, ${needsScoring.length} LLM`,
     );
     const local = [...direct, ...severitySkipped, ...cacheHits, ...lowScoreSkipped];
-    return { representatives, contexts, templateMeta, now, local, cacheHits, needsScoring };
+    return { representatives, contexts, templateMeta, now, local, direct, cacheHits, needsScoring };
   }
 
   // ── Main loop: keep processing until all events are scored ──
@@ -595,7 +608,7 @@ export async function runPerEventScoringJob(
       for (const sys of allSystems) {
         if (!sys) continue;
         const es = getEventSource(sys, db);
-        const batch = await es.getUnscoredEvents(sys.id, chunkSize, liveStarts.get(sys.id), retries?.excluded(sys.id));
+        const batch = await es.getUnscoredEvents(sys.id, chunkSize, recentStarts.get(sys.id), retries?.excluded(sys.id));
         if (batch.length === chunkSize) fullPages.add(sys.id);
         unscoredEvents.push(...batch);
       }
@@ -652,6 +665,7 @@ export async function runPerEventScoringJob(
       if (excluded.length > 0) {
         const confirmed = await publicationSnapshot(db, trx => publishNormalSkips(trx, excluded, esSystemIds));
         logger.debug(`[${localTimestamp()}] Per-event scoring: ${confirmed.size} events excluded as normal behavior`);
+        if (quotaOnly) localPageStats.quota_excluded += confirmed.size;
         // Stale matches return to this same page, in their original order.
         unscoredEvents = unscoredEvents.filter(e => !confirmed.has(e.id));
       }
@@ -675,11 +689,11 @@ export async function runPerEventScoringJob(
         unscoredEvents.some(e => e.program === 'rsyslogd' && !esSystemIds.has(e.system_id) && readOmfwd(e))) {
       guardedForward = groupLocalGet ?? ((await loadScorePolicy(db)).mode === 'guarded');
     }
-    if (accountingMode === undefined && accountingSources.size && unscoredEvents.some(eligibleAccounting)) {
-      accountingMode = groupLocalGet ?? guardedForward ?? ((await loadScorePolicy(db)).mode === 'guarded');
+    if (measurementMode === undefined && measurementSources.size && unscoredEvents.some(eligibleMeasurement)) {
+      measurementMode = groupLocalGet ?? guardedForward ?? ((await loadScorePolicy(db)).mode === 'guarded');
     }
     const groups = groupTemplateEvents(unscoredEvents, normalizeSql, groupConnections, esSystemIds,
-      groupLocalGet, !!groupLocalGet && opt.message_max_length >= 512, accountingMode ? eligibleAccounting : undefined);
+      groupLocalGet, !!groupLocalGet && opt.message_max_length >= 512, measurementMode ? eligibleMeasurement : undefined);
     const eventMap = new Map(unscoredEvents.map((e: any) => [e.id, e]));
     const expand = (results: Array<{ rep: TemplateRepresentative; score: ScoreResult }>) => {
       const writes: Array<{ eventId: string; scores: ScoreResult }> = [];
@@ -719,6 +733,7 @@ export async function runPerEventScoringJob(
       opt.score_cache_enabled && !probePending && groups.length <= TEMPLATE_BATCH && unscoredEvents.length <= 1000;
     let plan: Awaited<ReturnType<typeof classify>>;
     const beforeLocal = totalScored;
+    let localSkipped = new Set<string>();
     if (combine) {
       const started = performance.now();
       let attempts = 0;
@@ -743,6 +758,7 @@ export async function runPerEventScoringJob(
           queueVector('template', rep.templateId, result.inserted.has(rep.templateId));
         }
         const { marked, skipped, saved, changed } = result.written;
+        localSkipped = skipped;
         totalScored += marked;
         const elapsed = Math.round(performance.now() - started);
         if (localOnly) {
@@ -812,6 +828,7 @@ export async function runPerEventScoringJob(
         totalErrors += writes.length;
         return false;
       }
+      if (!updateCache) localSkipped = acknowledged;
       totalScored += writes.length - acknowledged.size;
       if (updateCache && writes.length > acknowledged.size) {
         try {
@@ -838,6 +855,34 @@ export async function runPerEventScoringJob(
       return true;
     };
     let writable = combine || await publish(local, false);
+    if (writable) {
+      // Count committed outcomes, not group lookups or pre-publication
+      // candidates. Never count exclusions or late ACKs as model savings.
+      const recordLocal = (items: typeof local, cache: boolean) => {
+        for (const {rep} of items) for (const id of rep.eventIds) {
+          if (localSkipped.has(id)) continue;
+          if (cache) {
+            localPageStats.cache_published++;
+            if (rep.peak || rep.exactDuration) localPageStats.numeric_cache_published++;
+          } else localPageStats.direct_published++;
+          if (quotaOnly) {
+            if (cache) localPageStats.quota_cache++;
+            else localPageStats.quota_direct++;
+            if (Date.parse(eventMap.get(id)?.timestamp) < jobStart - 900_000) localPageStats.quota_older++;
+          }
+        }
+      };
+      recordLocal(plan.cacheHits,true);
+      recordLocal(plan.direct,false);
+    }
+    if (quotaOnly) {
+      // No batch planning, deadlines, dispatch, provider state transitions
+      // or retries. Only the regular pass ever consumes a model miss.
+      if (writable) for (const rep of needsScoring) localPageStats.quota_linked_pending += rep.eventIds.length;
+      totalTemplates += representatives.length;
+      iterations++;
+      break;
+    }
     if (!localOnly) {
       localPageStats.regular_pages++;
       localPageStats.regular_events += unscoredEvents.length;
@@ -1025,6 +1070,14 @@ export async function runPerEventScoringJob(
           }
           requestStartedAtMs = Date.now();
           if (ready) retries?.requestStarted(systemBatch[0], ready[i / batchSize + 1]?.[0]);
+          localPageStats.sent_groups += systemBatch.length;
+          for (const rep of systemBatch) {
+            localPageStats.sent_events += rep.eventIds.length;
+            if (rep.peak || rep.exactDuration) {
+              localPageStats.sent_numeric_groups++;
+              localPageStats.sent_numeric_events += rep.eventIds.length;
+            }
+          }
           const { scores, usage } = await scoringAdapter.scoreEvents(
             eventsForLlm,
             cached.description,

@@ -115,6 +115,55 @@ async function circuitDb(t: TestContext) {
 }
 
 describe('concurrent provider recovery', () => {
+  it('backs off once per wave of parallel quota failures and once per unsuccessful probe', async t => {
+    const { db } = await circuitDb(t);
+    let now = Date.now();
+    t.mock.method(Date, 'now', () => now);
+    const started = now - 500;
+    const wave = await Promise.all(Array.from({ length: 5 },
+      (_, i) => recordLlmFailure(db, quota, started + i)));
+    const first = wave[0];
+    for (const result of wave) assert.deepEqual(result, first);
+    assert.equal(first.consecutive_failures, 1);
+    assert.equal(Date.parse(first.pause_until!), now + 120_000);
+    now += 30_000;
+    assert.deepEqual(await recordLlmFailure(db, quota, now), first);
+    assert.deepEqual(await recordLlmFailure(db, quota), first);
+    now = Date.parse(first.pause_until!) + 10;
+    assert.deepEqual(await recordLlmFailure(db, quota, started), first);
+    const probe = await recordLlmFailure(db, quota, Date.parse(first.pause_until!));
+    assert.equal(probe.consecutive_failures, 2);
+    assert.equal(Date.parse(probe.pause_until!), now + 240_000);
+    assert.deepEqual(await recordLlmFailure(db, quota, now), probe);
+    const rejected = await recordLlmFailure(db, auth, now);
+    assert.equal(rejected.reason, 'auth');
+    assert.equal(rejected.consecutive_failures, 3);
+    assert.equal(Date.parse(rejected.pause_until!), now + 900_000);
+    assert.deepEqual(await recordLlmFailure(db, auth, now), rejected);
+    assert.deepEqual(await recordLlmFailure(db, quota, started), rejected);
+  });
+
+  it('ignores failures older than the successful probe but keeps failures started during the probe', async t => {
+    const { db } = await circuitDb(t);
+    await db('app_config').insert({key:'llm_quota_recovery_v2',value:{done:true}});
+    const now = Date.now();
+    const older = now - 200_000;
+    const probe = now - 2_000;
+    await db('app_config').insert({key:healthKey,value:{
+      ...HEALTH_OK,state:'paused',reason:'quota',consecutive_failures:2,
+      last_error_at:new Date(older+500).toISOString(),pause_until:new Date(probe-10).toISOString(),
+    }});
+    await recordLlmSuccess(db, probe);
+    const recovered = await getLlmHealth(db);
+    assert.equal(recovered.state, 'ok');
+    assert.deepEqual(await recordLlmFailure(db, quota, older), recovered);
+    assert.deepEqual(await recordLlmFailure(db, auth, older), recovered);
+    const fresh = await recordLlmFailure(db, quota, probe + 1);
+    assert.equal(fresh.state, 'paused');
+    assert.equal(fresh.consecutive_failures, 1);
+    assert.deepEqual(await recordLlmFailure(db, auth, older), fresh);
+  });
+
   it('quota repair protects exact PG and ES exclusions without treating unrelated zeroes as protected',async t=>{
     const {db}=await circuitDb(t);
     await db.raw(`CREATE TABLE es_event_metadata(

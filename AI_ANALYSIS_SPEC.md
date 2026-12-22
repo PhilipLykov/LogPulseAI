@@ -193,6 +193,7 @@ To keep LLM usage **predictable and low cost**, the system **must** implement:
 - A billing/quota error from the LLM provider is **not** a successful analysis. Events must remain **unscored** so they can be analysed after the balance is restored.
 - Do **not** write all-zero scores or cache them as “routine”. That permanently hides the window from later analysis.
 - Pause further LLM calls with a cooldown, then retry automatically. Surface the pause in the operator UI.
+- During an active quota pause, [bounded local work](docs/numeric-templates.md) may still publish verified existing decisions for previously unlinked PostgreSQL events. Never infer a score from the outage itself. Keep misses pending and preserve the next paid probe, window jobs and notification state.
 - After a refill, recovery must also **reopen** events that were already marked scored with no positive scores, and must delete synthetic all-zero window results. Clearing the template cache alone leaves the dashboard at 0%.
 
 ### 7.5 Model routing and reasoning level

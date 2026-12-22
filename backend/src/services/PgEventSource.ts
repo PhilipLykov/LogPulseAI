@@ -483,6 +483,23 @@ export class PgEventSource implements EventSource {
     return query.orderBy('events.timestamp', 'asc').orderBy('id', 'asc').limit(Math.min(2000, limit));
   }
 
+  // During a quota pause a linked miss must wait for a paid pass. Two
+  // disjoint ranges keep the backlog moving without crowding out fresh input.
+  async getQuotaCandidates(limit: number): Promise<LogEvent[]> {
+    if (!Number.isInteger(limit) || limit < 1) return [];
+    const now = Date.now(), size = Math.min(1000, limit);
+    const boundary = new Date(now - 15 * 60_000).toISOString();
+    const pending = (from: string) => this.pendingEvents(from, now)
+      .whereNull('template_id')
+      .whereIn('system_id', this.db('monitored_systems').select('id').where('event_source','postgresql'))
+      .orderBy('events.timestamp', 'asc').orderBy('id','asc');
+    const recent = await pending(boundary).limit(size);
+    if (size === 1) return recent;
+    const older = await pending(new Date(now - 6 * 3600_000).toISOString())
+      .where('events.timestamp','<',boundary).limit(Math.max(Math.floor(size / 4), size - recent.length));
+    return [...recent.slice(0, size - older.length), ...older];
+  }
+
   async getUnscoredEvents(
     systemId: string | undefined,
     limit: number,

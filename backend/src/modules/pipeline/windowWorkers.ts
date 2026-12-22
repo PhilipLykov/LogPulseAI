@@ -12,6 +12,9 @@ export function windowConcurrency(value = process.env.LOGPULSE_WINDOW_CONCURRENC
   return raw && /^[1-4]$/.test(raw) ? Number(raw) : 1;
 }
 
+// A sibling worker may have paused dispatch during evidence assembly.
+export class WindowProviderPaused extends Error {}
+
 interface WindowTasks {
   paused(): Promise<boolean>;
   analyze(job: AnalysisJob): Promise<void>;
@@ -49,7 +52,7 @@ export async function runWindowWorkers(db: Knex, tasks: WindowTasks): Promise<nu
     } catch (err) {
       // Latch pauses immediately, even if an older sibling subsequently succeeds.
       // Charge an unrelated failing job its own attempt, never the sibling's pause.
-      const quota = !metaDone && isLlmRequestError(err) && shouldPausePipeline(err.kind);
+      const quota = !metaDone && (err instanceof WindowProviderPaused || (isLlmRequestError(err) && shouldPausePipeline(err.kind)));
       if (quota) paused = true;
       const reason = quota ? 'provider_pause'
         : err instanceof WindowRulesBusyError ? 'rules_busy'

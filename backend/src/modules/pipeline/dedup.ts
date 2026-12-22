@@ -45,6 +45,7 @@ interface TemplateGroup {
   templateText: string;
   events: TemplateEvent[];
   accounting?: boolean;
+  exactDuration?: boolean;
 }
 
 /**
@@ -208,7 +209,12 @@ function accessTemplate(e: TemplateEvent, allowSession: boolean) {
 // Mixed RFC 5424 carries the radio's monotonic tick in MSG. Only these
 // complete informational lines have verified volatile fields. Keep the slot
 // decision and the age order of magnitude; never fold loss/NAK or telemetry.
-function radioTemplate(e: TemplateEvent) {
+export function isShortSort(e:TemplateEvent) {
+  return e.program==='Router' && e.severity==='info' && e.access_on_time===true &&
+    /^\[[1-9]\d{0,9}\]: Sort took [01] milliseconds$/.test(e.message);
+}
+
+function radioTemplate(e: TemplateEvent, allowMeasurement?:(event: TemplateEvent)=>boolean) {
   if (e.severity !== 'info' || !e.log_source_id || !e.host || /^(?:-|unknown|localhost)$/i.test(e.host) ||
       !e.source_ip || !isIPv4(e.source_ip) || e.facility !== 'user' || e.connector_id !== null ||
       !e.timestamp || !/(?:Z|[+-]\d\d(?::?\d\d)?)$/.test(e.timestamp) || e.message.length>112) return;
@@ -218,6 +224,11 @@ function radioTemplate(e: TemplateEvent) {
   if (!m) return;
   let body = m[1];
   if (e.program === 'Router') {
+    // Forget only the emitter tick. The duration, origin and UTC five
+    // minute interval must agree. No copying positive scores across pages.
+    if (isShortSort(e) && e.host.trim()===e.host && e.source_ip!=='0.0.0.0' && allowMeasurement?.(e)) {
+      return {text:'[<TICK>]: '+body, hour:Math.floor(time / 300000), exactDuration:true};
+    }
     const slot = /^Packet History - insert: Reusing slot aged (0|[1-9]\d{0,6})\.\d{1,6}s TRACE (MATCHED PACKET|OLDEST SLOT)$/.exec(body);
     if (!slot) return;
     body = 'Packet History - insert: Reusing slot aged <' +
@@ -229,7 +240,7 @@ function radioTemplate(e: TemplateEvent) {
 
 export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = false,
   groupConnections = false, esSystems?: ReadonlySet<string>, groupLocalGet = false, groupSessions = false,
-  allowAccounting?: (event: TemplateEvent) => boolean): TemplateGroup[] {
+  allowMeasurement?: (event: TemplateEvent) => boolean): TemplateGroup[] {
   const groups = new Map<string, TemplateGroup>();
   for (const event of events) {
     const connection = groupConnections && !esSystems?.has(event.system_id) ? connectionTemplate(event) : undefined;
@@ -239,11 +250,11 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
     // Never strip them like request trace IDs, even within one second.
     const clientRecord = event.program === 'mosquitto' &&
       /^(?:- - )?(?:\d{10}: )?(?:Client |New client connected )/.test(event.message);
-    const radio = groupConnections && !esSystems?.has(event.system_id) ? radioTemplate(event) : undefined;
+    const radio = groupConnections && !esSystems?.has(event.system_id) ? radioTemplate(event, allowMeasurement) : undefined;
     // Keep the session id even outside the supported measurement range.
     // The ordinary lifecycle rule treats numeric session ids as volatile.
     const accountingReport = event.program === 'systemd' && event.message.includes(': Consumed ');
-    const accounting = accountingReport && allowAccounting && !esSystems?.has(event.system_id) && allowAccounting(event)
+    const accounting = accountingReport && allowMeasurement && !esSystems?.has(event.system_id) && allowMeasurement(event)
       ? accountingTemplate(event) : undefined;
     const template = connection?.text ?? access?.text ?? radio?.text ?? accounting?.text ??
       (clientRecord || accountingReport ? event.message : parameterizeMessage(event.message, normalizeSql));
@@ -257,6 +268,7 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
     const patternHash = createHash('sha256').update(JSON.stringify([
       connection ? ['mqtt-accept-v1', connection.hour, event.facility, event.connector_id] :
         access ? [access.kind, access.hour, event.facility, event.connector_id] :
+        radio?.exactDuration ? ['sort-tick-v1', radio.hour, event.facility] :
         radio ? ['radio-tick-v1', radio.hour, event.facility] :
         accounting ? ['unit-accounting-v1', accounting.hour, event.facility, event.connector_id] :
         event.connector_id || event.facility ? ['scoring-v3', event.facility, event.connector_id] : 'scoring-v2',
@@ -274,7 +286,8 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
         .replace(/\b(?:0x[0-9a-f]{8,}|[0-9a-f]{16,})\b/gi, '<HEX>')
         .replace(/\b\d+\b/g, '<N>')
         .replace(/"[^"]*"|'[^']*'/g, '<STR>');
-      group = { patternHash, templateText, events: [], ...(accounting ? { accounting: true } : {}) };
+      group = { patternHash, templateText:radio?.exactDuration?radio.text:templateText, events: [],
+        ...(accounting ? { accounting: true } : {}), ...(radio?.exactDuration?{exactDuration:true}:{}) };
       groups.set(patternHash, group);
     }
     group.events.push(event);
@@ -291,6 +304,7 @@ export interface TemplateRepresentative {
   representativeEventId: string;
   representativeMessage: string;
   peak?: AccountingPeak;
+  exactDuration?: boolean;
   /** All event IDs belonging to this template (populated during dedup). */
   eventIds: string[];
 }
@@ -338,7 +352,7 @@ async function reserveBatch(trx: Knex.Transaction, batch: TemplateGroup[], esSys
 function representativesFor(groups: TemplateGroup[], templateIds: Map<string, string>): TemplateRepresentative[] {
   const representatives: TemplateRepresentative[] = [];
   // Keep input order for positional providers, independently of lock order.
-  for (const { patternHash, templateText, events, accounting } of groups) {
+  for (const { patternHash, templateText, events, accounting, exactDuration } of groups) {
     const first = events[0];
     const templateId = templateIds.get(patternHash);
     if (!templateId) throw new Error('Missing template reservation');
@@ -348,6 +362,7 @@ function representativesFor(groups: TemplateGroup[], templateIds: Map<string, st
       patternHash,
       systemId: first.system_id,
       occurrenceCount: events.length,
+      ...(exactDuration?{exactDuration:true}:{}),
       ...(accounting ? accountingRepresentative(events) :
         { representativeEventId: first.id, representativeMessage: first.message }),
       eventIds: events.map(e => e.id),

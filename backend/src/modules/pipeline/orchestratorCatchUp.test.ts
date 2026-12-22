@@ -331,6 +331,32 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
       } finally { scheduler.stop(); }
     });
   }
+  await t.test('quota-only page does not wake the paid timer, even with due jobs and an unrecognized row',async()=>{
+    clock=base;
+    await pg.exec("TRUNCATE events,event_scores,message_templates,llm_usage,analysis_jobs; DELETE FROM app_config WHERE key IN ('llm_provider_health','llm_quota_recovery_v2');");
+    const health={state:'paused',reason:'quota',pause_until:new Date(base+900000).toISOString()};
+    await db('app_config').insert([{key:'llm_provider_health',value:health},{key:'llm_quota_recovery_v2',value:{}}]);
+    let paid=0;
+    const scheduler=startPipelineScheduler(db,{updateConfig(){},isConfigured:()=>true,async scoreEvents(){paid++;throw Error('no probe');}} as unknown as OpenAiAdapter);
+    try{
+      const start=await nextTick();clock=start.due;await start.run();
+      const parked=await nextTick();
+      await db('analysis_jobs').insert({held:false,system_id:a,window_id:randomUUID(),available_at:new Date(base)});
+      await db('events').insert([event('direct',a,direct,0),event('unseen',a,'keep for later',1000)]);
+      clock=base+60000;
+      await scan();
+      assert.equal(parked.due,base+901000);
+      assert.equal(parked.cancelled,false);
+      assert.equal(ticks.length,0);
+      assert.equal(paid,0);
+      assert.deepEqual(await pending(),['unseen']);
+      assert.ok((await db('events').where({kind:'unseen'}).first()).template_id);
+      assert.deepEqual((await db('app_config').where({key:'llm_provider_health'}).first()).value,health);
+    } finally {
+      scheduler.stop();
+      await pg.exec("TRUNCATE events,event_scores,message_templates,llm_usage,analysis_jobs; DELETE FROM app_config WHERE key IN ('llm_provider_health','llm_quota_recovery_v2');");
+    }
+  });
   // A minute scan is followed by a regular pass. Its request outlives
   // the midpoint but finishes before the next scan's 15 s safety margin.
   for (const finish of [39_000,45_000,45_001]) {

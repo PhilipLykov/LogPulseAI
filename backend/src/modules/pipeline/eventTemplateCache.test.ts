@@ -117,6 +117,63 @@ test('template cost and historical page boundaries on PostgreSQL', async t => {
       FROM unnest(?::text[]) WITH ORDINALITY t(message,n)`,[system,age,messages]);
   };
   const sizes = () => calls.map(c=>c.messages.length);
+  await t.test('quota-only scans preserve leases, recoveries, misses and the pending paid probe',async()=>{
+    await reset();
+    const warm='sample for cache';
+    await insert([warm]);
+    await run();
+    await insert([warm,'not assessed']);
+    await insert(['ack','ignore this','fresh'],'a','2 minutes');
+    await db('events').where({message:'ack'}).update({acknowledged_at:new Date()});
+    const mask={enabled:true,pattern_regex:'^ignore this$'};
+    await db('normal_behavior_templates').insert(mask);
+    const pause={state:'paused',reason:'quota',consecutive_failures:3,pause_until:new Date(Date.now()+600000).toISOString()};
+    const set=async(value:object)=>db('app_config').insert({key:'llm_provider_health',value:JSON.stringify(value)}).onConflict('key').merge();
+    const offline=()=>runPerEventScoringJob(db,llm,{quotaOnly:true,chunkSize:10});
+    await set(pause);
+    assert.equal((await offline()).scored,0); // legacy repair missing
+    await db('app_config').insert({key:'llm_quota_recovery_v2',value:'{}'});
+    for(const state of [{...pause,reason:'auth'},{state:'ok'},{...pause,pause_until:new Date(Date.now()+10000).toISOString()}]){
+      await set(state);assert.equal((await offline()).scored,0);
+    }
+    assert.equal((await db('events').whereNotNull('template_id')).length,1);
+    await set(pause);
+    const result=await offline();
+    assert.equal(result.scored,1);
+    assert.equal(result.llmPaused,true);
+    assert.equal(result.errors,0);
+    assert.equal((await db('events').where({message:warm}).whereNotNull('scored_at')).length,2);
+    assert.equal((await db('events').whereNull('scored_at').whereNotNull('template_id')).length,2);
+    assert.equal((await db('events').where({message:'ack'}).first()).template_id,null);
+    assert.equal((await db('events').whereNotNull('scored_at')).length,3);
+    assert.deepEqual((await db('app_config').where({key:'llm_provider_health'}).first()).value,pause);
+    assert.equal((await offline()).scored,0);
+    assert.equal(calls.length,1);
+    assert.equal((await db('llm_usage')).length,1);
+    assert.equal((await run()).llmPaused,true);
+    assert.equal(calls.length,1);
+    await set({state:'ok'});
+    assert.equal((await run()).scored,2);
+    assert.equal(calls.length,2);
+    await db('normal_behavior_templates').del();
+    await reset();
+  });
+
+  await t.test('reserve room for open windows in the last hour without dropping the oldest tail',async()=>{
+    await reset();
+    await insert(['old-A','old-B','old-C','old-D'],'a','180 minutes');
+    await insert(['needed-early'],'a','63 minutes');
+    await insert(['needed'],'a','56 minutes');
+    await insert(Array.from({length:12},(_,i)=>'live-'+i),'a','4 minutes');
+    for(const [age,end] of [[185,180],[65,55],[5,1]]){
+      await db.raw("WITH w AS (INSERT INTO windows(id,from_ts) VALUES(gen_random_uuid(),now()-?::interval) RETURNING id) INSERT INTO analysis_jobs(system_id,window_id,held,historical,to_ts) SELECT md5('a')::uuid,id,false,false,now()-?::interval FROM w",[age+' minutes',end+' minutes']);
+    }
+    await run(8);
+    const chosen=await db('events').whereNotNull('scored_at').pluck('message');
+    for(const key of ['old-A','old-B','needed-early','needed'])assert.ok(chosen.includes(key),key);
+    assert.ok(chosen.some((k:string)=>k.startsWith('live-')));
+    await reset();
+  });
   await t.test('restart evidence survives an all-zero cache and leaves context and operator exclusions intact', async () => {
     await reset();
     const raw=JSON.stringify(restartNotice('Order indexer','index'));
@@ -486,6 +543,25 @@ test('template cost and historical page boundaries on PostgreSQL', async t => {
     await neutral();
     await add('1.200','19.0');await run();
     assert.equal(calls.length,5); // Non-zero assessment cleared the older evidence.
+
+    await reset();await options();
+    const sort=async(ms:number)=>{
+      const at=anchor+(++i)*1000;
+      await db('events').insert({id:db.raw('gen_random_uuid()'),system_id,log_source_id,connector_id:null,
+        timestamp:new Date(at),received_at:new Date(at+1000),message:'['+(700+i)+']: Sort took '+ms+' milliseconds',
+        host:'node',source_ip:'192.0.2.1',program:'Router',severity:'info',facility:'user'});
+    };
+    const page=()=>runPerEventScoringJob(db,scoreZero,{chunkSize:5,maxChunks:1,passMs:90_000,prioritizeLive:true});
+    await sort(0);await sort(1);await sort(0);await page();
+    assert.deepEqual(sizes(),[2]);
+    await sort(0);await sort(1);await page();
+    assert.deepEqual(sizes(),[2]);
+    await db('message_templates').update({cached_scores:db.raw("cached_scores || '{\"anomaly\":0.01}'::jsonb")});
+    await sort(0);await page();
+    assert.deepEqual(sizes(),[2,1]);
+    await sort(2);await sort(2);await page();
+    assert.deepEqual(sizes(),[2,1,2]);
+    assert.equal((await db('events').whereNotNull('scored_at')).length,8);
 
     // Same 24 rows and batch size. One higher reading on page four must
     // force re-evaluation despite falling in the first peak's CPU band.

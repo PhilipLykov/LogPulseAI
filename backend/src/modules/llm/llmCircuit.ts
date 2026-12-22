@@ -39,6 +39,8 @@ export interface LlmProviderHealth {
   recovered_at: string | null;
   /** Ignore late failures from requests started before an operator reset. */
   manual_resume_at?: string;
+  /** A newer failure may start before this successful probe finishes. */
+  recovery_probe_started_at?: string;
 }
 
 export interface PoisonScoreRepairResult {
@@ -210,8 +212,18 @@ export async function recordLlmFailure(
     if (requestStartedAtMs !== undefined && prev.manual_resume_at &&
         requestStartedAtMs <= Date.parse(prev.manual_resume_at)) return;
 
-    const failures = (prev.consecutive_failures || 0) + 1;
+    if (requestStartedAtMs !== undefined && prev.recovery_probe_started_at &&
+        requestStartedAtMs < Date.parse(prev.recovery_probe_started_at)) return;
+
     const now = Date.now();
+    // One burst of concurrent requests counts as a single failed probe.
+    // A late sibling can finish even after the cooldown has expired.
+    // A rejected key still takes precedence over quota in the same burst.
+    const sameWave = isLlmPaused(prev, now) ||
+      (requestStartedAtMs !== undefined && isLlmPaused(prev, requestStartedAtMs));
+    if (sameWave && (prev.reason === err.kind || (prev.reason === 'auth' && err.kind === 'quota'))) return;
+
+    const failures = (prev.consecutive_failures || 0) + 1;
     // A concurrent quota response must not shorten an existing auth pause.
     const until = Math.max(now + nextPauseMs(err.kind, failures), Date.parse(prev.pause_until ?? '') || 0);
     return {
@@ -227,7 +239,7 @@ export async function recordLlmFailure(
   if (changed) {
     logger.warn(
       '[' + localTimestamp() + '] LLM provider paused (' + current.reason + ') until ' +
-      current.pause_until + ' (failure ' + current.consecutive_failures + '). Events will stay unscored.',
+      current.pause_until + ' (failure ' + current.consecutive_failures + '). Unresolved events will stay unscored.',
     );
   }
   return current;
@@ -239,7 +251,8 @@ export async function recordLlmFailure(
  * A caller without a known start time cannot prove that it probed the new state.
  */
 export async function recordLlmSuccess(db: Knex, requestStartedAtMs?: number): Promise<void> {
-  if (requestStartedAtMs === undefined || !Number.isFinite(requestStartedAtMs)) return;
+  if (requestStartedAtMs === undefined || !Number.isFinite(new Date(requestStartedAtMs).getTime()) ||
+      requestStartedAtMs > Date.now()) return;
   const canRecover = (health: LlmProviderHealth) =>
     (health.state === 'paused' || health.consecutive_failures > 0) &&
     (!health.last_error_at || requestStartedAtMs > Date.parse(health.last_error_at)) &&
@@ -249,7 +262,10 @@ export async function recordLlmSuccess(db: Knex, requestStartedAtMs?: number): P
   if (!canRecover(await getLlmHealth(db))) return;
   const { previous: prev, changed } = await transitionHealth(db, current => {
     if (!canRecover(current)) return;
-    return { ...HEALTH_DEFAULTS, manual_resume_at: current.manual_resume_at, recovered_at: new Date().toISOString() };
+    return {
+      ...HEALTH_DEFAULTS, manual_resume_at: current.manual_resume_at,
+      recovery_probe_started_at: new Date(requestStartedAtMs).toISOString(), recovered_at: new Date().toISOString(),
+    };
   });
   if (!changed) return;
 

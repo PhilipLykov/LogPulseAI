@@ -85,3 +85,17 @@ test('zero-score history retains real observations without composing peaks or re
   assert.equal(retainZeroPeaks({...newer,_priorPeaks:Array(4).fill(_priorPeaks[0])},150,
     {cpuMs:2900,memoryTenths:241},160,200).length,4);
 });
+
+test('only the tick is variable for timely short Router sorts with the same origin and interval',()=>{
+  const sample={...observed('1','10'),facility:'user',program:'Router',message:'[4211]: Sort took 0 milliseconds'};
+  const next={...sample,id:'next',message:'[4292]: Sort took 0 milliseconds'};
+  const count=(a:TemplateEvent,b:TemplateEvent,allow=true)=>groupTemplateEvents([a,b],false,true,new Set(),false,false,()=>allow).length;
+  assert.equal(count(sample,next),1);
+  assert.equal(count(sample,next,false),2);
+  for(const change of [{timestamp:'2026-12-21T18:25:00Z'},{access_on_time:false},{program:'other'},{source_ip:'0.0.0.0'},
+    {host:'-'},{severity:'warning'},{system_id:'y'},{log_source_id:'another'},{connector_id:'c'},{facility:'other'}])
+    assert.equal(count(sample,{...next,...change}),2);
+  for(const message of [next.message+' failure',next.message+'\\n',next.message.replace('0 milliseconds','1 milliseconds'),
+    next.message.replace('0 milliseconds','2 milliseconds'),'[0]: Sort took 0 milliseconds','[4292]: Sort took 0 seconds'])
+    assert.equal(count(sample,{...next,message}),2);
+});
