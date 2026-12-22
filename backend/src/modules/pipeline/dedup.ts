@@ -1,3 +1,4 @@
+import { accountingTemplate, accountingRepresentative, type AccountingPeak } from './numericTemplates.js';
 import { media } from './gatewayMedia.js';
 import { isIPv4 } from 'node:net';
 import { queueVector } from '../features/vectorStore.js';
@@ -43,6 +44,7 @@ interface TemplateGroup {
   patternHash: string;
   templateText: string;
   events: TemplateEvent[];
+  accounting?: boolean;
 }
 
 /**
@@ -226,7 +228,8 @@ function radioTemplate(e: TemplateEvent) {
 }
 
 export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = false,
-  groupConnections = false, esSystems?: ReadonlySet<string>, groupLocalGet = false, groupSessions = false): TemplateGroup[] {
+  groupConnections = false, esSystems?: ReadonlySet<string>, groupLocalGet = false, groupSessions = false,
+  allowAccounting?: (event: TemplateEvent) => boolean): TemplateGroup[] {
   const groups = new Map<string, TemplateGroup>();
   for (const event of events) {
     const connection = groupConnections && !esSystems?.has(event.system_id) ? connectionTemplate(event) : undefined;
@@ -237,8 +240,13 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
     const clientRecord = event.program === 'mosquitto' &&
       /^(?:- - )?(?:\d{10}: )?(?:Client |New client connected )/.test(event.message);
     const radio = groupConnections && !esSystems?.has(event.system_id) ? radioTemplate(event) : undefined;
-    const template = connection?.text ?? access?.text ?? radio?.text ??
-      (clientRecord ? event.message : parameterizeMessage(event.message, normalizeSql));
+    // Keep the session id even outside the supported measurement range.
+    // The ordinary lifecycle rule treats numeric session ids as volatile.
+    const accountingReport = event.program === 'systemd' && event.message.includes(': Consumed ');
+    const accounting = accountingReport && allowAccounting && !esSystems?.has(event.system_id) && allowAccounting(event)
+      ? accountingTemplate(event) : undefined;
+    const template = connection?.text ?? access?.text ?? radio?.text ?? accounting?.text ??
+      (clientRecord || accountingReport ? event.message : parameterizeMessage(event.message, normalizeSql));
     // Some forwarders put RFC5424 PROCID in "program" and retain both
     // NILVALUE fields. Merge only identical typed JSON or PAM session
     // records on the same host. Preserve account, uid, action and peer.
@@ -250,6 +258,7 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
       connection ? ['mqtt-accept-v1', connection.hour, event.facility, event.connector_id] :
         access ? [access.kind, access.hour, event.facility, event.connector_id] :
         radio ? ['radio-tick-v1', radio.hour, event.facility] :
+        accounting ? ['unit-accounting-v1', accounting.hour, event.facility, event.connector_id] :
         event.connector_id || event.facility ? ['scoring-v3', event.facility, event.connector_id] : 'scoring-v2',
       event.system_id, event.log_source_id, event.host, program,
       event.service, event.source_ip, String(event.severity ?? '').toLowerCase(), template,
@@ -265,7 +274,7 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
         .replace(/\b(?:0x[0-9a-f]{8,}|[0-9a-f]{16,})\b/gi, '<HEX>')
         .replace(/\b\d+\b/g, '<N>')
         .replace(/"[^"]*"|'[^']*'/g, '<STR>');
-      group = { patternHash, templateText, events: [] };
+      group = { patternHash, templateText, events: [], ...(accounting ? { accounting: true } : {}) };
       groups.set(patternHash, group);
     }
     group.events.push(event);
@@ -281,6 +290,7 @@ export interface TemplateRepresentative {
   occurrenceCount: number;
   representativeEventId: string;
   representativeMessage: string;
+  peak?: AccountingPeak;
   /** All event IDs belonging to this template (populated during dedup). */
   eventIds: string[];
 }
@@ -328,7 +338,7 @@ async function reserveBatch(trx: Knex.Transaction, batch: TemplateGroup[], esSys
 function representativesFor(groups: TemplateGroup[], templateIds: Map<string, string>): TemplateRepresentative[] {
   const representatives: TemplateRepresentative[] = [];
   // Keep input order for positional providers, independently of lock order.
-  for (const { patternHash, templateText, events } of groups) {
+  for (const { patternHash, templateText, events, accounting } of groups) {
     const first = events[0];
     const templateId = templateIds.get(patternHash);
     if (!templateId) throw new Error('Missing template reservation');
@@ -338,8 +348,8 @@ function representativesFor(groups: TemplateGroup[], templateIds: Map<string, st
       patternHash,
       systemId: first.system_id,
       occurrenceCount: events.length,
-      representativeEventId: first.id,
-      representativeMessage: first.message,
+      ...(accounting ? accountingRepresentative(events) :
+        { representativeEventId: first.id, representativeMessage: first.message }),
       eventIds: events.map(e => e.id),
     });
   }

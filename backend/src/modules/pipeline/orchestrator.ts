@@ -1,4 +1,5 @@
 import type { Knex } from 'knex';
+import { startRuleAudit } from '../normalBehavior/ruleAudit.js';
 import { startTopologyHistory } from '../attention/topologyHistory.js';
 import { startVectorWorker } from '../features/vectorStore.js';
 import { localTimestamp } from '../../config/index.js';
@@ -402,6 +403,7 @@ export function startPipelineScheduler(
   deliveryTimer.unref();
   const stopVectors = startVectorWorker(db);
   const stopHistory = startTopologyHistory(db);
+  const stopAudit = startRuleAudit(db);
 
   async function tick() {
     idleTimer = null;
@@ -541,6 +543,7 @@ export function startPipelineScheduler(
       scanner.stop();
       if (midpointTimer) clearTimeout(midpointTimer);
       stopHistory();
+      stopAudit();
       stopVectors();
       clearInterval(deliveryTimer);
       if (currentTimer) clearTimeout(currentTimer);

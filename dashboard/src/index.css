@@ -6221,6 +6221,58 @@ dialog.mark-ok-overlay::backdrop { background: transparent; }
   margin: 0 0 20px;
   line-height: 1.5;
 }
+.nb-audit {
+  margin: 0 0 14px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  color: var(--text-muted);
+  font-size: .82rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+.nb-audit-head, .nb-audit-filters {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+}
+.nb-audit-head strong { color: var(--text); font-size: .94rem; }
+.nb-audit-head button { margin-left: auto; }
+.nb-audit p { margin: 6px 0 0; }
+.nb-audit-filters { margin: 12px 0 8px; gap: 6px; }
+.nb-audit-filters button {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 10px;
+  color: var(--text);
+  font: inherit;
+  line-height: 1.25;
+  background: var(--bg-card);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+}
+.nb-audit-filters button:disabled { color: var(--text-muted); cursor: default; }
+.nb-audit-filters button.nb-priority:enabled { color: var(--yellow); }
+.nb-audit-filters button.nb-priority[aria-pressed=true] { background: var(--yellow); color: var(--bg); }
+.nb-audit-filters button b { font-variant-numeric: tabular-nums; }
+.nb-audit-filters button[aria-pressed=true],
+.nb-audit-filters button:enabled:hover { color: var(--accent); border-color: currentColor; }
+.nb-audit .link-button { margin-top: 6px; }
+.nb-table .nb-finding {
+  max-width: 190px;
+  margin-top: 8px;
+  font-size: .78rem;
+  line-height: 1.45;
+  color: var(--text-muted);
+  white-space: normal;
+}
+.nb-table .nb-finding strong { color: var(--text); }
+.nb-audit .nb-caution, .nb-finding .nb-caution { color: var(--yellow); }
+.nb-finding .nb-critical { color: var(--red); font-weight: 600; }
 .nb-empty {
   text-align: center;
   padding: 32px 16px;

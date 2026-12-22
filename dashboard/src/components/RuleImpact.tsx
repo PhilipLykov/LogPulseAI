@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { ApiResponseError, fetchNormalRuleImpact, getStoredUser, type NormalRuleImpact, type NormalRuleMask } from '../api';
-import { canManageNormalRules } from '../utils/normalBehavior';
+import { canManageNormalRules, ruleTimestamp as stamp } from '../utils/normalBehavior';
 
 interface Props {
   mask: NormalRuleMask;
@@ -15,15 +15,6 @@ interface Props {
 }
 
 type Result = { data: NormalRuleImpact } | { error: string } | 'loading';
-
-// Date.parse normalizes some invalid calendar dates and assumes local time
-// when the offset is missing. Accept only UTC ISO timestamps from the API.
-function stamp(value: unknown) {
-  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)) return NaN;
-  const millis = Date.parse(value);
-  const iso = value.length === 20 ? value.slice(0, -1) + '.000Z' : value;
-  return Number.isFinite(millis) && new Date(millis).toISOString() === iso ? millis : NaN;
-}
 
 function valid(data: NormalRuleImpact, singleSystem: boolean) {
   if (!data || typeof data !== 'object') return false;

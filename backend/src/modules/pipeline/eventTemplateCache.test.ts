@@ -79,7 +79,7 @@ test('template cost and historical page boundaries on PostgreSQL', async t => {
     CREATE TABLE analysis_jobs(system_id uuid,window_id uuid,held boolean,historical boolean,to_ts timestamptz);
     CREATE TABLE windows(id uuid,from_ts timestamptz);
     CREATE TABLE log_sources(id uuid,system_id uuid,label text);
-    CREATE TABLE normal_behavior_templates(enabled boolean,system_id uuid,pattern_regex text);
+    CREATE TABLE normal_behavior_templates(id uuid DEFAULT gen_random_uuid(),enabled boolean,system_id uuid,pattern_regex text,host_pattern text,program_pattern text);
     CREATE TABLE events(id uuid PRIMARY KEY,system_id uuid,"timestamp" timestamptz,message text,severity text,
       host text,program text,service text,source_ip text,log_source_id uuid,scored_at timestamptz,facility text,connector_id uuid,
       acknowledged_at timestamptz,template_id uuid,received_at timestamptz);
@@ -365,6 +365,147 @@ test('template cost and historical page boundaries on PostgreSQL', async t => {
     const scores=await db('event_scores').where({score_type:'event'});
     assert.deepEqual(scores.map(s=>s.event_id).sort(),saved.map(e=>e.id).sort());
     assert.ok(scores.every(s=>s.criterion_id===1 && Math.abs(s.score-0.1)<1e-6));
+  });
+  await t.test('measured CPU and memory peaks reduce template cost while honoring changes, context and exclusions',async tc=>{
+    const previous=process.env.LOGPULSE_SCORE_MODE;
+    const {rows:[{system_id,log_source_id}]}=await db.raw(
+      "SELECT md5('a')::uuid AS system_id,md5('accounting')::uuid AS log_source_id"
+    );
+    await db('log_sources').insert({id:log_source_id,system_id,label:'Server'});
+    // The broker case later in this fixture adds the description column.
+    const options=async (opt={})=>{
+      await db('app_config').where({key:'token_optimization'}).update({value:JSON.stringify({scoring_batch_size:4,...opt})});
+      resetConfigs();
+    };
+    tc.after(async()=>{
+      if(previous===undefined)delete process.env.LOGPULSE_SCORE_MODE;
+      else process.env.LOGPULSE_SCORE_MODE=previous;
+      await db('monitored_systems').where({id:system_id}).update({description:'A'});
+      await db('log_sources').where({id:log_source_id}).del();
+      await db('normal_behavior_templates').del();
+      await reset();
+      await options();
+    });
+    const anchor=Math.floor(Date.now()/3600000)*3600000-3600000+115000;
+    let i=0;
+    const add=async (cpu:string,mem:string)=>{
+      const message='user-137.slice: Consumed '+cpu+'s CPU time, '+mem+'M memory peak.';
+      const timestamp=anchor+(++i)*1000;
+      await db('events').insert({id:db.raw('gen_random_uuid()'),system_id,log_source_id,connector_id:null,
+        timestamp:new Date(timestamp),received_at:new Date(timestamp+2000),message,host:'server-x',source_ip:'192.0.2.1',
+        program:'systemd',severity:'info',facility:'daemon'});
+      return message;
+    };
+    process.env.LOGPULSE_SCORE_MODE='guarded';
+    await reset();await options();
+    const first=await add('1.431','17.2');
+    const second=await add('1.333','18.8');
+    assert.equal((await run()).scored,2);
+    assert.deepEqual(sizes(),[1]);
+    assert.ok(calls[0].messages[0].includes(first));
+    assert.ok(calls[0].messages[0].includes(second));
+    const third=await add('1.300','18.5');
+    assert.equal((await run()).scored,1);
+    assert.deepEqual(sizes(),[1]);
+    const saved=await db('events').orderBy('timestamp');
+    assert.deepEqual(saved.map(row=>row.message),[first,second,third]);
+    assert.equal(new Set(saved.map(row=>row.template_id)).size,1);
+    assert.deepEqual(await db('message_templates').pluck('occurrence_count'),[3]);
+    assert.equal((await db('event_scores').where({criterion_id:1})).length,3);
+    await add('1.432','18.3');
+    await run();
+    await add('1.311','19.1');
+    await run();
+    assert.deepEqual(sizes(),[1,1,1]); // even a 1ms increase needed a new score
+    await db('message_templates').update({cached_scores:db.raw("cached_scores || '{\"it_security\":0.9}'::jsonb")});
+    await add('1.303','19.0');
+    await run();
+    assert.deepEqual(sizes(),[1,1,1,1]);
+    await db('message_templates').update({cached_scores:db.raw("cached_scores || '{\"it_security\":0}'::jsonb")});
+    await add('1.301','18.9');
+    await run();
+    assert.equal(calls.length,4);
+    await add('1.450','19.5');
+    await run();
+    assert.equal(calls.length,5);
+    await db('log_sources').where({id:log_source_id}).update({label:'Shared system'});
+    await add('1.300','18.9');await run();
+    assert.equal(calls.length,6);
+    await db('monitored_systems').where({id:system_id}).update({description:'critical if over 18.3MiB'});
+    await add('1.281','18.2');
+    await add('1.282','18.4');
+    await run();
+    assert.equal(calls.at(-1)?.messages.length,2);
+    await db('monitored_systems').where({id:system_id}).update({description:'A'});
+    for(const mode of ['blend','criterion_guide_operational_risk','scoring_system_prompt','meta_system_prompt',
+      'rag_system_prompt','no-cache','short','expired']){
+      process.env.LOGPULSE_SCORE_MODE=mode==='blend'?'blend':'guarded';
+      await reset();
+      await options(mode==='short'?{message_max_length:511}:mode==='no-cache'?{score_cache_enabled:false}:
+        mode==='expired'?{score_cache_ttl_minutes:0}:{});
+      if(mode.includes('_'))await db('app_config').insert({key:mode,value:JSON.stringify('custom')});
+      await add('1.333','17.2');await add('1.300','17.0');await run();
+      assert.deepEqual(sizes(),[2],mode);
+    }
+    await reset();await options();
+    await add('1.400','19.9');await add('1.300','18.9');
+    await db('events').where('message','like','%19.9M%').update({acknowledged_at:new Date()});
+    assert.equal((await run()).scored,1);
+    assert.ok(!calls[0].messages[0].includes('19.9M'));
+    await add('1.350','19.0');
+    await run();
+    assert.equal(calls.length,2);
+    await db('normal_behavior_templates').insert({system_id,enabled:true,pattern_regex:'19[.]1M memory peak'});
+    await add('1.360','19.1');
+    await run();
+    assert.equal(calls.length,2);
+    await db('normal_behavior_templates').del();
+    await add('1.360','19.1');
+    await run();
+    assert.equal(calls.length,3);
+
+    // Reuse across alternating peaks is allowed only with six zero scores.
+    // A combination that neither assessment covered must go back to the model.
+    process.env.LOGPULSE_SCORE_MODE='guarded';
+    await reset();await options();
+    const neutral=async()=>{
+      await db('message_templates').update({cached_scores:db.raw("cached_scores || '{\"it_security\":0}'::jsonb")});
+    };
+    const scoreZero={...llm,scoreEvents:async (...args:Parameters<LlmAdapter['scoreEvents']>)=>{
+      const r=await llm.scoreEvents(...args);
+      return {...r,scores:r.scores.map(s=>({...s,it_security:0}))};
+    }};
+    for(const [cpu,mem,n] of [['1.430','18.0',1],['1.200','19.0',2],['1.420','18.0',2],['1.410','18.9',3]] as const) {
+      await add(cpu,mem);
+      await runPerEventScoringJob(db,scoreZero,{chunkSize:5,maxChunks:1,passMs:90_000,prioritizeLive:true});
+      assert.equal(calls.length,n);
+    }
+    await db('message_templates').update({cached_scores:db.raw("cached_scores || '{\"it_security\":0.1}'::jsonb")});
+    await add('1.430','18.0');await run();
+    assert.equal(calls.length,4);
+    await neutral();
+    await add('1.200','19.0');await run();
+    assert.equal(calls.length,5); // Non-zero assessment cleared the older evidence.
+
+    // Same 24 rows and batch size. One higher reading on page four must
+    // force re-evaluation despite falling in the first peak's CPU band.
+    for (const mode of ['blend', 'guarded']) {
+      process.env.LOGPULSE_SCORE_MODE = mode;
+      await reset();
+      i = 0;
+      for (let page = 0; page < 6; page++) {
+        for (let j = 0; j < 4; j++) {
+          const cpuMs = page === 3 && j === 0 ? 1401 : 1400 - page * 4 - j;
+          await add((cpuMs / 1000).toFixed(3), '19.1');
+        }
+        assert.equal((await run(4)).scored, 4);
+      }
+      assert.deepEqual(sizes(), mode === 'guarded' ? [1, 1] : [4, 4, 4, 4, 4, 4]);
+      assert.equal((await db('message_templates')).length, mode === 'guarded' ? 1 : 24);
+      assert.equal((await db('llm_usage')).length, calls.length);
+      assert.equal((await db('events').whereNotNull('scored_at')).length, 24);
+      assert.equal((await db('event_scores').where({criterion_id: 1})).length, 24);
+    }
   });
   const eight = Array.from({length:8},(_,n)=>'task '+n+' stopped');
   await t.test('fills a one-item historical tail next turn without crossing systems or page budgets',async () => {

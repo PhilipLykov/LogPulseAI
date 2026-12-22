@@ -2320,6 +2320,39 @@ export interface NormalBehaviorPreview {
 
 export type NormalRuleMask = Pick<NormalBehaviorTemplate, 'system_id' | 'pattern' | 'host_pattern' | 'program_pattern'>;
 
+export interface NormalRuleFinding {
+  id: string;
+  version: string;
+  status: 'checked' | 'unsupported' | 'disabled' | 'retained';
+  matches: number;
+  overlap: number;
+  critical: number;
+  failures: number;
+  recoveries: number;
+  starts: number;
+  warnings: number;
+  paired: number;
+  high_level: number;
+  last_signal: string | null;
+  category: string | null;
+}
+
+export interface NormalRuleAudit {
+  from: string;
+  to: string;
+  checked_at: string | null;
+  scanned: number;
+  completed: number;
+  total: number;
+  partial: number;
+  unsupported: number;
+  rules: NormalRuleFinding[];
+}
+
+export function fetchNormalRuleAudit(signal: AbortSignal) {
+  return apiFetch<NormalRuleAudit>('/api/v1/normal-behavior-templates/audit', { signal, cache: 'no-store' });
+}
+
 export interface NormalRuleImpact {
   from: string;
   to: string;
@@ -2381,7 +2414,7 @@ export async function fetchNormalBehaviorTemplates(
   if (opts?.system_id) params.set('system_id', opts.system_id);
   if (opts?.enabled) params.set('enabled', opts.enabled);
   const qs = params.toString();
-  return apiFetch(`/api/v1/normal-behavior-templates${qs ? '?' + qs : ''}`);
+  return apiFetch(`/api/v1/normal-behavior-templates${qs ? '?' + qs : ''}`, { cache: 'no-store' });
 }
 
 export async function updateNormalBehaviorTemplate(

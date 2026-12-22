@@ -106,6 +106,14 @@ test('manual rule impact: read-only PG scope, exact bounded sampling and session
   }
   queries.length=0;
   await registerNormalBehaviorRoutes(app);
+  await t.test('rule audit requires event and dashboard access',async()=>{
+    const url='/api/v1/normal-behavior-templates/audit';
+    for (const denied of ['events:view','dashboard:view']){
+      const r=await app.inject({method:'GET',url,headers:{authorization:'Bearer '+denied}});
+      assert.equal(r.statusCode,403);
+    }
+    queries.length=0;
+  });
   const url='/api/v1/normal-behavior-templates/impact';
   const body={system_id:a,pattern:'.*',host_pattern:null,program_pattern:null,pattern_format:'regex'};
   const check=async (params:Record<string,unknown>={},user='operator')=>app.inject({

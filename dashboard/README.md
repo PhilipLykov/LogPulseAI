@@ -1,5 +1,16 @@
 # LogPulse AI dashboard
 
+## Mark OK audit
+
+Open **Settings → Normal Behavior**. The automatic audit compares saved Ignore rules with PostgreSQL events over a rolling 24 hours by event time. The times shown are local. **Refresh audit** reads the stored report. It leaves every rule unchanged.
+
+- Start with **Review first**. A rule appears here when it matches a critical change or hides a recovery within 30 minutes of a visible failure on the same resource. Check the sender, state transition and business impact before editing.
+- The filters count rules. The first column shows matching events per rule, including overlaps with other Ignore rules. A single event may count more than once. Source severity alone cannot establish impact. A rule with no matches may still conceal future incidents.
+- Check the time range, completed slices, partial slices and excluded systems. A gap or an incomplete slice can prevent pairing a recovery. If the saved versions differ, reload the rules and wait for the revised audit.
+- Select a filter, then **Go to first rule**. **Check history** runs only on request. It tests the saved or edited mask on a separate sample of up to 2,000 recent events. Automatic results remain tied to the saved versions while editing.
+
+Run `node bench/rule-audit.cjs` with a same-origin build, Playwright and `CHROME_BIN`. The browser fixture covers mixed rule scopes, incomplete coverage, filters, explicit history checks, editing, stale replies, session changes and mobile layout.
+
 ## Analysis modules
 
 Choose a system under **Settings → Systems & Sources**. **Analysis modules** checks a recent sample of that system's stored events. Open **Review suggestions** to see the recognized formats, match counts, latest matching event and required input. A match indicates that the module can interpret those records. It is not an incident or a system-wide diagnosis. An empty sample does not establish that the format never occurs.

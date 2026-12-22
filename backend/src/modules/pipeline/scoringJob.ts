@@ -9,8 +9,9 @@ import type { Knex } from 'knex';
 import { localTimestamp } from '../../config/index.js';
 import {
   groupTemplateEvents, isAccessCandidate, linkTemplateGroups, reserveLocalPage, lockScoreOwners, TEMPLATE_BATCH,
-  type TemplateRepresentative,
+  type TemplateRepresentative, type TemplateEvent,
 } from './dedup.js';
+import { accountingCandidate, accountingRepresentative, coversPeak, hasMeasurementLimit, priorZeroCovers, retainZeroPeaks } from './numericTemplates.js';
 import { localPageStats } from './localPageStats.js';
 import { queueVector } from '../features/vectorStore.js';
 import { billedUsage, buildScoringPrompt, OpenAiAdapter, type LlmAdapter, type LlmUsageInfo, type ScoreResult } from '../llm/adapter.js';
@@ -392,6 +393,25 @@ export async function runPerEventScoringJob(
     });
   }
 
+  // Source notes can define limits inside otherwise small measurement bands.
+  // Exclude such sources even when privacy filtering removes their limits.
+  let accountingMode: boolean | undefined;
+  const accountingSources = new Set<string>();
+  const canGroupAccounting = groupConnections && !customPrompts.ragSystemPrompt &&
+    Number.isFinite(opt.score_cache_ttl_minutes) && opt.message_max_length >= 512 &&
+    !(opt.severity_filter_enabled && opt.severity_skip_levels?.some(s => s.toLowerCase() === 'info'));
+  if (canGroupAccounting) {
+    for (const sys of allSystems) {
+      if (sys.event_source !== 'postgresql' || hasMeasurementLimit(sys.description ?? '')) continue;
+      for (const src of sourcesBySystem.get(sys.id) ?? []) {
+        if (!hasMeasurementLimit(src.label + ' ' + (src.description ?? ''))) accountingSources.add(sys.id + '/' + src.id);
+      }
+    }
+  }
+  const eligibleAccounting = (event:TemplateEvent) => accountingCandidate(event) &&
+    accountingSources.has(event.system_id + '/' + event.log_source_id) &&
+    filterText(event.message, privacyConfig) === event.message;
+
   const retries = scheduled ? scoringRetries(db) : undefined;
   const retryPolicy = (system: string) => {
     const current = systemCache.get(system);
@@ -504,7 +524,11 @@ export async function runPerEventScoringJob(
       const meta = templateMeta.get(rep.templateId);
       if (meta?.last_scored_at) {
         const ageMs = now - new Date(meta.last_scored_at).getTime();
-        if (ageMs >= 0 && ageMs < cacheTtlMs) {
+        // A high prior score or a new extreme requires a new assessment.
+        const covered = !rep.peak ||
+          (maxScore(meta.cached_scores) < 0.2 && coversPeak(meta.cached_scores, rep.peak)) ||
+          (maxScore(meta.cached_scores) === 0 && priorZeroCovers(meta.cached_scores, rep.peak, now, cacheTtlMs));
+        if (covered && ageMs >= 0 && ageMs < cacheTtlMs) {
           if (opt.score_cache_enabled) {
             cacheHits.push({ rep, score: meta.cached_scores });
             continue;
@@ -651,8 +675,11 @@ export async function runPerEventScoringJob(
         unscoredEvents.some(e => e.program === 'rsyslogd' && !esSystemIds.has(e.system_id) && readOmfwd(e))) {
       guardedForward = groupLocalGet ?? ((await loadScorePolicy(db)).mode === 'guarded');
     }
+    if (accountingMode === undefined && accountingSources.size && unscoredEvents.some(eligibleAccounting)) {
+      accountingMode = groupLocalGet ?? guardedForward ?? ((await loadScorePolicy(db)).mode === 'guarded');
+    }
     const groups = groupTemplateEvents(unscoredEvents, normalizeSql, groupConnections, esSystemIds,
-      groupLocalGet, !!groupLocalGet && opt.message_max_length >= 512);
+      groupLocalGet, !!groupLocalGet && opt.message_max_length >= 512, accountingMode ? eligibleAccounting : undefined);
     const eventMap = new Map(unscoredEvents.map((e: any) => [e.id, e]));
     const expand = (results: Array<{ rep: TemplateRepresentative; score: ScoreResult }>) => {
       const writes: Array<{ eventId: string; scores: ScoreResult }> = [];
@@ -681,7 +708,8 @@ export async function runPerEventScoringJob(
         if (!eventIds.length) return [];
         const first = eventIds[0];
         return [{ ...rep, eventIds, occurrenceCount: eventIds.length,
-          representativeEventId: first, representativeMessage: eventMap.get(first).message }];
+          ...(rep.peak ? accountingRepresentative(eventIds.map(id => eventMap.get(id))) :
+            { representativeEventId: first, representativeMessage: eventMap.get(first).message }) }];
       });
 
     // A bounded page of local PG events can link templates and publish
@@ -790,7 +818,17 @@ export async function runPerEventScoringJob(
           const fresh = new Map<string, ScoreResult>();
           for (const { rep, score } of groups) {
             if (omittedNotes.has(rep.templateId)) continue;
-            if (!acknowledged.size || rep.eventIds.some(id => !acknowledged.has(id))) fresh.set(rep.templateId, score);
+            if (rep.peak) {
+              // Do not keep the peak of an observation withdrawn during the request.
+              if (!rep.eventIds.some(id => acknowledged.has(id))) {
+                const prior = templateMeta.get(rep.templateId);
+                const history = prior?.last_scored_at && maxScore(score) === 0 && maxScore(prior.cached_scores) === 0
+                  ? retainZeroPeaks(prior.cached_scores, +new Date(prior.last_scored_at), rep.peak,
+                      Date.now(), opt.score_cache_ttl_minutes * 60_000) : [];
+                const measured = { ...score, _accounting: rep.peak, ...(history.length ? { _priorPeaks: history } : {}) };
+                fresh.set(rep.templateId, measured);
+              }
+            } else if (!acknowledged.size || rep.eventIds.some(id => !acknowledged.has(id))) fresh.set(rep.templateId, score);
           }
           await batchUpdateTemplateCache(db, fresh, templateMeta, contexts);
         } catch (err) {
@@ -973,6 +1011,8 @@ export async function runPerEventScoringJob(
               program: event?.program,
             };
             const filtered = filterEventForLlm(raw, privacyConfig);
+            if (r.peak && (raw.message !== filtered.message || filtered.message.length > opt.message_max_length))
+              omittedNotes.add(r.templateId);
             const message = truncateMessage(filtered.message, opt.message_max_length);
             return { ...filtered, message };
           });

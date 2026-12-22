@@ -123,3 +123,12 @@ export function checkLabel(check: RuleResult, editing = false) {
   return editing ? 'Message matches the original example. Host and program examples may be unavailable.'
     : 'Matches this example. The server checks the rule on save.';
 }
+
+// Date.parse normalizes some invalid calendar dates and assumes local time
+// when the offset is missing. Accept only UTC ISO timestamps from the API.
+export function ruleTimestamp(value: unknown) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{3})?Z$/.test(value)) return NaN;
+  const millis = Date.parse(value);
+  const iso = value.length === 20 ? value.slice(0, -1) + '.000Z' : value;
+  return Number.isFinite(millis) && new Date(millis).toISOString() === iso ? millis : NaN;
+}

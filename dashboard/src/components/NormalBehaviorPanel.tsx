@@ -10,6 +10,8 @@ import {
 import { isLiteralRule, useRuleCheck, confirmRuleRisk, checkLabel, sampleMatches, emptyAlternativeField } from '../utils/normalBehavior';
 import { RuleMode } from './AttentionSettings';
 import { modeNames, useAttentionConfig } from './useAttentionConfig';
+import { RuleAudit, RuleFinding } from './RuleAudit';
+import { useRuleAudit } from './useRuleAudit';
 import { RuleImpact } from './RuleImpact';
 
 function ruleError(err: unknown) {
@@ -168,6 +170,9 @@ export function NormalBehaviorPanel({ onAuthError, systems, canConfigure = false
     void submit(original, changes);
   }
 
+  const blocked = saving || !!editingId || !!deleteConfirm || stale || !!conflict || (!!modeRule && !!settings.config);
+  const audit = useRuleAudit(templates, !stale && !loading && templates.length > 0, blocked, sessionCurrent, onAuthError);
+
   if (!sessionCurrent()) return <p role="alert">Session changed. Reload to review rules.</p>;
 
   const safeDate = (ts: string): string => {
@@ -189,14 +194,18 @@ export function NormalBehaviorPanel({ onAuthError, systems, canConfigure = false
     <div className="normal-behavior-panel">
       <h3>Normal Behavior Templates</h3>
       <p className="nb-description">
-        <strong>Mark OK</strong> excludes matches from scoring by default. Other handling modes retain eligible events for analysis
-        and change incident priority. New suggestions keep the full message,
+        <strong>Ignore</strong> excludes matches from scoring. Other modes retain eligible events for analysis.
+        The audit flags what saved rules can hide. Use <strong>Check history</strong> to test changes before saving.
+      </p>
+      <details className="nb-description">
+        <summary>How Mark OK rules work</summary>
+        New suggestions keep the full message,
         including numbers and IDs. Matching ignores case and the separate severity field.
         Existing rules keep their original scope. A broad regex can also hide failures.
         Disabling a rule restores saved scores, but skipped events may have no assessment.
         Past AI summaries stay unchanged. Global rules apply to all current and future systems.
         Leading and trailing spaces in patterns are significant. A blank host or program filter matches every value.
-      </p>
+      </details>
 
       {settings.config && !modeRule && <p className="nb-description">
         Select a handling mode under a rule ID to change how matches are treated.
@@ -240,7 +249,9 @@ export function NormalBehaviorPanel({ onAuthError, systems, canConfigure = false
         </div>
       )}
 
-      {!loading && templates.length > 0 && (
+      <RuleAudit audit={audit} busy={blocked} reload={() => { if (canConfigure) settings.reload(); reload(); }} />
+
+      {!loading && audit.filtered.length > 0 && (
         <div className="table-responsive">
           <table className="nb-table" aria-label="Normal behavior templates">
             <thead>
@@ -256,7 +267,7 @@ export function NormalBehaviorPanel({ onAuthError, systems, canConfigure = false
               </tr>
             </thead>
             <tbody>
-              {templates.map((t) => {
+              {audit.filtered.map((t) => {
                 const editing = editingId === t.id;
                 const scope = t.system_id === null ? 'All systems'
                   : systemNames.get(t.system_id) || t.system_id || 'Scope unavailable';
@@ -266,11 +277,10 @@ export function NormalBehaviorPanel({ onAuthError, systems, canConfigure = false
                 const unsafe = editing ? check.unsafe : emptyAlternativeField(pattern, t.host_pattern, t.program_pattern);
                 const cannotEnable = !!unsafe && !t.enabled;
                 const mismatchPrompt = conflict?.rule.id === t.id ? conflict : null;
-                const blocked = saving || !!editingId || !!deleteConfirm || stale || !!conflict || (!!modeRule && !!settings.config);
                 const mode = modes.get(t.id) || t.attention_mode || 'ignore';
                 const mismatch = editing ? !!check.mismatch : sampleMatches(pattern, t.original_message) === false;
                 return (
-                <tr key={t.id} className={t.enabled ? '' : 'nb-row-disabled'}>
+                <tr key={t.id} id={'nb-rule-' + t.id} className={t.enabled ? '' : 'nb-row-disabled'}>
                   <td className="nb-filter-cell" style={{ overflowWrap: 'anywhere', minWidth: '125px' }}>
                     <strong title={t.system_id ?? undefined}>{scope}</strong>
                     {t.system_id === null && mode === 'ignore' && <div style={{ color: 'var(--yellow)' }}>
@@ -295,6 +305,7 @@ export function NormalBehaviorPanel({ onAuthError, systems, canConfigure = false
                         {modeNames[mode]}
                       </button>
                     ) : t.attention_mode ? <div>{modeNames[mode]}</div> : null}
+                    <RuleFinding finding={audit.findings?.get(t.id)} />
                   </td>
                   <td className="nb-pattern-cell" style={impactId === t.id ? { opacity: 1 } : undefined}>
                     <div style={{ color: exact ? 'var(--text-muted)' : 'var(--yellow)', marginBottom: 4 }}>

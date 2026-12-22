@@ -1,6 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import type { Knex } from 'knex';
-import { createHash } from 'node:crypto';
+import { ruleVersion as version, ruleAudit } from './ruleAudit.js';
 import { Worker } from 'node:worker_threads';
 import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../../db/index.js';
@@ -274,14 +274,6 @@ type Rule = Mask & {
   original_event_id: string | null;
 };
 
-function version(row: Record<string, unknown>) {
-  return createHash('sha256').update(JSON.stringify([
-    row.id, row.system_id, row.enabled, row.pattern, row.pattern_regex,
-    row.host_pattern, row.program_pattern, row.notes, row.original_event_id, row.original_message,
-    ...(row.attention_mode && row.attention_mode !== 'ignore' ? [row.attention_mode] : []),
-  ])).digest('hex');
-}
-
 function versioned(row: Record<string, unknown>) {
   return { ...row, version: version(row) };
 }
@@ -431,6 +423,16 @@ function auditRule(fields: Record<string, unknown>) {
 export async function registerNormalBehaviorRoutes(app: FastifyInstance): Promise<void> {
   const db = getDb();
   const takeImpact = impactBudget();
+  app.get('/api/v1/normal-behavior-templates/audit',
+    { preHandler: requireAuth(PERMISSIONS.DASHBOARD_VIEW) },
+    async (request,reply) => {
+      reply.header('Cache-Control','no-store');
+      if (!request.grantedPermissions?.has(PERMISSIONS.EVENTS_VIEW)) {
+        return reply.code(403).send({error:'Insufficient permissions'});
+      }
+      try {return await ruleAudit(db);}
+      catch {return reply.code(503).send({error:'Rule audit unavailable. Retry shortly.'});}
+    });
   const authenticateImpact = requireAuth(PERMISSIONS.EVENTS_ACKNOWLEDGE);
 
   app.post<{Body:unknown}>('/api/v1/normal-behavior-templates/impact', {
