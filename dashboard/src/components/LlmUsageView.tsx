@@ -168,6 +168,13 @@ export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
         </div>
       </div>}
 
+      {records.length > 0 && (
+        <p id="usage-events-note">
+          Source events count the original events represented in a scoring request or the eligible events in a summary window.
+          {' '}Local cache hits are excluded from scoring requests. Retries can count the same event again.
+        </p>
+      )}
+
       {/* Records table */}
       {loading ? (
         <div className="loading" aria-live="polite">
@@ -181,10 +188,6 @@ export function LlmUsageView({ onAuthError }: LlmUsageViewProps) {
         </div>
       ) : (
         <div className="table-responsive">
-          <p id="usage-events-note">
-            Source events count the original events represented in a scoring request or the eligible events in a summary window.
-            {' '}Local cache hits are excluded from scoring requests. Retries can count the same event again.
-          </p>
           <table className="usage-table" aria-label="LLM API usage log" aria-describedby="usage-events-note">
             <thead>
               <tr>

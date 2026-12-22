@@ -1,3 +1,4 @@
+import { bindMetaSender } from '../modules/pipeline/incrementalMeta.js';
 /**
  * PostgreSQL implementation of EventSource.
  *
@@ -651,14 +652,14 @@ export class PgEventSource implements EventSource {
       allRoutineLevels: rows[0].routine_levels === true,
       pending: Number(rows[0].pending_count),
       maxima: readScores(rows[0], 'peak_'),
-      examples: rows.filter((row: any) => row.id != null).map((row: any) => ({
+      examples: rows.filter((row: any) => row.id != null).map((row: any) => bindMetaSender({
         id: row.id, message: row.message, severity: row.severity ?? undefined,
         timestamp: new Date(row.timestamp).toISOString(),
         lastTimestamp: new Date(row.last_timestamp).toISOString(),
         host: row.host ?? undefined, program: row.program ?? undefined, originIndex: origin(row),
         ...(row.log_source_id ? { sourceId: row.log_source_id } : {}),
         acknowledged: row.ack, count: Number(row.occurrences), scores: readScores(row, ''),
-      })),
+      }, row)),
     };
   }
 

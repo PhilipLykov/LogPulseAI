@@ -1,3 +1,4 @@
+import { metaStats, type MetaDelta } from '../pipeline/incrementalMeta.js';
 import { scopedPrompt, type SourceScope } from './sourceScope.js';
 import { logger } from '../../config/logger.js';
 import { localTimestamp } from '../../config/index.js';
@@ -155,6 +156,7 @@ export interface MetaAnalyzeResult {
 // ── LLM Adapter Interface ────────────────────────────────────
 
 export interface LlmCallOptions {
+  metaDelta?: MetaDelta;
   sourceScope?: SourceScope;
   linkObservations?: Array<{ start: number; end: number; elapsedMs: number }>;
   systemPrompt?: string;
@@ -433,7 +435,7 @@ export class OpenAiAdapter implements LlmAdapter {
       sections.push('', 'Local exclusions already applied. Never infer a current issue from history alone. Judge each remaining event on its evidence.');
     }
 
-    // ── Historical context (sliding window, like a conversation context) ──
+    const historyStart = sections.length;
     if (context?.previousSummaries?.length) {
       sections.push('');
       sections.push('=== Previous analysis context (most recent first) ===');
@@ -477,6 +479,35 @@ export class OpenAiAdapter implements LlmAdapter {
       }
     }
 
+    // The provider is stateless. Keep a self-contained baseline and the
+    // original index of every issue. Only the historical context is compressed.
+    const delta=options?.metaDelta;
+    if (delta) delta.used=false;
+    if (delta && !options?.systemPrompt && context?.previousSummaries.length &&
+        delta.previousCounts.length===eventsWithScores.length) {
+      const previous=context.previousSummaries[0];
+      const compact=[
+        'Prior sample ('+delta.previouslyVisible+' rows) '+quotedField(previous.windowTime)+' '+quotedField(previous.summary),
+        'Reassess all six axes. prev=N means identical sender, text and scores in the prior sample with N matches. Other rows are new or changed in sample only. Absence cannot prove recovery.',
+      ];
+      if (context.openFindings.length) {
+        compact.push('Open issues [index] severity/axis age last-seen-ago occurrences confidence MITRE text. - unknown.');
+        for (const f of context.openFindings) {
+          const sev=inlineField(f.severity)+(f.status==='acknowledged'?'|ACK':'');
+          compact.push(['['+f.index+']',sev+'/'+(f.criterion?inlineField(f.criterion):'-'),
+            f.created_at?humanAge(f.created_at):'-',f.last_seen_at?humanAge(f.last_seen_at):'-',
+            f.occurrence_count??1, typeof f.confidence==='number'?Math.round(clamp(f.confidence)*100)+'%':'-',
+            f.mitre_techniques?.map(inlineField).join(',')||'-',quotedField(f.text)].join(' '));
+        }
+      }
+      const saved=sections.slice(historyStart).join('\n').length-compact.join('\n').length-
+        delta.previousCounts.reduce<number>((n,c)=>n+(c===null?0:(' prev='+c).length),0);
+      if (saved>=100) {
+        sections.splice(historyStart,sections.length-historyStart,...compact);
+        delta.used=true;
+        metaStats.meta_saved_chars+=saved;
+      }
+    }
     if (options?.linkObservations?.length) {
       sections.push('Same sender and port in this sample (LINK down row -> up row, elapsed milliseconds). ' +
         'Do not count corresponding LINEPROTO messages as extra outages. An up transition alone cannot prove service recovery. ' +
@@ -512,6 +543,7 @@ export class OpenAiAdapter implements LlmAdapter {
       sections.push(['[' + (i + 1) + ']', at, end && 'latest=' + end, source,
         options?.sourceScope?.refs[i] && 'source=' + options.sourceScope.refs[i],
         e.severity && quotedField(e.severity), e.occurrenceCount && e.occurrenceCount > 1 ? 'x' + e.occurrenceCount : '',
+        delta?.used && delta.previousCounts[i]!=null ? 'prev='+delta.previousCounts[i] : '',
         '{' + vector + '}', quotedField(e.message)].filter(Boolean).join(' '));
     }
 

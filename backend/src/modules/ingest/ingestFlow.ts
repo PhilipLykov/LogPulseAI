@@ -1,3 +1,4 @@
+import { metaStats } from '../pipeline/incrementalMeta.js';
 import { randomUUID } from 'node:crypto';
 import { writeFile, rename, unlink } from 'node:fs/promises';
 import type { FastifyInstance } from 'fastify';
@@ -87,7 +88,7 @@ export function startFlowSnapshot(app: FastifyInstance) {
     busy = true;
     const temp = target + '.' + randomUUID();
     try {
-      const snapshot = { ...ingestLedger.snapshot(), scoring: { ...localPageStats }, vector_index: vectorHealthSnapshot() };
+      const snapshot = { ...ingestLedger.snapshot(), scoring: { ...localPageStats, ...metaStats }, vector_index: vectorHealthSnapshot() };
       await writeFile(temp, JSON.stringify(snapshot), { flag:'wx',mode:0o600 });
       await rename(temp, target);
     } catch {

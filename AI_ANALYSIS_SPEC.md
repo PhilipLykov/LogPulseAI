@@ -246,3 +246,11 @@ See [Operational impact across events](docs/service-impact.md). Version 043 reta
 ### Independent criterion evidence
 
 Guarded time windows now check all six criteria. Keep the model's maximum and summary separate from the review floor. The [five review axes](docs/service-impact.md#independent-review-for-the-other-five-criteria) require independent evidence on their own axes. These additions cannot independently notify or clear an alert. A manual close starts a new receipt and repeat-evidence interval for that signal. It makes no statement about physical restoration.
+
+## Incremental windows and measured timing ranges
+
+Guarded PostgreSQL processing supports [incremental summaries](docs/incremental-analysis.md)
+and [reviewed numeric measurements](docs/adaptive-numeric.md). Every current
+representative keeps its evidence number. Historical status never provides a new
+confirmation. The [queue policy](docs/live-history.md) changes scheduling priority
+without treating elapsed time as incident recovery.

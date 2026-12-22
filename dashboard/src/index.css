@@ -2119,6 +2119,7 @@ details.score-peaks { display: block; }
 }
 
 .usage-model-badge strong {
+  overflow-wrap: anywhere;
   color: var(--accent);
   font-weight: 600;
 }
@@ -2126,6 +2127,13 @@ details.score-peaks { display: block; }
 .usage-pricing-hint {
   font-size: 0.75rem;
   opacity: 0.7;
+}
+
+.usage-header-info,
+.usage-filters,
+.usage-filter-select {
+  min-width: 0;
+  max-width: 100%;
 }
 
 .usage-filters {
@@ -2257,6 +2265,8 @@ details.score-peaks { display: block; }
 }
 
 .usage-model {
+  min-width: 22ch;
+  overflow-wrap: anywhere;
   font-family: monospace;
   font-size: 0.78rem;
   color: var(--text-muted);

@@ -1,4 +1,4 @@
-# Impact, source descriptions and upgrade to 0.10.0-beta
+# Impact, source descriptions and upgrade to 0.11.0-beta
 
 ## Set up one system
 
@@ -79,11 +79,15 @@ takes precedence and must be writable by the application user.
    upgrade on an isolated copy. Keep local secrets out of source control.
 2. Review changes in `docker/.env.example`, Compose and the Fluent Bit configuration.
    Keep the production ingestion key, database and provider settings. Set
-   `APP_VERSION=0.10.0-beta` if overriding the version label. Set `VITE_API_URL`
+   `APP_VERSION=0.11.0-beta` if overriding the version label. Set `VITE_API_URL`
    to an address the browser can reach at build time. The default uses localhost.
 3. Rebuild backend and dashboard from the same tag. Use your existing Compose
    profiles. The backend runs pending migrations at startup. This release includes
-   migrations 035–041. The last adds a nullable description to log sources.
+   migrations through 043. Upgrading from 0.10.0-beta applies 042 for incident
+   policies and dependencies and 043 for the impact evidence on effective scores.
+   Allow time for the schema lock. The new comparison and timing histories are
+   bounded in memory and require no backfill. See [scheduled analysis](incremental-analysis.md),
+   [numeric measurements](adaptive-numeric.md) and [queue ordering](live-history.md).
    Update the backend before the UI. Do not run old and new schedulers on the same DB.
 4. Check backend health, collector counters, event writes, oldest unscored time,
    pending windows and a saved source description. Health alone does not verify progress.

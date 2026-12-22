@@ -11,6 +11,11 @@ export interface AnalysisJob {
   has_meta: boolean;
 }
 
+// Work priority is separate from incident authority. Five minutes is the
+// end-time freshness budget, independent of the configured window duration.
+// The boundary belongs to live. Use the database clock for both lanes.
+const liveCutoff = "now() - interval '5 minutes'";
+
 // A single statement claims work and rotates the served system. Never hold
 // a transaction open across inference. The leader dispatches claims serially.
 // Exclude a system until its current analysis AND alert handoff finish, even
@@ -22,9 +27,9 @@ export async function claimAnalysisJob(db: Knex, recent: boolean): Promise<Analy
       FROM monitored_systems s
       LEFT JOIN analysis_turns t ON t.system_id=s.id
       CROSS JOIN LATERAL (
-        SELECT a.window_id,a.to_ts
+        SELECT a.window_id,a.to_ts,a.historical,a.available_at
         FROM analysis_jobs a WHERE a.system_id=s.id AND NOT a.held AND a.available_at <= now()
-        ${recent ? "AND NOT a.historical AND a.to_ts >= now()-interval '1 hour'" : ''}
+        ${recent ? `AND NOT a.historical AND a.to_ts >= ${liveCutoff}` : ''}
         ORDER BY a.to_ts,a.window_id LIMIT 1
       ) head
       JOIN analysis_jobs j ON j.window_id=head.window_id
@@ -47,7 +52,13 @@ export async function claimAnalysisJob(db: Knex, recent: boolean): Promise<Analy
             AND (prior.first_deferred_at > now()-interval '2 minutes'
               OR EXISTS (SELECT 1 FROM meta_results m WHERE m.window_id=prior.window_id))
         )
-      ORDER BY t.last_claim NULLS FIRST, head.to_ts, head.window_id
+      -- Share capacity when one lane is empty. A busy system just served
+      -- by the live lane must not lose its backlog slot to another live
+      -- system. Prefer the longest waiting due head, so a deferred retry
+      -- cannot monopolise the reserved turn. Keep each system in order.
+      ORDER BY ${recent ? '' : `CASE WHEN head.historical OR head.to_ts < ${liveCutoff}
+        THEN head.available_at END NULLS LAST,`}
+        t.last_claim NULLS FIRST, head.to_ts, head.window_id
       LIMIT 1 FOR NO KEY UPDATE OF s, j SKIP LOCKED
     ), taken AS (
       UPDATE analysis_jobs a SET lease_id=?::uuid, available_at=now()+interval '10 minutes'
@@ -113,6 +124,10 @@ export async function nextAnalysisWake(db: Knex): Promise<{ ready: boolean; next
 export async function queueStatus(db: Knex) {
   const { rows } = await db.raw(`
     SELECT count(*) FILTER (WHERE NOT held AND available_at<=now())::int AS ready,
+           count(*) FILTER (WHERE NOT held AND available_at<=now()
+             AND NOT historical AND to_ts >= ${liveCutoff})::int AS live_ready,
+           count(*) FILTER (WHERE NOT held AND available_at<=now()
+             AND (historical OR to_ts < ${liveCutoff}))::int AS backlog_ready,
            count(*) FILTER (WHERE NOT held AND lease_id IS NOT NULL AND available_at>now())::int AS leased,
            count(*) FILTER (WHERE NOT held AND lease_id IS NULL AND available_at>now())::int AS deferred,
            count(*) FILTER (WHERE held AND problem='legacy_hold')::int AS legacy_held,

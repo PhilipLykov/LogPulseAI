@@ -1,6 +1,7 @@
 // Fixed, process-local counters for the existing RAM-only collector snapshot.
 // No event, template, system, provider or credential data is retained here.
 export const localPageStats = {
+  adaptive_reviewed: 0, adaptive_learned: 0, adaptive_blocked: 0, adaptive_published: 0,
   quota_passes: 0, quota_errors: 0, quota_ms: 0, quota_excluded: 0,
   quota_cache: 0, quota_direct: 0, quota_linked_pending: 0, quota_older: 0,
   cache_published: 0, numeric_cache_published: 0, direct_published: 0,

@@ -35,14 +35,21 @@ Configurable PII masking with 11 built-in categories, custom regex patterns, fie
 
 ---
 
-## New in 0.10.0-beta
+## New in 0.11.0-beta
+
+Inspect event history, review potentially overbroad exclusions and track incidents
+across services. Guarded PostgreSQL analysis can [compare adjacent windows](docs/incremental-analysis.md)
+and [reuse reviewed timing ranges](docs/adaptive-numeric.md). The [window queue](docs/live-history.md)
+reserves capacity for delayed work while prioritizing recent observations.
+
+### Service descriptions
 
 Describe the service once and record exceptions on each log source. Event scores
 and summaries use this context to distinguish an isolated interruption from a
 shared dependency failure. Read the [impact examples and upgrade guide](docs/impact-and-upgrade.md)
 before upgrading, especially if you use custom prompts, existing masks or pgvector.
 
-## Incident management in this branch
+## Incident management
 
 Migration 042 adds a prioritized incident board, five Mark as OK modes, explicit
 system dependencies and measured resource deadlines. See the [operator guide](docs/attention.md)

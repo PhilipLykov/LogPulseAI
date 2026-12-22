@@ -1,6 +1,6 @@
 # Managing attention and incidents
 
-This guide applies to the code with migration 042. Upgrade the backend before the dashboard. The current dashboard and the source in this branch extend 0.10.0-beta. The published tag alone does not include this feature.
+This guide applies to 0.11.0-beta with migrations 042 and 043. Upgrade the backend before the dashboard.
 
 ## First use
 

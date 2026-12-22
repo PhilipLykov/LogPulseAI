@@ -12,6 +12,7 @@ import {
   type TemplateRepresentative, type TemplateEvent,
 } from './dedup.js';
 import { accountingCandidate, accountingRepresentative, coversPeak, hasMeasurementLimit, priorZeroCovers, retainZeroPeaks } from './numericTemplates.js';
+import { adaptiveNumeric, metricObservation, type MetricObservation } from './adaptiveNumeric.js';
 import { localPageStats } from './localPageStats.js';
 import { queueVector } from '../features/vectorStore.js';
 import { billedUsage, buildScoringPrompt, OpenAiAdapter, type LlmAdapter, type LlmUsageInfo, type ScoreResult } from '../llm/adapter.js';
@@ -424,6 +425,10 @@ export async function runPerEventScoringJob(
     measurementSources.has(event.system_id + '/' + event.log_source_id) &&
     filterText(event.message, privacyConfig) === event.message;
 
+  const adaptive = canGroupMeasurements && process.env.LOGPULSE_ADAPTIVE_NUMERIC !== '0'
+    ? adaptiveNumeric(db) : undefined;
+  const metrics = new Map<string,MetricObservation>();
+  const repeatedMetrics = new Set<string>();
   const retries = scheduled ? scoringRetries(db) : undefined;
   const retryPolicy = (system: string) => {
     const current = systemCache.get(system);
@@ -498,6 +503,7 @@ export async function runPerEventScoringJob(
     const cacheHits: Array<{ rep: TemplateRepresentative; score: ScoreResult }> = [];
     const lowScoreSkipped: Array<{ rep: TemplateRepresentative; score: ScoreResult }> = [];
     const needsScoring: TemplateRepresentative[] = [];
+    const adaptiveHits = new Set<string>();
 
     for (const rep of representatives) {
       const event = eventMap.get(rep.representativeEventId);
@@ -556,6 +562,15 @@ export async function runPerEventScoringJob(
         }
       }
 
+      // Never overwrite existing assessment evidence or extrapolate a
+      // decision across several rows in one transaction. A probe is paid.
+      const metric = metrics.get(rep.representativeEventId);
+      if (!probePending && rep.eventIds.length === 1 && !meta && metric && !repeatedMetrics.has(metric.key) &&
+          adaptive?.covers(metric, now, cacheTtlMs)) {
+        cacheHits.push({rep,score:emptyScoreResult()});
+        adaptiveHits.add(rep.representativeEventId);
+        continue;
+      }
       needsScoring.push(rep);
     }
 
@@ -572,7 +587,7 @@ export async function runPerEventScoringJob(
       `${lowScoreSkipped.length} low-skip, ${needsScoring.length} LLM`,
     );
     const local = [...direct, ...severitySkipped, ...cacheHits, ...lowScoreSkipped];
-    return { representatives, contexts, templateMeta, now, local, direct, cacheHits, needsScoring };
+    return { representatives, contexts, templateMeta, now, local, direct, cacheHits, adaptiveHits, needsScoring };
   }
 
   // ── Main loop: keep processing until all events are scored ──
@@ -689,9 +704,26 @@ export async function runPerEventScoringJob(
         unscoredEvents.some(e => e.program === 'rsyslogd' && !esSystemIds.has(e.system_id) && readOmfwd(e))) {
       guardedForward = groupLocalGet ?? ((await loadScorePolicy(db)).mode === 'guarded');
     }
-    if (measurementMode === undefined && measurementSources.size && unscoredEvents.some(eligibleMeasurement)) {
+    metrics.clear();
+    repeatedMetrics.clear();
+    if (adaptive && measurementSources.size && measurementMode !== false) {
+      const seen = new Set<string>();
+      for (const event of unscoredEvents) {
+        if (!measurementSources.has(event.system_id + '/' + event.log_source_id) ||
+            !(event.message.startsWith('Native radio timing: ') || event.message.endsWith('ms.'))) continue;
+        const owner = systemCache.get(event.system_id)?.bySource.get(event.log_source_id);
+        if (!owner || filterText(event.message,privacyConfig) !== event.message) continue;
+        const metric = metricObservation(event,owner.context);
+        if (!metric) continue;
+        if (seen.has(metric.key)) repeatedMetrics.add(metric.key);
+        seen.add(metric.key);
+        metrics.set(event.id, metric);
+      }
+    }
+    if (measurementMode === undefined && measurementSources.size && (metrics.size || unscoredEvents.some(eligibleMeasurement))) {
       measurementMode = groupLocalGet ?? guardedForward ?? ((await loadScorePolicy(db)).mode === 'guarded');
     }
+    if (!measurementMode) metrics.clear();
     const groups = groupTemplateEvents(unscoredEvents, normalizeSql, groupConnections, esSystemIds,
       groupLocalGet, !!groupLocalGet && opt.message_max_length >= 512, measurementMode ? eligibleMeasurement : undefined);
     const eventMap = new Map(unscoredEvents.map((e: any) => [e.id, e]));
@@ -804,7 +836,7 @@ export async function runPerEventScoringJob(
     // Publish completed groups immediately. A slow or failing sender must not
     // keep cache hits and other completed requests invisible to the next worker.
     const publish = async (groups: Array<{ rep: TemplateRepresentative; score: ScoreResult }>,
-                           updateCache: boolean): Promise<boolean> => {
+                           updateCache: boolean, original = false): Promise<boolean> => {
       if (!groups.length) return true;
       const prepared = expand(groups);
       if (!prepared) { totalErrors++; return false; }
@@ -829,6 +861,16 @@ export async function runPerEventScoringJob(
         return false;
       }
       if (!updateCache) localSkipped = acknowledged;
+      if (original && adaptive && metrics.size) {
+        for (const {rep,score} of groups) {
+          const metric = metrics.get(rep.representativeEventId);
+          if (!metric || rep.eventIds.length !== 1 || omittedNotes.has(rep.templateId) ||
+              acknowledged.has(rep.representativeEventId)) continue;
+          localPageStats.adaptive_reviewed++;
+          if (adaptive.observe(metric,score,Date.now())) localPageStats.adaptive_learned++;
+          if (maxScore(score)>0) localPageStats.adaptive_blocked++;
+        }
+      }
       totalScored += writes.length - acknowledged.size;
       if (updateCache && writes.length > acknowledged.size) {
         try {
@@ -863,7 +905,11 @@ export async function runPerEventScoringJob(
           if (localSkipped.has(id)) continue;
           if (cache) {
             localPageStats.cache_published++;
-            if (rep.peak || rep.exactDuration) localPageStats.numeric_cache_published++;
+            if (plan.adaptiveHits.has(id)) {
+              adaptive!.used(metrics.get(id)!);
+              localPageStats.adaptive_published++;
+            }
+            if (rep.peak || rep.exactDuration || plan.adaptiveHits.has(id)) localPageStats.numeric_cache_published++;
           } else localPageStats.direct_published++;
           if (quotaOnly) {
             if (cache) localPageStats.quota_cache++;
@@ -1056,7 +1102,8 @@ export async function runPerEventScoringJob(
               program: event?.program,
             };
             const filtered = filterEventForLlm(raw, privacyConfig);
-            if (r.peak && (raw.message !== filtered.message || filtered.message.length > opt.message_max_length))
+            if ((r.peak || metrics.has(r.representativeEventId)) &&
+                (raw.message !== filtered.message || filtered.message.length > opt.message_max_length))
               omittedNotes.add(r.templateId);
             const message = truncateMessage(filtered.message, opt.message_max_length);
             return { ...filtered, message };
@@ -1102,7 +1149,8 @@ export async function runPerEventScoringJob(
           }
           retries?.clear(systemBatch);
           await recordLlmSuccess(db, requestStartedAtMs);
-          writable = await publish(systemBatch.map((rep, j) => ({ rep, score: scores[j] })), true);
+          writable = await publish(systemBatch.map((rep, j) => ({ rep, score: scores[j] })), true,
+            usage.request_count > 0 && usage.token_input > 0 && usage.token_output > 0);
           if (writable && !batches.has(systemId)) deferred.delete(systemId);
         } catch (err) {
           // A provider can return usage with unusable or incomplete text.

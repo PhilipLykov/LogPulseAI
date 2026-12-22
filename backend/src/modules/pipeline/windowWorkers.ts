@@ -79,7 +79,8 @@ export async function runWindowWorkers(db: Knex, tasks: WindowTasks): Promise<nu
         await Promise.race(active);
         continue;
       }
-      // Three preferences for recent work, one turn for the entire backlog.
+      // Three live turns and one backlog-first turn. The latter already
+      // falls back to live work if no eligible backlog head exists.
       const turn = nextTurn.get(db) ?? 0;
       const recent = turn !== 3;
       const runningBeforeClaim = active.size;

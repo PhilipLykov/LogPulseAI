@@ -79,15 +79,93 @@ test('indexed queue wake matches full status for held, deferred, leased and read
   });
 });
 
+test('live cutoff splits the queue by window end, keeping active handoffs and deferred inputs separate', async t => {
+  const db = await queueDb(t);
+  await db.transaction(up);
+  await addDeferral(db);
+  await db.transaction(async trx => {
+    const system_id = randomUUID();
+    await trx('monitored_systems').insert({id:system_id});
+    const [older, current, archive] = [randomUUID(),randomUUID(),randomUUID()];
+    await trx('windows').insert([older,current,archive].map((id,i)=>({
+      id,system_id,trigger:'time',from_ts:new Date(0),
+      to_ts:trx.raw("now()-interval '5 minutes'+?::int * interval '1 microsecond'",[i-1]),
+    })));
+    await trx('analysis_jobs').where({window_id:archive}).update({historical:true});
+    const status=await queueStatus(trx);
+    assert.equal(status.live_ready,1);
+    assert.equal(status.backlog_ready,2);
+    assert.equal(status.ready,status.live_ready+status.backlog_ready);
+    // An expired worker had committed the report but not completed handoff.
+    await trx('meta_results').insert({window_id:older});
+    await trx('analysis_jobs').where({window_id:older}).update({lease_id:randomUUID()});
+    assert.equal(await claimAnalysisJob(trx,true),undefined);
+    const retry=await claimAnalysisJob(trx,false);
+    assert.ok(retry?.has_meta && !retry.historical);
+    assert.equal(retry.window_id,older);
+    await completeAnalysisJob(trx,retry);
+    assert.equal((await claimAnalysisJob(trx,true))?.window_id,current);
+  });
+});
+
+test('a fresh window bypasses the previous hour, only newer measured evidence retires old handoffs', async t => {
+  const db=await queueDb(t);
+  await db.transaction(up);
+  await addDeferral(db);
+  const system_id=randomUUID();
+  await db('monitored_systems').insert({id:system_id});
+  const end=Date.now()-1000;
+  const windows=Array.from({length:12},(_,i)=>({
+    id:randomUUID(),system_id,trigger:'time',
+    from_ts:new Date(end-(12-i)*300_000),to_ts:new Date(end-(11-i)*300_000),
+  }));
+  await db('windows').insert(windows);
+  const seen:string[]=[], handoffs:string[]=[];
+  const latest=windows.at(-1)!.id;
+  const n=await runWindowWorkers(db,{
+    async paused(){return false;},
+    async analyze(job){
+      seen.push(job.window_id);
+      assert.equal(job.historical,job.window_id!==latest);
+      await db('meta_results').insert({window_id:job.window_id});
+    },
+    async alert(job){ handoffs.push(job.window_id); },
+  });
+  assert.equal(n,12);
+  assert.deepEqual(seen,[latest,...windows.slice(0,-1).map(w=>w.id)]);
+  assert.deepEqual(handoffs,[latest]);
+  assert.equal((await queueStatus(db)).ready,0);
+});
+
+test('the reserved backlog slot cannot be stolen by a fresh system with an older turn', async t => {
+  const db=await queueDb(t);
+  await db.transaction(up);
+  await addDeferral(db);
+  const [a,b]=[randomUUID(),randomUUID()];
+  await db('monitored_systems').insert([{id:a},{id:b}]);
+  const make=(system_id:string,age:number)=>({
+    id:randomUUID(),system_id,trigger:'time',
+    from_ts:new Date(Date.now()-age-60_000),to_ts:new Date(Date.now()-age),
+  });
+  const live=make(a,1_000),old=make(a,1_200_000),other=make(b,2_000);
+  await db('windows').insert([live,old,other]);
+  await db('analysis_turns').insert({system_id:a,last_claim:new Date()});
+  const selected=await claimAnalysisJob(db,false);
+  assert.equal(selected?.window_id,old.id);
+  // Age controls scheduling only. No later observation has been assessed.
+  assert.equal(selected?.historical,false);
+  assert.equal((await claimAnalysisJob(db,true))?.window_id,other.id);
+});
+
 test('closed, sparse windows, fair leases, restarts, backoff and historical isolation', async t => {
   const db = await queueDb(t);
   const [a,b] = [randomUUID(), randomUUID()];
   await db('monitored_systems').insert([{id:a,name:'a'},{id:b,name:'b'}]);
-  const end=Date.now()-2000, step=300_000;
+  const end=Date.now()-2000, step=60_000; // all three new slots belong to the live lane
   const window=(id:string,index:number,trigger='time')=>({
     id:randomUUID(),system_id:id,from_ts:new Date(end+(index-1)*step),to_ts:new Date(end+index*step),trigger,
   });
-  const legacy = window(a,-2200);
+  const legacy = window(a,-11000);
   const init = window(a,-4);
   const history = window(b,-3);
   await db('windows').insert([legacy,init,history]);
@@ -99,11 +177,11 @@ test('closed, sparse windows, fair leases, restarts, backoff and historical isol
   assert.equal(status.ready,1);
   await db('windows').insert(window(a,24,'manual'));
   await db('events').insert([-4,-3,-1,0].map(i=>({system_id:a,timestamp:new Date(end+i*step)})));
-  const created=await createWindows(db);
+  const created=await createWindows(db,{windowMinutes:1});
   assert.equal(created.length,3);
   assert.equal(created[0].from_ts,init.to_ts.toISOString());
   assert.equal(created[2].to_ts,new Date(end).toISOString());
-  assert.equal((await createWindows(db)).length,0);
+  assert.equal((await createWindows(db,{windowMinutes:1})).length,0);
   assert.equal((await queueStatus(db)).ready,4);
   const first=await claimAnalysisJob(db,true);
   assert.ok(first);
@@ -147,7 +225,7 @@ test('closed, sparse windows, fair leases, restarts, backoff and historical isol
   assert.equal((await queueStatus(db)).failed,1);
   await db('windows').where({id:created[2].id}).del();
   assert.equal(await claimAnalysisJob(db,false),undefined);
-  const past = window(b, -2400);
+  const past = window(b, -12000);
   await db('windows').insert(past);
   const expired = await claimAnalysisJob(db, false);
   assert.ok(expired);
@@ -622,7 +700,9 @@ test('bounded dispatch with one shared DB connection', { timeout: 20_000 }, asyn
   });
   await t.test('backlog gets its fourth turn even when each pass can start just one window', async t => {
     process.env.LOGPULSE_WINDOW_CONCURRENCY = '1';
-    const rows = await reset([5, 1]);
+    // The fake clock advances PostgreSQL in PGlite as well. Keep a
+    // fourth live contender inside the five-minute boundary at +273s.
+    const rows = await reset([4, 1]);
     const history = rows.at(-1)!;
     await db('analysis_jobs').where({ window_id: history.id }).update({ historical: true });
     let clock = Date.now();

@@ -5,6 +5,14 @@ All notable changes to LogPulse AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.11.0-beta] - 2026-12-22
+
+- Add service analysis modules, six-axis impact checks, an incident board, evidence-based relationship suggestions, dependency mapping and conservative cross-system grouping.
+- Explore event history by time, weekday, similarity and source. Audit Mark as OK rules and revalidate alert and recovery evidence before Telegram delivery.
+- Prioritize fresh work with reserved backlog turns. Reuse verified timing ranges and compare adjacent scheduled windows with periodic full checks.
+- Keep local scoring available during quota pauses. Protect source edits, report filters, permissions, retries and mobile layout.
+- Apply database migrations 042 and 043 when upgrading from 0.10.0-beta. See the [upgrade guide](docs/impact-and-upgrade.md).
+
 ## [0.10.0-beta] - 2026-12-20
 
 - Fix a first-start permission failure in the backend image. Generated credentials go to a private file under the writable data directory.

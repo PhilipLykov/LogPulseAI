@@ -563,6 +563,31 @@ test('template cost and historical page boundaries on PostgreSQL', async t => {
     assert.deepEqual(sizes(),[2,1,2]);
     assert.equal((await db('events').whereNotNull('scored_at')).length,8);
 
+    // Distinct templates. Reuse only after six original, fully observed decisions.
+    await reset();await options();
+    const measured=async(ms:number)=>{
+      const at=anchor+(++i)*30_000;
+      await db('events').insert({id:db.raw('gen_random_uuid()'),system_id,log_source_id,connector_id:null,
+        timestamp:new Date(at),received_at:new Date(at+1000),message:'Startup finished in '+ms+'ms.',
+        host:'node',source_ip:'192.0.2.1',program:'systemd',severity:'info',facility:'daemon'});
+    };
+    for(const ms of [91,93,95,97,99,101,96]) {
+      await measured(ms);
+      assert.equal((await page()).scored,1);
+    }
+    assert.equal(calls.length,6);
+    assert.equal((await db('events').whereNotNull('scored_at')).length,7);
+    await measured(102);await page();
+    assert.equal(calls.length,7);
+    await db('monitored_systems').where({id:system_id}).update({description:'threshold 80ms'});
+    await measured(94);await page();
+    assert.equal(calls.length,8);
+    await db('monitored_systems').where({id:system_id}).update({description:'A'});
+    await measured(98);
+    await db('events').where('message','Startup finished in 98ms.').update({acknowledged_at:new Date()});
+    assert.equal((await page()).scored,0);
+    assert.equal(calls.length,8);
+
     // Same 24 rows and batch size. One higher reading on page four must
     // force re-evaluation despite falling in the first peak's CPU band.
     for (const mode of ['blend', 'guarded']) {

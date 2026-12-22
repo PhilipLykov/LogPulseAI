@@ -145,6 +145,42 @@ test('publish and revalidate full-window operation scope despite a one-item prom
   await db('events').where({id:health[0].id}).update({acknowledged_at:null});
   await recalcEffectiveScores(db,'a');
   assert.equal((await measured()).impact.measurement,'report_age');
+
+  // Adjacent PG windows must pass the exact sender association through the
+  // real reader, publication, filtering and pre-dispatch checks.
+  await t.test('incremental publication cannot bridge context edits or manual reports',async()=>{
+    const original=process.env.LOGPULSE_INCREMENTAL_META;
+    process.env.LOGPULSE_INCREMENTAL_META='1';
+    try {
+      const run=async(i:number, manual=false)=>{
+        const w=randomUUID();
+        const base=start+900_000+i*300000;
+        const event={...rows[0],id:randomUUID(),message:'Dispatch took longer than planned',severity:'notice',
+          source_ip:'192.0.2.15',timestamp:new Date(base+60000),received_at:new Date(base+60003)};
+        await db('windows').insert({id:w,system_id:'a',from_ts:new Date(base),to_ts:new Date(base+300000),
+          trigger:manual?'manual':'time'});
+        await db('events').insert(event);
+        await db('event_scores').insert({event_id:event.id,criterion_id:2,score:.16});
+        let delta;
+        await metaAnalyzeWindow(db,{...llm,metaAnalyze:async(...p:any[])=>{
+          delta=p[4].metaDelta;
+          return provider(...p);
+        }} as any,w);
+        assert.equal((await db('effective_scores').where({window_id:w})).length,6);
+        return delta;
+      };
+      assert.equal(await run(0),undefined);
+      assert.deepEqual(await run(1),{previousCounts:[1],previouslyVisible:1});
+      await db('log_sources').where({id:sourceId}).update({label:'Maintenance'});
+      assert.equal(await run(2),undefined);
+      assert.deepEqual(await run(3),{previousCounts:[1],previouslyVisible:1});
+      assert.equal(await run(4,true),undefined);
+      assert.equal(await run(5),undefined);
+    } finally {
+      if (original===undefined) delete process.env.LOGPULSE_INCREMENTAL_META;
+      else process.env.LOGPULSE_INCREMENTAL_META=original;
+    }
+  });
   await db.transaction(down);
   for(const [i,row] of (await axes()).entries())assert.ok(Math.abs(row.effective_value-published[i].impact.base)<.00001);
   assert.ok(Math.abs((await scores()).effective_value-before.impact.base)<.00001);

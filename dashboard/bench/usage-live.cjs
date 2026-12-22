@@ -22,6 +22,7 @@ function usage(label, price) {
     const page=await browser.newPage({serviceWorkers:'block',viewport:{width:1360,height:920}});
     page.setDefaultTimeout(5000);
     const requests=[],errors=[];
+    const longSystem='Backup tenant · outbound monitor · North data center · local reporting and measurement server';
     let response=usage('Initial',7);
     let logouts=0;
     page.on('pageerror',e=>errors.push(e.message));
@@ -29,6 +30,10 @@ function usage(label, price) {
       const req=r.request(),url=new URL(req.url());
       if(url.origin!==origin)return r.abort();
       if(url.pathname.endsWith('/auth/logout'))logouts++;
+      if(url.pathname==='/api/v1/systems')return r.fulfill({json:[
+        {id:'aa222222-2222-4222-a222-222222222222',name:'Gateway · Lab'},
+        {id:'aa333333-3333-4333-a333-333333333333',name:longSystem},
+      ]});
       if(url.pathname!=='/api/v1/llm-usage')return r.continue();
       if(req.method()!=='GET'||req.headers().authorization!=='Bearer isolated')errors.push('unexpected request');
       requests.push(r);
@@ -90,6 +95,33 @@ function usage(label, price) {
     assert.deepEqual(await table.locator('tbody tr td:nth-child(5)').allTextContents(),['73','891','—']);
     assert.match(await usagePanel.innerText(),/Retries can count the same event again/);
 
+    // Even an unselected long option can set the intrinsic width of a select.
+    const checkWidth=async (width,what)=>{
+      await page.setViewportSize({width,height:860});
+      await settle();
+      assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth),width,what);
+      for (const control of [range,system,refresh]) {
+        const rect=await control.boundingBox();
+        assert.ok(rect && rect.x>=0 && rect.x+rect.width<=width,what);
+      }
+    };
+    await system.getByText(longSystem,{exact:true}).waitFor({state:'attached'});
+    await checkWidth(390,'unselected long option');
+    const model='custom/'+('a'.repeat(108));
+    response=usage(model,5);
+    await system.selectOption({label:longSystem});
+    await seen(model);
+    assert.equal(await system.inputValue(),'aa333333-3333-4333-a333-333333333333');
+    for (const width of [390,768,1360]) {
+      await checkWidth(width,'long system and model');
+      const note=usagePanel.locator('#usage-events-note');
+      const left=(await note.boundingBox()).x;
+      await usagePanel.locator('.table-responsive').evaluate(el=>{el.scrollLeft=el.scrollWidth;});
+      assert.equal((await note.boundingBox()).x,left);
+      assert.ok(await table.locator('.usage-model').first().evaluate(el=>el.clientWidth>=140));
+    }
+    assert.equal(await price.innerText(),'$5.00');
+
     const rejected=await hold(()=>refresh.click());
     assert.equal(await usagePanel.locator('table,.usage-summary').count(),0);
     response=usage('New range',8);
@@ -113,7 +145,7 @@ function usage(label, price) {
     await page.locator('input[type=password]').waitFor();
     assert.equal(logouts,1);
     assert.deepEqual(errors,[]);
-    console.log('PASS AI usage · filter races, refresh, current and stale 401, error vs empty, source event counts');
+    console.log('PASS AI usage · filter races, refresh, current and stale 401, error vs empty, source event counts, long system and model names');
   } finally {
     await browser.close();
     fixture.close();
