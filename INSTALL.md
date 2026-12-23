@@ -976,7 +976,7 @@ docker compose exec backend sh -c "ls -la /app/data/backups/"
 | `OTEL_PORT` | No | `4318` | OpenTelemetry OTLP listen port |
 | `COLLECTOR_LOG_LEVEL` | No | `info` | Fluent Bit log verbosity |
 
-### Upgrade to 0.10
+### Upgrade to 0.11.3-beta
 
 Review [migrations, model context and optional pgvector](docs/impact-and-upgrade.md)
 before rebuilding. Preserve previous images and a restorable database snapshot.

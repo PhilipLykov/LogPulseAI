@@ -1,4 +1,4 @@
-# Impact, source descriptions and upgrade to 0.11.0-beta
+# Impact, source descriptions and upgrade to 0.11.3-beta
 
 ## Set up one system
 
@@ -79,16 +79,19 @@ takes precedence and must be writable by the application user.
    upgrade on an isolated copy. Keep local secrets out of source control.
 2. Review changes in `docker/.env.example`, Compose and the Fluent Bit configuration.
    Keep the production ingestion key, database and provider settings. Set
-   `APP_VERSION=0.11.0-beta` if overriding the version label. Set `VITE_API_URL`
+   `APP_VERSION=0.11.3-beta` if overriding the version label. Set `VITE_API_URL`
    to an address the browser can reach at build time. The default uses localhost.
 3. Rebuild backend and dashboard from the same tag. Use your existing Compose
-   profiles. The backend runs pending migrations at startup. This release includes
-   migrations through 043. Upgrading from 0.10.0-beta applies 042 for incident
-   policies and dependencies and 043 for the impact evidence on effective scores.
-   Allow time for the schema lock. The new comparison and timing histories are
-   bounded in memory and require no backfill. See [scheduled analysis](incremental-analysis.md),
+   profiles. The backend runs pending migrations at startup. Upgrading from
+   0.11.0-beta applies migration 044, which adds a nullable JSONB observation
+   field to findings. From 0.10.0-beta, migrations 042 and 043 also add incident
+   policies, dependencies and impact evidence on effective scores.
+   Allow time for the schema lock. The [finding review](finding-lifecycle.md)
+   updates observations in the background. No manual backfill is required. See [scheduled analysis](incremental-analysis.md),
    [numeric measurements](adaptive-numeric.md) and [queue ordering](live-history.md).
-   Update the backend before the UI. Do not run old and new schedulers on the same DB.
+   Update the backend before the UI. After upgrading, check the
+   [discovery grouping fields](window-and-discovery.md#upgrade-and-verification)
+   before enabling automatic acceptance on installations that split by program. Do not run old and new schedulers on the same DB.
 4. Check backend health, collector counters, event writes, oldest unscored time,
    pending windows and a saved source description. Health alone does not verify progress.
    If enabling guarded scores, set `LOGPULSE_SCORE_MODE=guarded` in the backend
@@ -98,7 +101,9 @@ takes precedence and must be writable by the application user.
    estimates cost from token counts and configured prices. Check the provider invoice.
 6. To roll back, stop the new scheduler and restore the previous images and matching
    database snapshot in an isolated environment first. Preserve events received after
-   the snapshot. Do not drop tables or extensions as an automatic rollback.
+   the snapshot. If keeping an upgraded database, ensure the migration runner
+   still has migration 044 available. Do not drop tables or extensions as an
+   automatic rollback.
 
 ### Optional vector retrieval
 

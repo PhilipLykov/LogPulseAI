@@ -35,6 +35,14 @@ Configurable PII masking with 11 built-in categories, custom regex patterns, fie
 
 ---
 
+## New in 0.11.3-beta
+
+[Adaptive freshness](docs/finding-lifecycle.md#adaptive-freshness) uses the
+observed rhythm of a recurring failure to determine how long its evidence stays
+current. Open a finding to see the typical interval and the number of observations.
+If the interval expires, the finding becomes unconfirmed. Recovery still requires
+positive evidence from the same operation.
+
 ## New in 0.11.2-beta
 
 [Finding evidence](docs/finding-lifecycle.md) distinguishes Active, Unconfirmed,

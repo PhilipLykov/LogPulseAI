@@ -1,6 +1,6 @@
 # Managing attention and incidents
 
-This guide applies to 0.11.0-beta with migrations 042 and 043. Upgrade the backend before the dashboard.
+This guide applies to 0.11.3-beta with migrations through 044. Upgrade the backend before the dashboard.
 
 ## First use
 
@@ -83,7 +83,7 @@ Migration 042 adds the policy projection, policies, directed relationships, proc
 | POST /api/attention/incidents/{id}/ack | Acknowledge using the exact updated_at value as expected_version. |
 | POST /api/attention/incidents/{id}/resolve | Close an acknowledged incident using its latest version. |
 
-Restore a previous image that understands migration 042 if rollback is needed. Preserve the database and the incident history. Do not run the down migration on the live system to undo a dashboard deployment.
+Follow the [rollback steps](impact-and-upgrade.md) and keep migration 044 available to the migration runner when using an upgraded database. Preserve the database and the incident history. Do not run the down migration on the live system to undo a dashboard deployment.
 
 ## Independent Telegram incidents during a cooldown
 
