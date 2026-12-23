@@ -144,3 +144,79 @@ test('a repeat cannot refresh a second old claim using only a subset of newer ev
   assert.equal(lifecycle({...old.f,observation:old.o},now).state,'unconfirmed');
   for (const r of [latest,other,partial]) assert.equal(lifecycle({...r.f,observation:r.o},now).state,'active');
 });
+
+test('retained cadence is checked again after ACK, expiry and new evidence',async t=>{
+  const pg=new PGlite();
+  const db=getDb();
+  t.after(async()=>{await closeDb();await pg.close();});
+  db.client.acquireConnection=async()=>({
+    query({text,values}:any,cb:any){pg.query(text,values).then((r:any)=>cb(null,{...r,
+      command:/^\s*WITH\b/i.test(text)&&r.fields?.length?'SELECT':text.trim().split(/\s/)[0].toUpperCase(),rowCount:r.affectedRows}),cb);}
+  });
+  db.client.releaseConnection=async()=>{};
+  await pg.exec(`CREATE TABLE monitored_systems(id uuid,event_source text);
+    CREATE TABLE findings(id uuid,system_id uuid,status text,severity text,key_event_ids jsonb,meta_result_id uuid,fingerprint text,text text,criterion_slug text);
+    CREATE TABLE meta_results(id uuid,window_id uuid);
+    CREATE TABLE windows(id uuid,system_id uuid,from_ts timestamptz,to_ts timestamptz,trigger text);
+    CREATE TABLE event_scores(event_id text,criterion_id int,score real,score_type text,reason_codes jsonb,created_at timestamptz);
+    CREATE TABLE events(id uuid,system_id uuid,timestamp timestamptz,message text,severity text,scored_at timestamptz,
+      acknowledged_at timestamptz,program text,host text,service text,connector_id uuid,log_source_id uuid,source_ip text,facility text);`);
+  await db.transaction(up);
+  const n=Date.now(),last=n-45*60_000;
+  const row=(j:number,number=0)=>({id:id(100+number+j),system_id:id(1),timestamp:iso(last-j*3600_000),
+    message:iso(last-j*3600_000)+' ['+(11+j)+'] '+(number===0?'queue 2 failed':'queue 3 failed'),
+    severity:'error',source_ip:'192.0.2.1',log_source_id:id(8),host:'worker',program:'service',scored_at:iso(n)});
+  await db('monitored_systems').insert({id:id(1),event_source:'postgresql'});
+  await db('windows').insert({id:id(2),system_id:id(1),from_ts:iso(last-60_000),to_ts:iso(last+60_000)});
+  await db('meta_results').insert({id:id(3),window_id:id(2)});
+  const f={id:id(4),system_id:id(1),meta_result_id:id(3),key_event_ids:JSON.stringify([id(100)]),status:'open',severity:'medium'};
+  await db('findings').insert(f);
+  const series=Array.from({length:7},(_,i)=>row(i));
+  await db('events').insert([...series,{...row(7),host:'other'},row(7,20),
+    {...row(8),scored_at:null},{...row(9),acknowledged_at:iso(n)}, {...row(10),timestamp:iso(n+100000)}]);
+  const get=()=>db('findings').where({id:id(4)}).first();
+  const check=await reviewFindings(db,{apply:false,full:true,compare:true});
+  assert.equal(check?.comparison?.[0].fixed,'unconfirmed');
+  assert.equal(check?.comparison?.[0].state,'active');
+  assert.equal((await get()).observation,null);
+  const applied=await reviewFindings(db,{apply:true,full:true});
+  assert.equal(applied?.training.eligible,1);
+  assert.equal((await get()).observation.cadence.observations,7);
+  assert.equal((await reviewFindings(db,{apply:true}))?.changes,0);
+  assert.equal(lifecycle(await get()).freshness_ms,90*60_000);
+  await db('events').where({id:id(105)}).update({acknowledged_at:iso(n)});
+  assert.equal((await reviewFindings(db,{apply:true}))?.states.unconfirmed,1);
+  assert.equal((await get()).observation.cadence,undefined);
+  await db('events').where({id:id(105)}).update({acknowledged_at:null});
+  await reviewFindings(db,{apply:true,refresh:true});
+  assert.equal(lifecycle(await get()).state,'active');
+  await db('events').insert({...row(12),timestamp:iso(n-2*60_000)});
+  await reviewFindings(db,{apply:true});
+  assert.equal(lifecycle(await get()).freshness_ms,30*60_000);
+  assert.equal((await get()).observation.basis,'repeat');
+  await db('events').where({id:id(100)}).update({scored_at:null});
+  await reviewFindings(db,{apply:true});
+  assert.equal(lifecycle(await get()).state,'unconfirmed');
+  assert.equal((await get()).observation.samples,undefined);
+  assert.equal((await get()).status,'open');
+  // Both symptoms are needed to time the combined report.
+  await db('events').where({id:id(100)}).update({scored_at:iso(n)});
+  await db('events').where({id:id(112)}).update({acknowledged_at:iso(n)});
+  await db('events').insert(Array.from({length:7},(_,i)=>row(i,50)));
+  await db('findings').where({id:id(4)}).update({key_event_ids:JSON.stringify([id(100),id(150)])});
+  assert.equal((await reviewFindings(db,{apply:true,refresh:true}))?.states.active,1);
+  assert.equal(lifecycle(await get()).cadence?.observations,7);
+  await db('events').where({id:id(154)}).update({acknowledged_at:iso(n)});
+  assert.equal((await reviewFindings(db,{apply:true}))?.states.unconfirmed,1);
+  assert.equal((await get()).observation.cadence,undefined);
+});
+test('an hour-old shared repeat does not get a second life from a longer schedule',()=>{
+  const row=(days:number,refs:number[])=>({
+    f:{system_id:id(1),status:'open',criterion_slug:'performance',to_ts:iso(now-days*86400000)},
+    o:{...prior,basis:'repeat' as const,observed_at:iso(now-3600000),event_ids:refs.map(id)},
+  });
+  const old=row(3,[1]),next=row(1,[1,2]);
+  rejectSharedRepeats([old,next],now);
+  assert.equal(old.o.basis,'shared');
+  assert.equal(next.o.basis,'repeat');
+});

@@ -5,6 +5,11 @@ All notable changes to LogPulse AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Learn finding freshness from independently verified recurrence intervals. Show the observed period, evidence count and validity in the existing finding details.
+- Recheck timing evidence after ACK or exclusions. Keep ambiguous findings on the 30-minute default and prevent shared evidence from reactivating an older claim during a longer interval.
+
 ## [0.11.2-beta] - 2026-12-23
 
 - Add migration 044 and a background evidence review. Compare event timestamps and proven producer identities independently of AI publication and operator acknowledgement.

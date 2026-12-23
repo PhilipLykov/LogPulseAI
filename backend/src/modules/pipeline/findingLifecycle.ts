@@ -1,13 +1,18 @@
+import { DEFAULT_FRESH_MS, duration, usableCadence, type Cadence } from './findingCadence.js';
+
 /** Evidence is independent of acknowledgement and never inferred from a report's publication time. */
-export const ACTIVE_MS = 30 * 60_000;
+export const ACTIVE_MS = DEFAULT_FRESH_MS;
 export const ARCHIVE_MS = 7 * 86_400_000;
 export type Observation = {
   version: 1; checked_at:string; observed_at:string|null; event_ids:string[];
   basis:'original'|'repeat'|'missing'|'ambiguous'|'excluded'|'external'|'pending'|'shared';
   window_end:string|null;
+  samples?:[string,number][];
+  cadence?:Cadence;
 };
 export type State = 'active'|'unconfirmed'|'recovered'|'archived';
 export type Lifecycle = {
+  freshness_ms?:number; cadence?:Cadence;
   state:State; observed_at:string|null; reason:string; checked_at:string|null; event_ids:string[];
 };
 export function decoded(x:unknown) {
@@ -50,16 +55,22 @@ export function lifecycle(f:Row,now=Date.now()):Lifecycle {
   const seen=timestamp(o.observed_at);
   const refs=ids(o.event_ids);
   const valid=(o.basis==='original'||o.basis==='repeat') && seen<=checked && refs.length>0;
-  const result={observed_at:valid?o.observed_at:null,checked_at:o.checked_at,event_ids:valid?refs:[]};
-  if (valid && now-seen<=ACTIVE_MS)
-    return {...result,state:'active',reason:o.basis==='repeat'?'Matching failure observed again within 30 minutes.':'Direct event evidence within 30 minutes.'};
+  const cadence=valid?usableCadence(o.cadence,seen):undefined;
+  const freshness=cadence?.fresh_ms??ACTIVE_MS;
+  const timing=cadence
+    ? 'Typical interval '+duration(cadence.period_ms)+' across '+cadence.observations+' observations. Fresh for '+duration(freshness)+'.'
+    : 'Default freshness of 30 minutes. No stable recurrence verified.';
+  const result={observed_at:valid?o.observed_at:null,checked_at:o.checked_at,event_ids:valid?refs:[],
+    ...(valid?{freshness_ms:freshness,cadence}:{})};
+  if (valid && now-seen<=freshness)
+    return {...result,state:'active',reason:(o.basis==='repeat'?'Matching failure observed again. ':'Direct event evidence. ')+timing};
   const end=timestamp(o.window_end);
   const ageFrom=valid?seen:end;
   if (o.basis!=='pending' && o.basis!=='shared' && ageFrom<=checked && now-ageFrom>=ARCHIVE_MS)
     return {...result,state:'archived',reason:valid?'Last verified signal at least 7 days ago. Recovery unknown.':'Source window at least 7 days old. No verified recent signal or recovery.'};
   const reasons: Record<Observation['basis'],string>={
-    original:'No fresh confirmation in 30 minutes. Recovery unknown.',
-    repeat:'No fresh confirmation in 30 minutes. Recovery unknown.',
+    original:'Confirmation expired. Recovery unknown. '+timing,
+    repeat:'Confirmation expired. Recovery unknown. '+timing,
     missing:'Missing or expired source events. Recovery unknown.',
     excluded:'Evidence acknowledged, excluded or still awaiting assessment.',
     ambiguous:'No unambiguous adverse signal from the original producer.',

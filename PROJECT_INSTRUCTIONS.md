@@ -191,3 +191,8 @@ The owner requested that mistakes from the review become project rules. Follow t
 - [Finding evidence](docs/finding-lifecycle.md) is independent from review status. Silence, an empty window, stale data, a capacity eviction, a model assertion, a process start and an acknowledgement cannot establish recovery.
 - Verify event time, sender, service, resource and operation. Check contradictory arrivals across window boundaries. Keep the original citations, and verify retained repeats after exclusions or acknowledgements.
 - Compare an isolated read-only preview with the actual run. Check all open findings, including records outside the model context and dashboard limits. Test mixed producer data, a delayed report, a missing source and a subsequent failure.
+
+## 2026-12-23 — Adaptive finding freshness
+
+- Use the actual recurrence of the same verified adverse operation to determine freshness. Keep 30 minutes when timing is uncertain. Never promote silence to recovery.
+- Compare the original review group separately from incoming findings and compare fixed and adaptive results at the same instant. Keep private evidence on the installation or in the local verification report.

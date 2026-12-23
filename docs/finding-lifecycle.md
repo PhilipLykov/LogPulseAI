@@ -4,12 +4,25 @@ A finding has two independent properties. Its review status records decisions su
 
 | State | Meaning |
 | --- | --- |
-| Active | The original evidence or a matching adverse observation is at most 30 minutes old. The service may have been affected intermittently. |
+| Active | The original evidence or a matching adverse observation falls within this finding's freshness interval. The service may have been affected intermittently. |
 | Unconfirmed | Evidence is incomplete, ambiguous or no longer fresh. Check the producer, ingestion and source events. |
 | Recovered | A positive transition for the same operation and producer passed the recovery checks. A new episode remains possible. |
 | Archived | The last verified signal is at least seven days old, or the source window is that old and evidence is missing. A historical capacity eviction belongs here too. Recovery remains unknown. |
 
 These are review intervals. They do not change the six risk scores, notification thresholds, data retention or incident lifecycle. Silence, an empty window, repeated exclusions, a missing heartbeat, a single process start and the number of times the model skipped a finding are insufficient proof of recovery. Use **Closed** to review previous closure decisions. Legacy closures backed only by prose remain unconfirmed.
+
+## Adaptive freshness
+
+Each finding starts with 30 minutes. When the same adverse signal has a stable history, LogPulse uses its own interval. The finding detail shows the typical period, observation count and time limit. The API returns `lifecycle.freshness_ms` and, for a learned interval, `lifecycle.cadence`. Read the duration relative to `observed_at`. The review timestamp and the time the AI finished do not extend it.
+
+- Match the original system, sender, log source, connector, facility, program, service, severity and message. A known transport timestamp and its bracketed process ID can vary. Preserve resources, usernames, measured values and error codes. Exclude missing, pending, acknowledged or skipped observations. Never borrow the general rate of a host or a busy service.
+- Use up to 48 timestamps per component from seven days. A report with up to four distinct signals from the same producer needs a complete, non-overlapping set within five minutes for each cycle. Mixed producers, unstable identities, broader groups and grouped media routes keep the default. Simultaneous deliveries count once. Retry trains with adjacent gaps of at most ten seconds count as one observation.
+- Require at least seven independent observations spanning at least 30 minutes. Fit the median period on the earlier gaps. The median absolute deviation must be at most 10% of the period, at least 80% of training gaps must be within 20%, and each of the two latest gaps must meet that tolerance. Supported periods range from 30 seconds to 24 hours plus 30 minutes of clock variation. The last cycle must coincide with the latest verified evidence.
+- Compute 1.5 times the median plus twice the median absolute deviation, round up to the next minute and clamp to 10 minutes through 36 hours. For example, a stable hourly signal remains fresh for 90 minutes. These bounds are conservative operating choices. A cadence describes observations. It does not establish the schedule of an unobserved job, continuous downtime, severity or recovery.
+- The worker revalidates cached event IDs and timestamps against PostgreSQL every 90 seconds and incorporates recent evidence. The regular live read stays bounded to 4,000 rows in 30 minutes. A six-hour refresh scans seven days in twelve-hour segments, also on a full operator review. The historical timing sample cannot reopen or close a finding by itself. If evidence changes, fails validation or loses its rhythm, the default applies. A traffic spike, late delivery or expired rows may leave an incomplete sample.
+- Timing references are private to the existing observation JSONB. No migration, new index, model calls or notifications are required. Older readers ignore the extra fields and return to the fixed interval. The archive horizon, ACKs, six scores, incident and delivery rules remain independent.
+
+For a comparison use `reviewFindings(getDb(), {apply:false, full:true, compare:true, evidenceOnly:true})`. The per-ID fixed and adaptive results use the same event evidence and clock. Treat the output as local operational data. Keep `evidenceOnly:true` when applying a timing-only review to leave retrospective recovery decisions untouched. A routine full review without this option still runs the separate historical recovery verifier.
 
 ## Verification
 
