@@ -5,7 +5,7 @@ import type { getDb } from '../../db/index.js';
 import type { AckScope } from '../../services/PgEventSource.js';
 import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
 import { hasNormalSkip } from '../pipeline/normalSkip.js';
-import { repeatedFailuresSQL } from '../pipeline/repeatedFailures.js';
+import { repeatedFailuresSQL, UNIT_LOOKBACK_MINUTES, UNIT_OUTCOME_SQL } from '../pipeline/repeatedFailures.js';
 import { effectiveScoreSql, loadScorePolicy, PORT_SECURITY_EVIDENCE_SQL } from '../pipeline/systemScore.js';
 
 export { DEFAULT_W_META } from '../pipeline/systemScore.js';
@@ -14,16 +14,17 @@ export type AckRefresh = AckScope & { ackAt: string | null };
 type RecalcOptions = { range?: { lo: string; hi: string }; ack?: AckRefresh[]; onPending?: () => void; onSkipped?: () => void };
 
 // Probe only an incomplete, already published window. A group selects its
-// template or a singleton; a range includes both endpoints. PG port evidence
-// can also change a later window within 30 minutes. No external ES search.
-function affected(es: boolean, priorPort = false) {
+// template or a singleton; a range includes both endpoints. In guarded PG
+// mode a previous unit or port witness can affect a later window.
+function affected(es: boolean, prior = false) {
   const stamp = es ? 'e.event_timestamp' : 'e.timestamp';
   const id = es ? 'e.es_event_id' : 'e.id::text';
   return `EXISTS (
     SELECT FROM ${es ? 'es_event_metadata' : 'events'} e, requests r
     WHERE e.system_id=p.system_id AND ${stamp}<p.to_ts
-      AND ${stamp}>=${priorPort ? "least(p.from_ts,p.to_ts-interval '30 minutes')" : 'p.from_ts'}
-      ${priorPort ? "AND (e.timestamp>=p.from_ts OR e.message LIKE '%PORT_SECURITY-2-PSECURE_VIOLATION:%')" : ''}
+      AND ${stamp}>=${prior ? `p.from_ts-interval '${UNIT_LOOKBACK_MINUTES} minutes'` : 'p.from_ts'}
+      ${prior ? `AND (e.timestamp>=p.from_ts OR ${UNIT_OUTCOME_SQL} OR
+        (e.timestamp>=p.to_ts-interval '30 minutes' AND e.message LIKE '%PORT_SECURITY-2-PSECURE_VIOLATION:%'))` : ''}
       AND e.acknowledged_at IS NOT DISTINCT FROM r."ackAt"
       AND CASE WHEN r."groupKey" IS NULL THEN
         (r."from" IS NULL OR ${stamp}>=r."from") AND ${stamp}<=r."to"
@@ -129,9 +130,9 @@ async function _recalcImpl(
 
   const params: Array<string> = [since];
   if (systemId) params.push(systemId);
-  // A port-security witness can also influence the following 30 minutes.
+  // Include every window whose unit or port lookback can contain the change.
   const bounds = options?.range
-    ? "AND w.to_ts > ?::timestamptz AND w.from_ts <= ?::timestamptz + interval '30 minutes'" : '';
+    ? `AND w.to_ts > ?::timestamptz AND w.from_ts <= ?::timestamptz + interval '${UNIT_LOOKBACK_MINUTES} minutes'` : '';
   if (options?.range) params.push(options.range.lo, options.range.hi);
   // Remember late, unscored neighbours in the same snapshot that excluded
   // the window. A second read could miss a score committed in between.

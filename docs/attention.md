@@ -48,6 +48,18 @@ Strong direct failures, important policies and independent high scores retain th
 
 A notification can show the host, service, program and affected object. For reported loss it can include the validated event class. Identifiers pass privacy checks. The sender comes from the contributing event, including when other services share the window. Do not infer which producer lost data from the name of an aggregate system. A missing or excluded witness can leave an alert without a label. Delayed observations include their event time when available. The notification timestamp on the score line is the window end.
 
+### When a task repeatedly fails
+
+For scheduled PostgreSQL windows in guarded mode, three distinct failure times for one task over at least 30 seconds can raise Operational Risk to 80%. One failure must be in the current window. The calculation can use the preceding 35 minutes, covering two 15-minute intervals with some jitter. Grouping uses the system, log source, connector, host, sender address, service and full unit instance. The systemd parser uses the manager's explicit failure result. Diagnostic lines for the same exit cannot multiply the count.
+
+A matching `Finished` breaks the failure sequence, even while the completion awaits scoring. A new sequence must start after it. The original failure stays in history. One completed run cannot establish service health or completion of another operation. Starts, lower scores, elapsed time and a receiver timeout never prove a return.
+
+For Telegram with **Only on state change** and a threshold of 75% or above, when recurrence alone crosses the threshold, the notification reports **High**, the task and the number of observed failures. The service impact remains unconfirmed. A current witness must arrive within 15 minutes of its event time, allowing 60 seconds of sender clock skew in the other direction. Before enqueue and on each attempt, LogPulse checks for a matching completion up to one hour after the window, through the current time. The failed sequence stays visible if the warning is withheld. A stale worker can still label a timely but delayed observation with its event time.
+
+Each confirmed delivery records its receipt ID against the incident and rule. A moving list of eight examples is only for display. A different task on the same system can qualify during the first episode. An independent confirmed loss takes precedence over a task warning still waiting for its first attempt in the channel cooldown. Failed requests and silences never mark the task delivered. An operator closure or recipient change fences old receipts. During upgrade, a previous critical recurrence can suppress a duplicate only when the old window identifies one matching task in the same incident generation.
+
+For a controlled check, use a local delivery stub. Keep one task failing across a low window and more than eight newer diagnostics. Introduce a different task, an unrelated completion and a confirmed loss. Check the outbox before and after cooldown, then retry after a matching completion. Verify the incident IDs, receipt IDs and message levels separately from scores. Do not send test messages to production recipients.
+
 ## Optional modules
 
 [Analysis modules](analysis-modules.md) add queue item tracking, custom resource units and service restart evidence. Open the selected system to review suggestions. A sampled match never changes a setting. One task retry does not establish service-wide impact. Archive or dismissal does not prove recovery.

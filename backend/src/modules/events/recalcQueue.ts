@@ -2,6 +2,7 @@ import { logger } from '../../config/logger.js';
 import type { getDb } from '../../db/index.js';
 import { recalcEffectiveScores, type AckRefresh } from './recalcScores.js';
 import { NOT_NORMAL_SQL } from '../pipeline/normalBehavior.js';
+import { UNIT_LOOKBACK_MINUTES } from '../pipeline/repeatedFailures.js';
 
 type Db = ReturnType<typeof getDb>;
 type Outcome = { ok: true; updated_rows: number; pending_windows?: true; skipped_windows?: true } | { ok: false };
@@ -49,7 +50,7 @@ export async function refreshReopenedScores(db: Db): Promise<void> {
       const { rows } = await trx.raw(`
         SELECT 1 FROM windows w
         WHERE w.system_id=? AND w.trigger <> 'manual' AND w.to_ts<=now()
-          AND w.to_ts>?::timestamptz AND w.from_ts<=?::timestamptz+interval '30 minutes'
+          AND w.to_ts>?::timestamptz AND w.from_ts<=?::timestamptz+interval '${UNIT_LOOKBACK_MINUTES} minutes'
           AND EXISTS (SELECT FROM effective_scores s WHERE s.window_id=w.id AND s.system_id=w.system_id)
           AND EXISTS (
             SELECT FROM ?? e WHERE e.system_id=w.system_id

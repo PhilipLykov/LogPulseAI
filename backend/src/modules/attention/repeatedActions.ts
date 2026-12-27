@@ -34,8 +34,15 @@ export async function repeatedActions(t:Knex, cards:Card[]):Promise<Map<string,n
         SELECT w.id AS window_id,w.criterion_id AS axis,x.*,s.score,x.timestamp>=w.from_ts AS current,
                (extract(epoch FROM x.timestamp)*1000000)::bigint::text AS micros
         FROM eligible w CROSS JOIN LATERAL (${repeatWitnessSQL}) x
-        JOIN event_scores s ON s.event_id=x.id::text AND s.criterion_id=w.criterion_id AND s.score_type='event'
-        WHERE x.entity IS NOT NULL AND x.log_source_id IS NOT NULL AND s.score BETWEEN .65::real AND 1
+        -- Probe each eligible event by ID instead of starting at a common
+        -- score and scanning unrelated windows within the 350ms budget.
+        CROSS JOIN LATERAL (
+          SELECT s.score FROM event_scores s
+          WHERE s.event_id=x.id::text AND s.criterion_id=w.criterion_id AND s.score_type='event'
+            AND s.score BETWEEN .65::real AND 1
+          OFFSET 0
+        ) s
+        WHERE x.entity IS NOT NULL AND x.log_source_id IS NOT NULL
           AND (lower(btrim(coalesce(x.host,''))) NOT IN ('','-','unknown','localhost','0.0.0.0','::')
             OR lower(btrim(coalesce(x.source_ip::text,''))) NOT IN ('','-','unknown','localhost','0.0.0.0','::'))
           AND (x.kind='port' AND w.criterion_id=1 OR x.kind='unit' AND w.criterion_id=6)

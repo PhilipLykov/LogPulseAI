@@ -254,3 +254,7 @@ and [reviewed numeric measurements](docs/adaptive-numeric.md). Every current
 representative keeps its evidence number. Historical status never provides a new
 confirmation. The [queue policy](docs/live-history.md) changes scheduling priority
 without treating elapsed time as incident recovery.
+
+## Operational recurrence and channel decisions
+
+The scheduled guarded policy can raise Operational Risk on sustained failures of an identified operation. Its score indicates a risk requiring review. The model must distinguish observed failed runs from loss of the service, describe intervening successes as mixed results and keep the fate of earlier failed work unknown without direct evidence. The recurrence check, effective-score recalculation, incident attribution and Telegram delivery use the [same task outcomes](docs/attention.md#when-a-task-repeatedly-fails). Independent impact, event and summary evidence retain their own thresholds. A channel receipt belongs to an incident generation and recipient, independent of the sample used for display.

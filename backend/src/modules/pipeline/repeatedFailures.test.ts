@@ -6,7 +6,7 @@ import knex from 'knex';
 import { maskedReturns } from '../attention/maskedReturns.js';
 import { repeatedActions } from '../attention/repeatedActions.js';
 import { reduceWindow } from '../attention/incidents.js';
-import { repeatedFailures, repeatedFailuresSQL } from './repeatedFailures.js';
+import { repeatedFailures, repeatedFailuresSQL, unitCompletionSQL, unitSeriesSQL } from './repeatedFailures.js';
 import { recalcEffectiveScores } from '../events/recalcScores.js';
 import { normalizeEntry } from '../ingest/normalize.js';
 import { calibratedOutcome, observedOutcome } from './outcomePolicy.js';
@@ -74,7 +74,7 @@ test('repeatedFailures on stored events', async t => {
     await exercise();
   });
 
-  await check('empty, missing and adjacent windows remain independent in both query forms', async () => {
+  await check('adjacent windows share prior evidence but must have a current witness in both query forms', async () => {
     assert.deepEqual(await read(), flags());
     assert.deepEqual(await repeatedFailures(db, randomUUID()), flags());
     await db('events').insert([
@@ -90,8 +90,95 @@ test('repeatedFailures on stored events', async t => {
       ORDER BY w.from_ts`);
     assert.deepEqual(rows, [
       { id: windowId, repeated_port: false, repeated_unit: true, confirmed_impact: false, confirmed_deadline: false },
-      { id: nextWindow, repeated_port: false, repeated_unit: false, confirmed_impact: false, confirmed_deadline: false },
+      { id: nextWindow, repeated_port: false, repeated_unit: true, confirmed_impact: false, confirmed_deadline: false },
     ]);
+    await db('events').where('timestamp','>=',at(60_000)).update({ acknowledged_at: at(150_000) });
+    assert.deepEqual(await repeatedFailures(db, nextWindow), flags());
+  });
+
+  const series = async (cutoff='-infinity') => (await db.raw(`
+    SELECT u.id,u.entity,u.n,u.first_failure,u.last_failure FROM windows w
+    CROSS JOIN (SELECT ?::timestamptz AS closed_at) marker
+    CROSS JOIN LATERAL (${unitSeriesSQL}) u WHERE w.id=? ORDER BY u.entity`,[cutoff,windowId])).rows;
+  await check('slow operations survive scheduling jitter and use the same evidence for Telegram and manual closure', async () => {
+    const oldest=-30*60_000-900;
+    const latest=randomUUID();
+    await db('events').insert([event(oldest),event(-15*60_000),event(-15*60_000),
+      event(-8*60_000,'Started worker@1.service.'), {...event(3000),id:latest}]);
+    assert.deepEqual(await read(), flags(false,true));
+    const [row]=await series();
+    assert.equal(row.id,latest);
+    assert.equal(row.entity,'worker@1.service');
+    assert.equal(row.n,3);
+    assert.equal(+new Date(row.first_failure),Date.parse(at(oldest)));
+    assert.equal(+new Date(row.last_failure),Date.parse(at(3000)));
+    assert.deepEqual(await series(at(oldest)),[]);
+    assert.deepEqual(await repeatedFailures(db,windowId,at(oldest)),flags());
+    assert.deepEqual(await repeatedFailures(db,windowId,at(oldest-1)),flags(false,true));
+    for(const change of [{timestamp:at(-35*60_000-1)},{acknowledged_at:at(5000)},
+      {scored_at:null},{host:'other'},{source_ip:'192.0.2.99'},{connector_id:randomUUID()}]) {
+      await db('events').where('timestamp','<',at(-20*60_000)).update(change);
+      assert.deepEqual(await read(),flags());
+      assert.deepEqual(await series(),[]);
+      await db('events').where('timestamp','<',at(-20*60_000)).update({...event(oldest),connector_id:null});
+    }
+  });
+
+  await check('an operation completion interrupts continuous failure but cannot clear an unrelated series', async () => {
+    await pg.exec('ALTER TABLE events ADD COLUMN service text');
+    const finish='Finished worker@1.service - Batch submission.';
+    const id=randomUUID();
+    const done={...event(-1000,finish),id};
+    await db('events').insert([event(-40_000),event(-20_000),event(1000)]);
+    for(const override of [{system_id:otherSystem},{log_source_id:randomUUID()},{service:'other'},
+      {connector_id:randomUUID()},{host:'other'},{source_ip:'192.0.2.99'},{program:'samples'},
+      {message:'quoted '+finish},{message:finish.replace('@1','@10')},{message:finish+'\nextra'},
+      {message:'Started worker@1.service.'},{timestamp:at(60_000)}]) {
+      await db('events').insert({...done,...override});
+      assert.deepEqual(await read(), flags(false,true),JSON.stringify(override));
+      await db('events').where({id}).del();
+    }
+    await db('events').insert({...done,scored_at:null});
+    assert.deepEqual(await read(),flags());
+    assert.deepEqual(await series(),[]);
+    await db('events').where({id}).update({timestamp:at(1000),scored_at:at(2000)});
+    await db('events').insert([event(20_000),event(45_000)]);
+    assert.deepEqual(await read(),flags()); // ambiguous simultaneous outcomes
+    await db('events').insert(event(50_000));
+    assert.deepEqual(await read(),flags(false,true));
+    assert.equal((await series())[0].n,3);
+    await db('events').insert([event(51_000,'- - systemd[1]: '+finish),
+      ...[0,20_000,44_000].map(ms=>event(ms,unit('other')))]);
+    assert.deepEqual((await series()).map((u:{entity:string})=>u.entity),['other.service']);
+    assert.deepEqual(await read(),flags(false,true));
+  });
+
+  await check('intermittent jobs do not receive a continuous-failure floor even when the last run failed',async()=>{
+    await db('events').insert([0,15_000,30_000,45_000].flatMap(ms=>
+      [event(ms,'Finished worker@1.service.'), event(ms+3000)]));
+    assert.deepEqual(await read(),flags());
+    assert.deepEqual(await series(),[]);
+  });
+
+  await check('post-window confirmation recognizes only complete, attributable Finished records',async()=>{
+    const name='health@disk\\x2d2.service';
+    const done='Finished '+name+' - Verify content.';
+    const id=randomUUID();
+    await db('events').insert({...event(65_000,done),id});
+    for(const [program,message,expected] of [
+      ['systemd',done,name],
+      ['systemd[1]','- - '+done,name],
+      [null,'- - systemd[1]: '+done,name],
+      ['systemd','Finished '+name+'.',name],
+      ['proxy','systemd[1]: '+done,null],
+      ['systemd',done+'\ntrailing text',null],
+      ['systemd','Started '+name+'.',null],
+      ['systemd','Finished '+name+'...',null],
+    ] as const) {
+      await db('events').where({id}).update({program,message});
+      const {rows}=await db.raw(`SELECT ${unitCompletionSQL('f')} AS name FROM events f WHERE id=?`,[id]);
+      assert.equal(rows[0].name,expected);
+    }
   });
 
   await check('only an exact PostgreSQL ENOSPC write is critical, including the matching HINT', async () => {
@@ -537,6 +624,14 @@ test('board attributes a sustained system floor only to a matching open resource
   assert.equal(both.size,2);
   assert.equal(portCard.level,'review');
   assert.equal((await db('events')).length,8);
+  const early=await add(-30*60_000-500,unit('retention'),6);
+  await add(-15*60_000,unit('retention'),6);
+  const fresh=await add(2500,unit('retention'),6);
+  const slow=card(early,fresh);
+  assert.equal((await repeatedActions(db,[slow])).get(slow.id),3);
+  await add(-1000,'Finished retention.service - Retention job.',6);
+  assert.equal((await repeatedActions(db,[slow])).size,0);
+  assert.deepEqual([...(await check()).keys()].sort(),[portCard.id,unitCard.id].sort());
   await db('events').where({id:prior.id}).update({acknowledged_at:new Date()});
   assert.deepEqual([...(await check()).keys()],[unitCard.id]);
   await db('events').where({id:prior.id}).update({acknowledged_at:null});

@@ -196,3 +196,8 @@ The owner requested that mistakes from the review become project rules. Follow t
 
 - Use the actual recurrence of the same verified adverse operation to determine freshness. Keep 30 minutes when timing is uncertain. Never promote silence to recovery.
 - Compare the original review group separately from incoming findings and compare fixed and adaptive results at the same instant. Keep private evidence on the installation or in the local verification report.
+
+## 2026-12-27 — Recurrence and incident delivery
+
+- Keep the evidence of an unsuccessful operation, the risk to a capability and the receipt for a delivered episode distinct. Count outcomes by producer, operation and event time. Check later outcomes again before delivery.
+- Exercise rapid and slow recurrences, bursts, a rotating sample, incomplete reads, unrelated successful work, channel cooldown and an independent confirmed loss. Test a real close followed by a new generation. Neither silence nor a later successful task proves the earlier work succeeded.

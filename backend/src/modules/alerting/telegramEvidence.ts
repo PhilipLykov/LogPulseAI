@@ -22,10 +22,12 @@ type Witness = Fact & {
 // A pending symptom can only be confirmed by the original sender and
 // condition, or the same delivery stream. Only the digest and closure
 // cutoff are persisted with the pending notice.
-export type RepeatProof = {scope:string; after:string|null};
+export type RepeatProof = {scope:string; after:string|null; unitIds?:string[]};
 
 export type TelegramSignal = {
   repeat?: RepeatProof;
+  // Exact producer/resource keys only. Written with the delivery receipt.
+  incidentKeys?:string[];
   confirmation: 'direct'|'repeat'|'unconfirmed'|'incomplete';
   origin?: string;
   impact?: string;
@@ -114,29 +116,48 @@ async function witnesses(t:Knex,windowId:string,systemId:string,axis:number,prio
              bool_or(mode='important' OR mode='repeat' AND level<>'history') AS important,
              bool_or(opening AND direct) AS linked
       FROM active GROUP BY event_id
+    ), candidates AS MATERIALIZED (
+      -- Keep both probes parameterized. OFFSET 0 blocks join flattening
+      -- without capping the evidence. First use (system_id,timestamp),
+      -- then (event_id,criterion_id,score) for this event only.
+      SELECT e.*,w.to_ts AS observed_at,${timelySQL('w')} AS timely,
+             s.score,s.criterion_id AS axis
+      FROM windows w
+      JOIN monitored_systems m ON m.id=w.system_id AND m.event_source='postgresql'
+      CROSS JOIN LATERAL (
+        SELECT e.id,e.system_id,e.log_source_id,e.host,e.source_ip,e.service,e.connector_id,
+               e.template_id,e.program,e.timestamp,e.received_at,e.message,e.scored_at
+        FROM events e
+        WHERE e.system_id=w.system_id AND ${scope}
+          AND e.acknowledged_at IS NULL AND e.scored_at IS NOT NULL
+        OFFSET 0
+      ) e
+      CROSS JOIN LATERAL (
+        SELECT s.score,s.criterion_id FROM event_scores s
+        WHERE s.event_id=e.id::text AND s.criterion_id=? AND s.score_type='event'
+          AND s.score BETWEEN .65::real AND 1
+        OFFSET 0
+      ) s
+      WHERE w.id=? AND w.system_id=? AND w.trigger='time'
     )
     SELECT e.id,e.system_id,e.log_source_id,e.host,e.source_ip,e.service,e.connector_id,
-           e.template_id,e.program,e.timestamp,e.received_at,w.to_ts AS observed_at,
-           e.message,s.score,s.criterion_id AS axis,a.opening,a.linked,a.important,
-           extract(epoch FROM (w.to_ts-e.timestamp))*1000000 AS age_us,
-           ${timelySQL('w')} AS timely,
+           e.template_id,e.program,e.timestamp,e.received_at,e.observed_at,
+           e.message,e.score,e.axis,a.opening,a.linked,a.important,
+           extract(epoch FROM (e.observed_at-e.timestamp))*1000000 AS age_us,e.timely,
            e.timestamp>coalesce(?::timestamptz,'-infinity'::timestamptz) AS after_close
-    FROM windows w
-    JOIN monitored_systems m ON m.id=w.system_id AND m.event_source='postgresql'
-    JOIN events e ON e.system_id=w.system_id AND ${scope}
-    JOIN event_scores s ON s.event_id=e.id::text AND s.criterion_id=? AND s.score_type='event'
+    FROM candidates e
     LEFT JOIN links a ON a.event_id=e.id::text
-    WHERE w.id=? AND w.system_id=? AND w.trigger='time'
-      AND s.score BETWEEN .65::real AND 1 AND e.acknowledged_at IS NULL
-      AND ${VERIFIED_ASSESSMENT_SQL} AND ${NOT_NORMAL_SQL}
+    -- Check completion markers and masks only on qualifying scores,
+    -- but before ranking so excluded rows cannot fill the witness budget.
+    WHERE ${VERIFIED_ASSESSMENT_SQL} AND ${NOT_NORMAL_SQL}
     -- A hint for selection under heavy traffic only. observe() validates
     -- sender, event class, payload shape, key and actual reported loss.
     -- An old burst cannot crowd new witnesses out of the bounded set.
     ORDER BY after_close DESC,coalesce(a.linked,false) DESC,coalesce(a.important,false) DESC,
              coalesce(a.opening,false) DESC,(e.message LIKE '%"dropped"%') DESC,
-             s.score DESC,e.timestamp DESC,e.id
+             e.score DESC,e.timestamp DESC,e.id
     LIMIT ${maximum+1}
-  `,[windowId,systemId,String(axis),after??null,axis,windowId,systemId]);
+  `,[windowId,systemId,String(axis),axis,windowId,systemId,after??null]);
   if(rows.length) {
     const ids=(await enabledModules(t,[systemId])).get(systemId);
     if(ids?.length) for(const witness of rows) witness.modules=ids;
@@ -235,6 +256,9 @@ export async function telegramSignal(
       observations.find(o=>o.impact===impactLabels.data_loss) ??
       observations.find(o=>o.direct && o.impact) ??
       observations.find(o=>o.direct) ?? repeated ?? first;
+    const contributing=deferred ? linked : repeated && signal.confirmation==='repeat'
+      ? [repeated] : observations.filter(o=>o.direct);
+    signal.incidentKeys=[...new Set(contributing.flatMap(o=>o.key?[o.key]:[]))];
     const fallback=/^[a-f0-9]{8}-[a-f0-9-]{27}$/i.test(selected.row.id) ? 'Event '+selected.row.id.slice(0,8) : undefined;
     const privacy=await loadPrivacyFilterConfig(db);
     signal.origin=telegramOrigin(selected.row,privacy) ?? fallback;
@@ -329,7 +353,7 @@ export async function telegramReturn(t:Knex,windowId:string,key:TelegramTransiti
   const {rows}=await t.raw<{rows:{active:boolean; matched:boolean; n:number;
       ids:string[]; latest:Date|string; observed_at:Date|string; timely:boolean}[]}>(`
     WITH receipt AS (
-      SELECT h.id,h.window_id,h.state,h.criterion_id FROM alert_history h
+      SELECT h.id,h.rule_id,h.window_id,h.state,h.criterion_id FROM alert_history h
       WHERE h.rule_id=? AND h.channel_id=? AND h.system_id=? AND h.criterion_id=?
         AND ${currentReceipt('h')}
       ORDER BY h.created_at DESC,h.id DESC LIMIT 1
@@ -365,14 +389,18 @@ export async function telegramReturn(t:Knex,windowId:string,key:TelegramTransiti
         AND ${VERIFIED_ASSESSMENT_SQL} AND ${NOT_NORMAL_SQL}
     ) proof ON TRUE
     WHERE w.id=? AND w.system_id=? AND w.trigger='time'
-      AND i.data->>'axis'=? AND (i.data->>'opened'=original.id::text OR EXISTS (
+      AND i.data->>'axis'=? AND (
+        i.data->'telegram'->>h.rule_id::text=h.id::text OR
+        (NOT EXISTS (SELECT FROM attention_incidents bound WHERE bound.system_id=w.system_id
+           AND bound.data->'telegram'->>h.rule_id::text=h.id::text)
+         AND (i.data->>'opened'=original.id::text OR EXISTS (
         SELECT FROM jsonb_array_elements_text(i.evidence) ref
         JOIN events e ON e.id=ref.value::uuid
         JOIN event_scores s ON s.event_id=e.id::text AND s.score_type='event' AND s.criterion_id=?
         WHERE e.system_id=i.system_id AND e.timestamp>=original.from_ts AND e.timestamp<original.to_ts
           AND s.score BETWEEN .65::real AND 1 AND e.acknowledged_at IS NULL
           AND ${VERIFIED_ASSESSMENT_SQL} AND ${NOT_NORMAL_SQL}
-      ))
+      ))))
       AND (i.state<>'resolved' OR i.resolved_at>=original.from_ts)
   `,[key.rule_id,key.channel_id,key.system_id,key.criterion_id,windowId,key.system_id,String(key.criterion_id),key.criterion_id]);
   if (rows[0]?.active) return 'active';

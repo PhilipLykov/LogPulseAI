@@ -5,6 +5,12 @@ All notable changes to LogPulse AI will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+- Keep Telegram delivery tied to the incident after the last eight examples rotate. Recheck task outcomes before delivery, including retries, and retain independent confirmed losses during cooldown.
+- Separate a recurring scheduled task failure from confirmed service impact. Include slower schedules and break the series on later completions. Apply the same evidence range to reassessment and incident attribution.
+- Bound the Telegram evidence query by system and event time before looking up individual scores.
+
 ## [0.11.3-beta] - 2026-12-23
 
 - Learn finding freshness from independently verified recurrence intervals. Show the observed period, evidence count and validity in the existing finding details.

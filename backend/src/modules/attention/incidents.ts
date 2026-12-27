@@ -46,7 +46,7 @@ const link = /^%(LINK-[0-7]-UPDOWN|LINEPROTO-[0-7]-UPDOWN): (?:Line protocol on 
 const security = /^%PORT_SECURITY-\d-PSECURE_VIOLATION: Security violation occurred, caused by MAC address [\da-f.:-]+ on port ([\w:/-]{1,80})\.?$/i;
 const unit = /^(Failed to start|Started|Finished) ([\w@.:-]+\.service)(?: - [^\r\n]+)?[.]?$/;
 const exited = /^([\w@.:-]+\.service): Main process exited, code=(?:exited|killed|dumped), status=[1-9]\d{0,3}\/[A-Z0-9_-]+[.]?$/;
-const failed = /^([\w@.:-]+\.service): Failed with result '(?:exit-code|timeout|signal|oom-kill|core-dump)'\.?$/;
+const failed = /^((?:[\w@.:-]|\\x[\da-fA-F]{2})+\.service): Failed with result '(?:exit-code|timeout|signal|oom-kill|core-dump)'\.?$/;
 const availability = /^(?:Service|Endpoint|Interface|Resource) ([\w.:/-]{1,90}) (?:is |changed state to )?(unavailable|down|available|up|restored)\.?$/i;
 const placeholder = /^(?:-|unknown|localhost|0\.0\.0\.0|::)$/i;
 function identified(v?:string) { return !!v && !placeholder.test(v); }
@@ -74,7 +74,15 @@ export function observe(f:Fact): Observation | undefined {
   // systemd reports a successful oneshot with Finished, even when
   // there is no long-running process to emit Started.
   const finished=lifecycle?.[1]==='Finished';
-  const failure = program === 'systemd' ? failed.exec(message) ?? exited.exec(message) : null;
+  // Keep forwarded failure identities consistent with the guarded SQL.
+  // Only a known manager or an authenticated forwarding shape may name a
+  // failing unit. Do not broaden the separate return recognizers.
+  const pidPrefix=/^systemd\[[1-9]\d{0,9}\]: /;
+  const manager=program==='systemd' || ((!f.program || f.program==='-') && pidPrefix.test(message)) ||
+    (f.host==='systemd' && f.program==='1' && f.message.startsWith('- - ') &&
+      f.log_source_id && identified(f.source_ip));
+  const failure = manager ? failed.exec(message.replace(pidPrefix,'')) ??
+    (program==='systemd' ? exited.exec(message) : null) : null;
   const status = availability.exec(message);
   let name = '', kind = '', detail = '', recovery = false;
   let axis = f.axis || 6;

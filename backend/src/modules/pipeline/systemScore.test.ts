@@ -326,7 +326,7 @@ test('PG window evidence, re-evaluation and dashboard', async t => {
     near(all.totals.total_cost,4.145);
     near(page.totals.total_cost,4.145);
   });
-  await t.test('systemd PID prefixes count only canonical failures of the same unit in this window', async () => {
+  await t.test('systemd PID prefixes and completed runs agree across scheduled windows and ACK refresh', async () => {
     process.env.LOGPULSE_SCORE_MODE = 'guarded';
     await pg.exec(`
       INSERT INTO windows(id,system_id,from_ts,to_ts) VALUES
@@ -359,6 +359,19 @@ test('PG window evidence, re-evaluation and dashboard', async t => {
     await db('events').where({ id: 'pid2' }).update({
       acknowledged_at: null, timestamp: db.raw("(select from_ts from windows where id='pid') - interval '1 second'"),
     });
+    await recalcEffectiveScores(db, 'a');
+    near(await value(), 0.8);
+    const previous=await db('events').where({id:'pid2'}).first();
+    await db('events').where({id:'pid2'}).update({acknowledged_at:db.fn.now()});
+    const range={lo:previous.timestamp,hi:previous.timestamp};
+    await recalcEffectiveScores(db, 'a',{range});
+    near(await value(), 0.28);
+    await db('events').where({id:'pid2'}).update({acknowledged_at:null});
+    await recalcEffectiveScores(db, 'a',{range});
+    near(await value(), 0.8);
+    await db('events').insert({...previous,id:'pid-done',program:'systemd',
+      timestamp:db.raw("(select from_ts from windows where id='pid') + interval '1 second'"),
+      message:'Finished worker@1.service - Export files.'});
     await recalcEffectiveScores(db, 'a');
     near(await value(), 0.28);
   });

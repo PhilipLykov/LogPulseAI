@@ -7,7 +7,8 @@ import type { Knex } from 'knex';
 import { logger } from '../../config/logger.js';
 import { localTimestamp } from '../../config/index.js';
 import { alertPercentages, deliveryDelay, sendNotification, TelegramDeliveryError, type AlertPayload } from './channels.js';
-import { repeatedFailures } from '../pipeline/repeatedFailures.js';
+import { recurrenceOnly, unitNotice } from './unitNotice.js';
+import { repeatedFailures, UNIT_LOOKBACK_MINUTES } from '../pipeline/repeatedFailures.js';
 import { loadScorePolicy } from '../pipeline/systemScore.js';
 import { storageExplanation } from './storageEvidence.js';
 import { CRITERIA } from '../../types/index.js';
@@ -101,7 +102,7 @@ export async function resetTelegramRecipient(trx: Knex, channel: string): Promis
 async function lastReceipt(trx: Knex, key: {rule_id:string; system_id:string; criterion_id:number}, channel: string) {
   return trx('alert_history as h').where({ ...key, channel_id: channel })
     .whereRaw(currentReceipt('h'))
-    .orderBy('created_at','desc').orderBy('id','desc').first('state','created_at','id');
+    .orderBy('created_at','desc').orderBy('id','desc').first('state','created_at','id','severity');
 }
 
 
@@ -194,7 +195,7 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
              es.criterion_id=6 AND EXISTS (SELECT FROM alert_outbox q WHERE q.rule_id=r.id
                AND q.system_id=es.system_id AND ${namedOpening}) AS pending_impact,
              w.to_ts::text AS window_end, now() AS observed_at,
-             CASE WHEN marker.value->'since' BETWEEN to_jsonb(extract(epoch FROM w.to_ts-interval '30 minutes'))
+             CASE WHEN marker.value->'since' BETWEEN to_jsonb(extract(epoch FROM coalesce((to_jsonb(w)->>'from_ts')::timestamptz,w.to_ts)-interval '${UNIT_LOOKBACK_MINUTES} minutes'))
                  AND to_jsonb(extract(epoch FROM w.to_ts))
                THEN to_timestamp((marker.value->>'since')::double precision)::text END AS manual_close,
              a.state, a.last_firing_at, (NOT r.enabled OR NOT c.enabled OR ${silenceSql('es')}) AS silenced,
@@ -298,6 +299,39 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
         // A named aggregate receipt cannot silence an independent direct high.
         row.last_firing_at=null;
       }
+      // If a new, independently proven loss arrives during a task's
+      // cooldown, give it the slot. Never replace an attempted request.
+      // Without a receipt the task remains eligible at its next observation.
+      const independent=guardedTelegram && distinctImpact && !aggregate && !row.silenced && !held
+        ? (attention.openings.get(row.criterion_id)??[]).filter(i=>
+          i.level==='action' && i.state==='open' && !i.parent_id && i.data.peak>=limit && i.data.strong &&
+          (i.data.impact||['write_blocked','service_unavailable','quorum_lost','capacity_deadline'].includes(i.kind))
+        ).map(i=>i.id) : [];
+      if(row.pending && row.criterion_id===6 && row.effective_value>=limit && independent.length) {
+        const removed=await trx.raw(`
+          WITH retired AS (
+            DELETE FROM alert_outbox q USING app_config c
+            WHERE q.rule_id=? AND q.channel_id=? AND q.system_id=? AND q.criterion_id=6
+              AND q.attempts=0 AND q.state='firing' AND c.key='alert-followup:'||q.id
+              AND jsonb_typeof(c.value->'repeat'->'unitIds')='array'
+              AND NOT EXISTS (SELECT FROM alert_outbox p WHERE p.rule_id=q.rule_id
+                AND p.system_id=q.system_id AND p.criterion_id=6 AND p.id<>q.id)
+            RETURNING c.key
+          ) DELETE FROM app_config c USING retired r WHERE c.key=r.key RETURNING c.key
+        `,[row.rule_id,row.channel_id,row.system_id]);
+        if(removed.rows.length) {
+          row.pending=false;
+          row.last_firing_at=receipt?.state==='firing' ? receipt.created_at : null;
+          unconfirmed=false;
+        }
+      }
+      // A task warning must not absorb a new critical event or assessment
+      // whose impact is independent of the recurrence floor.
+      if(guardedTelegram && !aggregate && !row.silenced && !row.pending && receipt?.state==='firing' &&
+         receipt.severity==='high' && row.criterion_id===6 && limit>=.75 &&
+         row.effective_value>=limit && !distinctImpact &&
+         (row.effective_value>=.9 || Math.fround(row.max_event_score??0)>=Math.fround(.9) ||
+          Math.fround(row.meta_score??0)>=Math.fround(.9))) row.last_firing_at=null;
       let next = decideAlert({ ...row, silenced:row.silenced || held, guarded: retain,
         distinctImpact:aggregate ? false : distinctImpact });
       if (!next) continue;
@@ -308,7 +342,32 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
       // outstanding retry. A weak replacement must pass its own checks.
       let repeat:RepeatProof|undefined;
       let followup=!aggregate && unconfirmed && !row.silenced && next.state==='firing' && !next.enqueue;
-      if ((next.enqueue || followup) && guardedTelegram && !aggregate) {
+      let unitDue:Date|undefined;
+      // Review-only recurrences have no action opening. Check the actual
+      // generation even when a different incident already owns this axis.
+      const series=guardedTelegram && !aggregate && !distinctImpact && !row.silenced && !held &&
+        next.state==='firing' && row.criterion_id===6 && row.notify_only_on_state_change &&
+        limit>=.75 && row.effective_value>=limit &&
+        recurrenceOnly(row.effective_value,row.max_event_score,row.meta_score,limit);
+      if (series && (!row.pending || followup)) {
+        let signal:Awaited<ReturnType<typeof unitNotice>>|undefined;
+        try {
+          signal=await boundedEvidence(trx,sub=>unitNotice(sub,windowId,{...key,channel_id:row.channel_id},
+            row.manual_close??null));
+        } catch {
+          logger.warn('Task recurrence could not be verified. Keeping the previous episode.');
+        }
+        repeat=signal?.repeat;
+        if (!repeat) {
+          followup=false;
+          next={...next,enqueue:false,last_firing_at:row.last_firing_at};
+        } else if (!row.pending) {
+          const deadline=row.last_firing_at && new Date(+new Date(row.last_firing_at)+(row.throttle_interval_seconds??0)*1000);
+          if (deadline && deadline>row.observed_at) unitDue=deadline;
+          next={...next,enqueue:true,last_firing_at:row.observed_at};
+        }
+      } else if ((next.enqueue || followup || (next.state==='resolved' && row.state==='firing' &&
+          row.last_firing_at && row.notify_only_on_state_change)) && guardedTelegram && !aggregate) {
         if (next.state==='firing' && row.notify_only_on_state_change && [2,4,6].includes(row.criterion_id)
             && limit>=.75 && row.effective_value<.9 && (row.max_event_score??0)<Math.fround(.9)
             && (row.meta_score??0)<Math.fround(.9) && !distinctImpact) {
@@ -336,7 +395,10 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
           try {
             outcome=await boundedEvidence(trx,sub=>telegramReturn(sub,windowId,{...key,channel_id:row.channel_id}));
           } catch {
-            logger.warn('Telegram return evidence unavailable. Suppressing unsupported score decline.');
+            // A failed query cannot reset an acknowledged delivery and
+            // turn the same ongoing condition into another opening.
+            outcome='active';
+            logger.warn('Telegram return evidence unavailable. Keeping the delivered episode.');
           }
           if (outcome==='active' && !unconfirmed) next={...next,enqueue:false,state:'firing',last_firing_at:row.last_firing_at};
           else if (outcome!=='matched') next={...next,enqueue:false};
@@ -373,10 +435,7 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
       if(!next.enqueue && next.state==='firing' && row.state==='firing' && row.last_firing_at &&
         guardedTelegram && !aggregate && distinctImpact && !row.pending && !row.silenced && !held) {
         const due=new Date(+new Date(row.last_firing_at)+(row.throttle_interval_seconds??0)*1000);
-        const ids=(attention.openings.get(row.criterion_id)??[]).filter(i=>
-          i.level==='action' && i.state==='open' && !i.parent_id && i.data.peak>=limit && i.data.strong &&
-          (i.data.impact||['write_blocked','service_unavailable','quorum_lost','capacity_deadline'].includes(i.kind))
-        ).map(i=>i.id);
+        const ids=independent;
         if(ids.length && +due>+new Date(row.observed_at)) {
           const id=uuidv4();
           contexts.push({key:'alert-followup:'+id,value:{opening_ids:ids}});
@@ -388,7 +447,7 @@ export async function evaluateAlerts(db: Knex, windowId: string): Promise<number
         const id=aggregate?impactDeliveryId({...key,channel_id:row.channel_id},windowId,aggregate.fingerprint):uuidv4();
         if (repeat) contexts.push({key:'alert-followup:'+id,value:{repeat}});
         deliveries.push({
-          ...key, id,
+          ...key, id, ...(unitDue ? {due_at:unitDue}:{}),
           channel_id: row.channel_id, window_id: windowId, window_end: row.window_end,
           state: next.state, score: row.effective_value, threshold: next.threshold,
         });
@@ -509,7 +568,7 @@ async function claimDelivery(db: Knex,revoke?:Pick<Delivery,'id'|'attempts'>): P
           JOIN windows target ON target.id=q.window_id AND target.system_id=q.system_id
           WHERE pending.key='ack-recalc:'||q.system_id::text
             AND target.to_ts>(pending.value->>'lo')::timestamptz
-            AND target.from_ts<=(pending.value->>'hi')::timestamptz+interval '30 minutes'
+            AND target.from_ts<=(pending.value->>'hi')::timestamptz+interval '${UNIT_LOOKBACK_MINUTES} minutes'
         )
         AND NOT EXISTS (SELECT 1 FROM app_config pause
            WHERE pause.key='alert_retry:'||q.channel_id
@@ -698,8 +757,9 @@ export async function drainAlertOutbox(db: Knex): Promise<number> {
       const w=item.window_id, proof=item.repeat_proof;
       if (firing && w && item.evidence && item.guarded && /^[0-9a-f]{64}$/.test(proof.scope)) {
         try {
-          deferredSignal=await boundedEvidence(db,sub=>telegramSignal(sub,w,item.system_id,item.criterion_id,
-            true,undefined,proof));
+          deferredSignal=await boundedEvidence(db,sub=>proof.unitIds && item.criterion_id===6
+            ? unitNotice(sub,w,item,proof.after,proof)
+            : telegramSignal(sub,w,item.system_id,item.criterion_id,true,undefined,proof));
         } catch {
           logger.warn('Telegram corroboration unavailable. Will recheck after lease expiry.');
           continue;
@@ -751,7 +811,8 @@ export async function drainAlertOutbox(db: Knex): Promise<number> {
         continue;
       }
     }
-    const severity = firing ? scoreSeverity(score) : 'resolved';
+    const severity = firing ? (deferredSignal?.repeat?.unitIds ? 'high' : scoreSeverity(score)) : 'resolved';
+    let incidentKeys:string[]|undefined;
     const criterion = CRITERIA.find((c) => c.id === item.criterion_id)?.name ?? 'Score';
     const title = `[${severity.toUpperCase()}] ${criterion}${firing ? ' alert' : ''} — ${item.system_name}`;
     let explanation = measured?' '+measured.origin+'. '+measured.impact:'';
@@ -794,6 +855,7 @@ export async function drainAlertOutbox(db: Knex): Promise<number> {
       } else if (item.evidence && firing && item.window_id) {
         try {
           const signal=deferredSignal??await boundedEvidence(db,sub=>telegramSignal(sub,item.window_id!,item.system_id,item.criterion_id));
+          incidentKeys=signal.incidentKeys;
           payload.observation.impact=signal.impact;
           payload.observation.origin=signal.origin;
           if (signal.eventAt && (signal.delayed || Date.now()-new Date(item.window_end).getTime()>900_000)) {
@@ -845,6 +907,21 @@ export async function drainAlertOutbox(db: Knex): Promise<number> {
       SELECT id, rule_id, channel_id, system_id, window_id, criterion_id, state, ? FROM completed
       RETURNING id
       `, [item.id, item.attempts, severity]);
+      if(result.rows.length && incidentKeys?.length && item.window_id && item.guarded) {
+        // The incident reducer and this transaction hold the same owner
+        // lock. Bind accepted sends only, to the generation that overlapped
+        // the proof window. A display sample can rotate without rearming.
+        await trx.raw(`
+          UPDATE attention_incidents i SET data=jsonb_set(i.data,'{telegram}',
+            coalesce(i.data->'telegram','{}'::jsonb)||jsonb_build_object(?::text,?::text))
+          FROM windows w WHERE w.id=? AND w.system_id=? AND i.system_id=w.system_id
+            AND i.incident_key=ANY(?::text[]) AND i.data->>'axis'=?
+            AND i.first_seen<w.to_ts AND i.last_seen>=date_trunc('milliseconds',w.from_ts)
+            AND (i.resolved_at IS NULL OR i.resolved_at>=w.from_ts)
+            AND (?::uuid[] IS NULL OR i.id=ANY(?::uuid[]))
+        `,[item.rule_id,item.id,item.window_id,item.system_id,incidentKeys,String(item.criterion_id),
+          deferredSignal?.repeat?.unitIds??null,deferredSignal?.repeat?.unitIds??null]);
+      }
       return result.rows.length;
     });
     sent += delivered;

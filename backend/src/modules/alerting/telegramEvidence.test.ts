@@ -429,4 +429,136 @@ test('guarded Telegram uses event witnesses and incident returns across schedule
       assert.equal((await db('alert_state').where({rule_id:rule}).first()).last_firing_at,null);
     });
   }
+  const tasks=async(start:number,host:string,name='batch',n=3)=>{
+    const w=await window(start,6,.8);
+    await db('effective_scores').where({window_id:w}).update({meta_score:.5,max_event_score:.65});
+    for(let i=0;i<n;i++) await log(start+10+i*20,6,.65,name+".service: Failed with result 'exit-code'.",
+      {host,program:'systemd'});
+    return w;
+  };
+  const tasksRule=async()=>{
+    const rule=await freshRule();
+    await db('notification_rules').where({id:rule}).update({trigger_config:{min_score:.8,criterion_id:6}});
+    return rule;
+  };
+  await t.test('one notice per task episode across low windows, eight-ID rotation and an independent failure',async()=>{
+    const rule=await tasksRule();
+    const count=sent.length;
+    assert.equal(await evaluateAlerts(db,await tasks(30000,'alpha')),1);
+    assert.match(sent.at(-1)!,/^HIGH · Aggregate · alpha .*batch.service/);
+    assert.match(sent.at(-1)!,/3 failed runs/);
+    const card=()=>db('attention_incidents').where({system_id,resource:'batch.service',state:'open'})
+      .whereRaw("data->>'observedHost'='alpha'").first();
+    const first=await card();
+    const receipt=await db('alert_history').where({rule_id:rule}).first();
+    assert.equal(first.data.telegram[rule],receipt.id);
+    assert.equal(receipt.severity,'high');
+    assert.equal(await evaluateAlerts(db,await tasks(30300,'alpha','batch',12)),0);
+    assert.ok(!(await card()).evidence.some((id:string)=>first.evidence.includes(id)));
+    assert.equal(await evaluateAlerts(db,await window(30600,6,0)),0);
+    assert.equal((await db('alert_state').where({rule_id:rule}).first()).state,'firing');
+    assert.equal(await evaluateAlerts(db,await tasks(30900,'alpha')),0);
+    assert.equal(await evaluateAlerts(db,await tasks(31200,'beta')),1);
+    assert.match(sent.at(-1)!,/beta .*batch.service/);
+    assert.equal(await evaluateAlerts(db,await tasks(31500,'alpha')),0);
+    await log(31815,6,.95,'ERROR: failed to flush journal: Input/output error',{host:'delta'});
+    assert.equal(await evaluateAlerts(db,await window(31800,6,.95)),1);
+    assert.match(sent.at(-1)!,/^CRITICAL .*delta/);
+    assert.equal(await evaluateAlerts(db,await tasks(32100,'alpha')),0);
+    assert.equal(sent.length,count+3);
+  });
+  await t.test('later completions checked before queue and retry, without declaring recovery',async()=>{
+    const rule=await tasksRule();
+    const w=await tasks(33000,'nightly');
+    const done=(time:number,host:string)=>log(time,6,0,'Finished batch.service - Daily job.',
+      {host,program:'systemd',scored_at:null});
+    await done(33301,'other-server');
+    await done(33309,'nightly');
+    assert.equal(await evaluateAlerts(db,w),0);
+    assert.equal(await db('alert_history').where({rule_id:rule}).first(),undefined);
+    const retry=await tasks(33600,'offsite');
+    await done(33901,'other-server');
+    rejectNext=true;
+    assert.equal(await evaluateAlerts(db,retry),0);
+    assert.equal(rejectNext,false);
+    assert.equal((await db('alert_outbox').where({rule_id:rule}).first()).attempts,1);
+    await done(33902,'offsite');
+    await db('alert_outbox').where({rule_id:rule}).update({due_at:new Date(0)});
+    assert.equal(await drainAlertOutbox(db),0);
+    assert.equal(await db('alert_outbox').where({rule_id:rule}).first(),undefined);
+    assert.equal(await db('alert_history').where({rule_id:rule}).first(),undefined);
+    assert.equal(await evaluateAlerts(db,await tasks(34200,'offsite')),1);
+  });
+  await t.test('a slow scheduled task gets one notice even with only one failure per window',async()=>{
+    const rule=await tasksRule();
+    await db('notification_rules').where({id:rule}).update({send_recovery:false});
+    for(const start of [36000,36901]) {
+      await log(start+1,6,.65,"export.service: Failed with result 'timeout'.",{host:'remote',program:'systemd'});
+      assert.equal(await evaluateAlerts(db,await window(start,6,.61)),0);
+    }
+    assert.equal(await evaluateAlerts(db,await tasks(37804,'remote','export',1)),1);
+    assert.match(sent.at(-1)!,/3 failed runs/);
+    assert.equal(await evaluateAlerts(db,await window(38104,6,.1)),0);
+    assert.equal((await db('alert_state').where({rule_id:rule}).first()).state,'firing');
+    assert.equal(await evaluateAlerts(db,await tasks(38702,'remote','export',1)),0);
+    await log(39008,6,0,'Finished export.service - job.',{host:'remote',program:'systemd'});
+    await log(39190,6,0,'Finished export.service - job.',{host:'remote',program:'systemd'});
+    assert.equal(await evaluateAlerts(db,await window(39004,6,.12)),0);
+    assert.equal(await evaluateAlerts(db,await tasks(39304,'remote','export')),1);
+  });
+  await t.test('pre-upgrade receipt survives rotation, but cannot silence another unit',async()=>{
+    const rule=await tasksRule();
+    assert.equal(await evaluateAlerts(db,await tasks(40200,'bridge')),1);
+    await db('alert_history').where({rule_id:rule}).update({severity:'critical'});
+    await db.raw("UPDATE attention_incidents SET data=data-'telegram' WHERE data->>'observedHost'='bridge'");
+    await db('alert_state').where({rule_id:rule}).update({state:'resolved',last_firing_at:null});
+    assert.equal(await evaluateAlerts(db,await tasks(40500,'bridge','batch',10)),0);
+    assert.equal(await evaluateAlerts(db,await tasks(40800,'bridge','capture')),1);
+    assert.match(sent.at(-1)!,/capture.service/);
+    assert.equal(await evaluateAlerts(db,await tasks(41100,'bridge')),0);
+  });
+  await t.test('a delayed independent unit is rechecked at cooldown expiry',async()=>{
+    const rule=await tasksRule();
+    await db('notification_rules').where({id:rule}).update({throttle_interval_seconds:300});
+    assert.equal(await evaluateAlerts(db,await tasks(42000,'running')),1);
+    assert.equal(await evaluateAlerts(db,await tasks(42300,'waiting')),0);
+    const queued=await db('alert_outbox').where({rule_id:rule}).first();
+    assert.equal(queued.attempts,0);
+    await db('alert_outbox').where({id:queued.id}).update({due_at:new Date(0)});
+    assert.equal(await drainAlertOutbox(db),1);
+    assert.match(sent.at(-1)!,/waiting .*batch.service/);
+    assert.equal(await evaluateAlerts(db,await tasks(42600,'running')),0);
+    assert.equal(await db('alert_outbox').where({rule_id:rule}).first(),undefined);
+    assert.equal(await evaluateAlerts(db,await window(42900,6,.93)),1);
+    assert.match(sent.at(-1)!,/^CRITICAL/);
+  });
+  await t.test('an unsent scheduled-task warning cannot strand an independent loss behind it',async()=>{
+    const rule=await tasksRule();
+    await db('notification_rules').where({id:rule}).update({throttle_interval_seconds:300});
+    assert.equal(await evaluateAlerts(db,await tasks(44100,'nightly-a')),1);
+    assert.equal(await evaluateAlerts(db,await tasks(44400,'nightly-b')),0);
+    const waiting=await db('alert_outbox').where({rule_id:rule}).first();
+    const urgent=await window(44700,6,.95);
+    await log(44720,6,.95,JSON.stringify({event:'telemetry_queue_full',summary:'A batch was lost.',dropped:9}),{host:'plant'});
+    assert.equal(await evaluateAlerts(db,urgent),0);
+    const replacement=await db('alert_outbox').where({rule_id:rule}).first();
+    assert.equal(replacement.window_id,urgent);
+    assert.ok(+new Date(replacement.due_at)<=+new Date(waiting.due_at));
+    assert.equal(await db('app_config').where({key:'alert-followup:'+waiting.id}).first(),undefined);
+    await db('alert_outbox').where({rule_id:rule}).update({due_at:new Date(0)});
+    assert.equal(await drainAlertOutbox(db),1);
+    assert.match(sent.at(-1)!,/^CRITICAL .*plant/);
+    assert.match(sent.at(-1)!,/Data dropped/);
+    // The task remains unannounced, it can still qualify in a new window.
+    await db('notification_rules').where({id:rule}).update({throttle_interval_seconds:0});
+    assert.equal(await evaluateAlerts(db,await tasks(45000,'nightly-b')),1);
+  });
+
+  await t.test('late ingestion alone cannot trigger a new task warning',async()=>{
+    const rule=await tasksRule();
+    const w=await tasks(45900,'backfill');
+    await db('events').where({host:'backfill'}).update({received_at:at(48000)});
+    assert.equal(await evaluateAlerts(db,w),0);
+    assert.equal(await db('alert_history').where({rule_id:rule}).first(),undefined);
+  });
 });

@@ -308,3 +308,16 @@ test('show the reporting host without using text or a collector relay as the hos
     assert.equal(rows[0].data.observedHost, ['node-7.local','edge01'].includes(host)?host:undefined);
   }
 });
+
+test('forwarded manager failures retain literal instances and reject quoted payloads',()=>{
+  const message=String.raw`backup@disk\x2d1.service: Failed with result 'timeout'.`;
+  const event=(program:string,raw:string,host='node',source_ip?:string)=>observe(fact(raw,10,
+    {program,host,source_ip,axis:6,score:.65,policy:undefined}));
+  const raw='systemd[1]: '+message;
+  assert.equal(event('-',raw)?.kind,'unit');
+  assert.equal(event('systemd',raw)?.key,event('systemd',message)?.key);
+  assert.equal(event('1','- - '+message,'systemd','192.0.2.1')?.kind,'unit');
+  assert.notEqual(event('1','- - '+message,'systemd')?.kind,'unit');
+  assert.notEqual(event('worker',raw)?.kind,'unit');
+  assert.notEqual(event('systemd','reported '+raw)?.kind,'unit');
+});
