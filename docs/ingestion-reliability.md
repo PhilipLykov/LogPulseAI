@@ -18,8 +18,22 @@ Compare differences for the same running processes. The backend resets its count
 * Check `db_failures`, the subset `db_encoding_failures`, `discovery_failures` and `unicode_repaired`. Repairs count distinct projected rows per successful batch, including replays. Aborted attempts may count the same records multiple times.
 * For a completed interval verify `accepted = inserted + within_batch + previously_seen`. Inspect blank, invalid, unmatched, oversized and partial results separately. Multiline assembly and structured expansion can change the number of records. The delivery digest and AI grouping serve different purposes.
 * Compare the HTTP output counters in Fluent Bit /api/v1/metrics with /api/v1/storage, tail long-line counters, filter drops and the host UDP receive error counters. A dropped output record is a failed delivery attempt after retry exhaustion or permanent failure. It is not a count of unique missing event IDs. Retain original sender logs to reconcile and replay any missing data.
-* The current collector keeps pending batches in memory. Its persistent tail cursor alone cannot recover those batches after restart. Avoid restarting a collector with pending chunks. An outage exceeding the configured retry budget can still lose messages. Disk buffering and a bounded [dead letter queue](https://docs.fluentbit.io/manual/administration/dead-letter-queue) need separate storage, capacity monitoring and a tested replay procedure.
+* A tail cursor only records the input position. Recovery of buffered output also requires the persistent chunk directory. Check disk capacity, recent terminal failures and source identifiers before any restart.
 * Monitor outstanding window jobs separately from unscored events. Compare a fixed receipt interval over time and exclude acknowledged events from pending counts. Do not mark old work as completed to make the queue shorter.
+
+## Collector 5.2.2
+
+The collector writes pending chunks to `/fluent-bit/tail-db/buffer` on the existing tail volume. Keep the cursor database and that directory together. The output backlog has a 1G logical limit, the rejected chunk store has a 256M limit, and the in-memory chunk target is 48. Allow extra disk space for chunk metadata, cursor writes and other volume usage. Alert on any increase in drops, failed retries, skipped lines, rejected chunks or kernel receive errors. Track backlog growth and free space. Check the [storage documentation](https://docs.fluentbit.io/manual/administration/buffering-and-storage) and [dead letter queue](https://docs.fluentbit.io/manual/administration/dead-letter-queue).
+
+HTTP output retries up to 12 times using the standard scheduler. Keep `Throttle Off` for this image. In the isolated 503 test the throttled output lost a pending delivery at graceful shutdown. With regular retries the persisted chunk survived the same test. Temporary failures, disk pressure beyond the limit, malformed data, UDP during downtime, unflushed multiline state and power loss still need independent monitoring. A replayed request can repeat a successful write if its acknowledgement was lost.
+
+Docker tail can accept physical lines up to a 1M buffer. Larger lines may still be skipped and the API has its own event length limits. The self-log filter matches numbered backend, dashboard and log-collector containers in the configured Compose project. Set `LOGPULSE_COMPOSE_PROJECT` to the actual prefix if running the collector separately. Confirm unrelated services with similar names still arrive.
+
+Before switching, verify storage permissions and available capacity. Wait for delivery to be current, preserve the old configuration and the volume, and avoid parallel collectors using the same cursor. After restart check filesystem chunks, delivered totals and API insertions. Counters restart at zero. If rolling back to memory-only mode, preserve undelivered files for replay. A rollback does not automatically import the disk backlog.
+
+For rejected deliveries first preserve an offline copy of the rejected chunks and original source logs. Treat them as sensitive. Fix the rejection and replay a sample through an isolated receiver, preserving tags, times and message identities. Reconcile accepted, duplicate and new rows before replaying further. Never move rejected files blindly into an active cursor directory.
+
+Run `python docker/fluent-bit/test-full-config.py` and `python docker/fluent-bit/test-delivery-restart.py` on local Docker Desktop with the pinned images cached. They exercise the real collector with synthetic logs, temporary volumes and isolated HTTP responders.
 
 ## Backlog of structured RPC calls
 

@@ -100,6 +100,7 @@ services:
       - INGEST_API_KEY=${INGEST_API_KEY:-}
       # Fluent Bit log level (error, warn, info, debug, trace)
       - LOG_LEVEL=${COLLECTOR_LOG_LEVEL:-warn}
+      - LOGPULSE_COMPOSE_PROJECT=${COMPOSE_PROJECT_NAME:-docker}
       # Timezone: RFC 3164 syslog timestamps have NO timezone info.
       # Fluent Bit interprets them in the container's local time.
       # Set this to match the timezone of the MAJORITY of your syslog

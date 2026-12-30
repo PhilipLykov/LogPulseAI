@@ -2,9 +2,8 @@
 Requires the pinned images in the local Docker Desktop Linux cache. No pulls,
 published ports, real logs, credentials, host network or Docker socket mounts.
 
-The default compares 4.2.2 -> 5.2.2 with a shared temporary tail DB. Pass one
-version to test a cold start alone. The known 4.2.2 OTLP loss is reported as
-a baseline defect. Add --require-flat-otlp to require message and severity
+The default checks a cold start with 5.2.2. Legacy images require compatible
+configuration. Add --require-flat-otlp to require message and severity
 fields directly usable by the original LogPulse normalizer (no backend run).
 """
 import http.client
@@ -30,7 +29,7 @@ PYTHON = 'python@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f
 ENV = dict(SYSLOG_UDP_PORT='5140', SYSLOG_TCP_PORT='5140', SYSLOG_RFC5424_PORT='5141',
            OTEL_PORT='4318', INGEST_HOST='127.0.0.1', INGEST_PORT='3000', INGEST_API_KEY='fixture-only',
            LOG_LEVEL='info', TZ='Europe/Chisinau', HOSTNAME='fixture-collector')
-NAMES = {'a' * 64: 'fixture-app', 'b' * 64: 'fixture-log-collector'}
+NAMES = {'a' * 64: 'fixture-app', 'b' * 64: 'docker-log-collector-1', 'c' * 64: 'billing-backend-1'}
 LOOP = '127.0.0.1'
 OWNER_LABEL = 'io.logpulse.full-config-test.owner'
 
@@ -73,7 +72,7 @@ MODERN = (
 )
 MALFORMED = '<14>invalid-header sample-208'
 SYSLOG_INPUTS = (14, 2, 1)  # UDP/5140, TCP/5140, TCP/5141
-EXPECTED = sum(SYSLOG_INPUTS) + 5 + 2  # Docker after filtering, OTLP HTTP and gRPC
+EXPECTED = sum(SYSLOG_INPUTS) + 6 + 2  # Docker after filtering, OTLP HTTP and gRPC
 
 
 def request(port, path, data=None):
@@ -195,6 +194,7 @@ def probe(resume):
         '{"time":"2026-12-19T12:15:42.200Z","level":"warn","message":"second","status":404,"path":"/b"}',
         'ERROR: failure', '  at sample:1', 'INFO: exit', 'fallback'])
     append(Path('/fixtures'), 'b' * 64, ['ERROR: self-log'])
+    append(Path('/fixtures'), 'c' * 64, ['INFO: long ' + 'x' * 98304 + ' end'])
     log = {'timeUnixNano': str(time.time_ns()), 'severityNumber': 17, 'severityText': 'ERROR',
            'traceId': '0123456789abcdef0123456789abcdef', 'spanId': '0123456789abcdef',
            'attributes': [{'key': 'example', 'value': {'stringValue': 'fixture-attribute'}}],
@@ -249,6 +249,13 @@ def owned_container(cid, owner, *, running=False):
     return cid
 
 
+def clean_probe(cid, owner):
+    current = owned_container(cid, owner)
+    if docker('inspect', '--format', '{{.State.Running}}', current) == 'true':
+        docker('stop', '--time=12', owned_container(cid, owner, running=True))
+    docker('rm', owned_container(cid, owner))
+
+
 def replay(version, folder, resume):
     here = Path(__file__).resolve()
     db = folder / 'db'
@@ -298,9 +305,9 @@ def replay(version, folder, resume):
             result['errors'] = [line.split('[error]', 1)[1] for line in diag.splitlines() if '[error]' in line]
             return result
         finally:
-            docker('rm', '--force', owned_container(collector, collector_owner))
+            clean_probe(collector, collector_owner)
     finally:
-        docker('rm', '--force', owned_container(fixture, fixture_owner))
+        clean_probe(fixture, fixture_owner)
 
 
 def verify(version, result, require_flat):
@@ -380,7 +387,10 @@ def verify(version, result, require_flat):
           'unparsed frame acquired header fields')
 
     app = [r for r in rows if r.get('program') == 'fixture-app']
-    check(counts.get('tail.4') == 7 + resume and len(app) == 5 + resume, 'Docker line count / DB offset')
+    long = [r for r in rows if r.get('program') == 'billing-backend-1']
+    check(len(long)==1 and long[0].get('message') == 'INFO: long ' + 'x' * 98304 + ' end',
+          'long line from another Compose backend')
+    check(counts.get('tail.4') == 8 + resume and len(app) == 5 + resume, 'Docker line count / DB offset')
     check(all(r.get('facility') == 'daemon' and r.get('source_ip') == LOOP
               and r.get('host') == ENV['HOSTNAME'] and not {'stream', 'log_path', 'log'}.intersection(r)
               for r in app), 'Lua enrichment')
@@ -427,9 +437,12 @@ def verify(version, result, require_flat):
 
 
 def main():
+    if docker('context', 'show') != 'desktop-linux' or docker(
+            'context','inspect','desktop-linux','--format','{{.Endpoints.docker.Host}}') != 'npipe:////./pipe/dockerDesktopLinuxEngine':
+        raise SystemExit('local desktop-linux is required')
     args = sys.argv[1:]
     require_flat = '--require-flat-otlp' in args
-    versions = [v for v in args if v != '--require-flat-otlp'] or list(IMAGES)
+    versions = [v for v in args if v != '--require-flat-otlp'] or ['5.2.2']
     if versions not in (list(IMAGES), ['4.2.2'], ['5.2.2']):
         raise SystemExit('expected [4.2.2] [5.2.2] [--require-flat-otlp]')
     passed = True

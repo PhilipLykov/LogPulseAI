@@ -28,16 +28,16 @@
 -- Cache: container_id → container_name (populated lazily, never evicted)
 local name_cache = {}
 
--- Patterns in the container name that identify the log-collector itself.
--- Events from these containers are dropped to avoid a feedback loop.
-local SELF_PATTERNS = {
-    "%-backend",
-    "%-dashboard",
-    "%-log%-collector",
-    "fluent%-bit",
-    "fluent_bit",
-    "fluentbit",
-}
+-- Only the three services of this Compose project are self-logs.
+-- Another project's backend or dashboard is a monitored application.
+local own_project = os.getenv("LOGPULSE_COMPOSE_PROJECT") or "docker"
+local function self_log(name)
+    if name:sub(1, #own_project) ~= own_project then return false end
+    local suffix = name:sub(#own_project + 1)
+    return suffix:match("^[-_]backend[-_]%d+$")
+        or suffix:match("^[-_]dashboard[-_]%d+$")
+        or suffix:match("^[-_]log%-collector[-_]%d+$")
+end
 
 -- ── Severity alias → canonical syslog name ───────────────────────
 -- Maps common severity/level strings (lowercased) to the canonical
@@ -227,12 +227,7 @@ function enrich_docker(tag, timestamp, record)
     local container_name = name_cache[container_id]
 
     -- ── Drop self-logs (Fluent Bit / log-collector) ─────────────
-    local lower_name = container_name:lower()
-    for _, pat in ipairs(SELF_PATTERNS) do
-        if lower_name:match(pat) then
-            return -1, timestamp, record  -- drop record
-        end
-    end
+    if self_log(container_name) then return -1, timestamp, record end
 
     -- ── Enrich fields ───────────────────────────────────────────
     record["program"] = container_name
