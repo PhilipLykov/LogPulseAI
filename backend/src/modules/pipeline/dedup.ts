@@ -1,4 +1,5 @@
 import { accountingTemplate, accountingRepresentative, type AccountingPeak } from './numericTemplates.js';
+import { undecodableOutput, OUTPUT_NOTICE } from './outputQuality.js';
 import { grpcSuccessTemplate } from './grpcTemplate.js';
 import { media } from './gatewayMedia.js';
 import { isIPv4 } from 'node:net';
@@ -263,7 +264,13 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
     const grpc = groupConnections && !esSystems?.has(event.system_id) && event.log_source_id &&
       event.host && event.program && !event.connector_id && (event.severity == null || event.severity === 'info')
       ? grpcSuccessTemplate(event.message) : undefined;
-    const template = grpc ?? connection?.text ?? access?.text ?? radio?.text ?? accounting?.text ??
+    const minute = groupConnections && !esSystems?.has(event.system_id) && event.log_source_id &&
+      event.host && event.program && !event.connector_id && event.timestamp &&
+      (event.severity == null || event.severity === 'info' || event.severity === 'debug') &&
+      undecodableOutput(event.message) && /(?:Z|[+-]\d{2}(?::?\d\d)?)$/.test(event.timestamp)
+      ? Math.floor(Date.parse(event.timestamp) / 60_000) : NaN;
+    const opaque = Number.isFinite(minute);
+    const template = opaque ? OUTPUT_NOTICE : grpc ?? connection?.text ?? access?.text ?? radio?.text ?? accounting?.text ??
       (clientRecord || accountingReport ? event.message : parameterizeMessage(event.message, normalizeSql));
     // Some forwarders put RFC5424 PROCID in "program" and retain both
     // NILVALUE fields. Merge only identical typed JSON or PAM session
@@ -273,6 +280,7 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
         || /^- - (?:\(?[\w.-]+\)?\[\d+\]: )?pam_unix\([\w.-]+:session\): session (?:opened|closed) for user \S+/.test(event.message))
       ? '<FORWARDED_PID>' : event.program;
     const patternHash = createHash('sha256').update(JSON.stringify([
+      opaque ? ['unreadable-v1', minute, event.facility, event.connector_id] :
       grpc ? ['grpc-call-v1', event.facility, event.connector_id] :
       connection ? ['mqtt-accept-v1', connection.hour, event.facility, event.connector_id] :
         access ? [access.kind, access.hour, event.facility, event.connector_id] :

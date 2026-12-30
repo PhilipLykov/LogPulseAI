@@ -23,6 +23,7 @@
  *  - Custom user-defined regex patterns
  */
 
+import { undecodableOutput, OUTPUT_NOTICE } from '../pipeline/outputQuality.js';
 import type { Knex } from 'knex';
 import { configCache } from './aiConfig.js';
 
@@ -272,10 +273,11 @@ export function filterEventForLlm(
   event: { message: string; severity?: string; host?: string; source_ip?: string; program?: string },
   config: PrivacyFilterConfig,
 ): { message: string; severity?: string; host?: string; source_ip?: string; program?: string } {
-  if (!config.llm_filter_enabled) return event;
+  const message = undecodableOutput(event.message) ? OUTPUT_NOTICE : event.message;
+  if (!config.llm_filter_enabled) return message === event.message ? event : { ...event, message };
 
   return {
-    message: filterText(event.message, config),
+    message: filterText(message, config),
     severity: event.severity,
     host: config.strip_host_field ? undefined : (event.host ? filterText(event.host, config) : event.host),
     source_ip: event.source_ip ? filterText(event.source_ip, config) : event.source_ip,
@@ -292,10 +294,11 @@ export function filterMetaEventForLlm<T extends { message: string }>(
   event: T,
   config: PrivacyFilterConfig,
 ): T {
-  if (!config.llm_filter_enabled) return event;
+  const message = undecodableOutput(event.message) ? OUTPUT_NOTICE : event.message;
+  if (!config.llm_filter_enabled) return message === event.message ? event : { ...event, message };
 
   return {
     ...event,
-    message: filterText(event.message, config),
+    message: filterText(message, config),
   };
 }

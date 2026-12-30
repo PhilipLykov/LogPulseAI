@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Retain unreadable source fragments as events while representing heavily corrupted output as a data quality issue in scoring and summary prompts.
+
 - Reuse scoring work for equivalent structured gRPC calls without losing streamed results, authorization decisions, exact timings or event references.
 
 - Isolate authenticated ingest bursts from the dashboard request limit, count early HTTP failures, and preserve valid batch siblings when PostgreSQL receives NUL or malformed Unicode. See [ingest diagnostics](docs/ingestion-reliability.md).
