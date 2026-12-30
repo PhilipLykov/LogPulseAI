@@ -66,3 +66,30 @@ Track the oldest pending event, the number of eligible rows for a fixed interval
 A redacted event containing a single repaired character still follows the normal analysis path. The event and summary prompts use a data-quality notice for highly corrupted fragments with at least eight Unicode replacement characters, two control markers, at least 25% replacement characters and at least 40% combined corruption. Readable words, status codes and common short conditions prevent this conversion. This is a conservative signal of decoding failure and does not prove that a service is healthy, failed or recovered. It cannot reconstruct the source bytes.
 
 For standard cached scoring, low or missing severity in the same UTC minute may share that notice within the same system, source, host, program, service, address, facility and severity. Events with higher severity or insufficient source identity do not share this new template. The stored event and its delivery digest remain independent. The first repair should be at the producer if a tool streams an archive or other binary file to stdout. Send diagnostic text to the log and direct the payload to its intended file or transport.
+
+## Scheduling during a burst
+
+For PostgreSQL pages of at least 32 rows that reach the existing page budget, the worker checks up to four page lengths of pending events, capped at 20,000. Only after that limit does it select severe and error records. At most one eighth of a page is reserved this way. The normal time and ownership predicates, deferred template exclusions, oldest reserve and outstanding-window reserve remain in force. Older buried records outside the sample must advance through the ordinary queue.
+
+The scheduled time-sliced worker interleaves whole template groups inside each age lane for batches of four or more. Every other turn is reserved for the original order. A higher level or direct evidence of harm in any sibling can promote its group. A low label alone cannot defer an explicit loss of service for another 80 seconds. This does not change event scores, silence or recovery rules, request budgets, cache keys, or retry ownership. A priority match is a scheduling hint and can be wrong in either direction.
+
+## Recovering rejected deliveries
+
+Fluent Bit 5.2.2 stores [rejected chunks](https://docs.fluentbit.io/manual/administration/dead-letter-queue) in its own stream. The [rejection path](https://github.com/fluent/fluent-bit/blob/v5.2.2/src/flb_storage.c) copies encoded records. The [ChunkIO header](https://github.com/fluent/fluent-bit/blob/v5.2.2/lib/chunkio/src/cio_file.c) has primary and shadow lengths and checksums. Keep checksums enabled. Never copy rejected files into the active input spool or run them through filters a second time.
+
+On a Linux host running this repository's standard Docker Compose deployment, run from the repository root with Python 3.11 or newer.
+
+```sh
+sudo python3 -I docker/fluent-bit/recover_rejected.py
+sudo python3 -I docker/fluent-bit/recover_rejected.py --apply
+```
+
+The first command validates files locally. The second sends up to eight stable files per run to the running backend at loopback port 3000, using the running collector's existing feed configuration. It requires the default Compose container, mount and host network. Dry runs never post. A missing rejected folder under an existing buffer means there are no saved files. The worker ignores new files for 90 seconds and holds files over 24 hours for review. It rotates past failing files, leaves the original files under collector management and stores only a progress cursor and file identities in /var/lib/logpulse-recovery. Filesystem state is an optimization. After loss of that state the backend still checks the same delivery.
+
+The worker accepts verified zero-metadata chunks up to 16 MiB, a restricted MessagePack subset with UTF-8 strings, at most 65,536 records and 48 MiB of encoded JSON. It reproduces the native HTTP microsecond clock. Unknown extensions, floats, invalid text, ambiguous keys, incomplete records and damaged checksums require review. Do not split a failed file manually. Splitting can change multiline and duplicate semantics.
+
+POST /api/v1/ingest/replay requires an authorized ingestion key and the complete array. No partial success is allowed. Unmatched rows, missing or unstable clocks and corrections that depend on replay time hold the flush. PostgreSQL commits an immutable audit receipt in the same transaction as the normal per-event conflict checks. Repeat submissions of the same flush receive the receipt even when the first response was lost. Replays skip source discovery. Verify `rejected=0`, the input count, receipt and insertion totals before counting a file as complete. A repeat may have zero insertions. Do not add inserted and repeated counts to collector traffic as new arrivals.
+
+Check the worker's JSON reports for `held`, `pending`, `committed`, and `inserted`. For held files keep a protected copy before the collector reaches its storage limit. Verify source selection, time zones, redaction, retention and parsing policy against the original feed before operator-assisted reconciliation. The receipt protects retries of an identical replay. Normal ingestion that previously committed under a different configuration can have different delivery keys. This mechanism cannot reconstruct payloads discarded before disk retention or guarantee recovery after eviction. It cannot recover lost UDP datagrams upstream.
+
+Run `python -B docker/fluent-bit/test_recover_rejected.py` for offline checks, and the backend ingestion and scheduling suites for transaction and ordering regressions.

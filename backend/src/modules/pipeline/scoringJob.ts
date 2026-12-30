@@ -1,3 +1,4 @@
+import { prioritizeGroups, reviewPriority } from './reviewPriority.js';
 import { excludesFromAnalysis } from './normalBehavior.js';
 import { topologyContext } from '../attention/windows.js';
 import { IMPACT_POLICY, sourceScope, type SourceInfo } from '../llm/sourceScope.js';
@@ -180,8 +181,9 @@ function canPackHistoricalTail(
  * Reorder complete groups only, never split the ownership of a template. */
 export function mixByAge<T extends { eventIds: string[] }>(
   groups: T[], timestamp: (id: string) => number, now: number, liveFrom?: string,
+  priority?: (id: string) => ReturnType<typeof reviewPriority>,
 ): T[] {
-  const live: T[] = [], due: T[] = [], history: T[] = [];
+  let live: T[] = [], due: T[] = [], history: T[] = [];
   // The PG page places due rows before its oldest reserve. A pass may end
   // after only one request. Share the existing non-live positions between
   // those lanes so an overdue window cannot consume every historical slot.
@@ -197,7 +199,12 @@ export function mixByAge<T extends { eventIds: string[] }>(
     (newest >= cutoff ? live : newest < start ? history : due).push(g);
   }
   if (live.length === groups.length || history.length === groups.length || due.length === groups.length) {
-    return groups;
+    return priority ? prioritizeGroups(groups, priority) : groups;
+  }
+  if (priority) {
+    live = prioritizeGroups(live, priority);
+    due = prioritizeGroups(due, priority);
+    history = prioritizeGroups(history, priority);
   }
   const out: T[] = [];
   let l = 0, h = 0, d = 0;
@@ -224,7 +231,7 @@ export function liveBatchDeadline(
   for (const rep of group) {
     for (const id of rep.eventIds) {
       const event = events.get(id);
-      if (!event || !/^(info|debug|notice)$/i.test(event.severity ?? '')) return now;
+      if (!event || !/^(info|debug|notice)$/i.test(event.severity ?? '') || reviewPriority(event)) return now;
       const received = event.received_at ? new Date(event.received_at).getTime() : NaN;
       const stamp = Date.parse(event.timestamp);
       if (!Number.isFinite(received) || !Number.isFinite(stamp) || received > now || stamp > now) return now;
@@ -987,7 +994,8 @@ export async function runPerEventScoringJob(
     }
     if (sliced && batchSize >= 4) {
       for (const [id, group] of batches) {
-        batches.set(id, mixByAge(group, eid => Date.parse(eventMap.get(eid)?.timestamp), now, recentStarts.get(id)));
+        batches.set(id, mixByAge(group, eid => Date.parse(eventMap.get(eid)?.timestamp), now, recentStarts.get(id),
+          scheduled ? eid => reviewPriority(eventMap.get(eid)) : undefined));
       }
     }
     for (const id of deferred) if (!batches.has(id)) deferred.delete(id);

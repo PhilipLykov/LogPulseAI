@@ -534,7 +534,17 @@ export class PgEventSource implements EventSource {
         .orderBy('events.timestamp','asc').orderBy('id','asc').limit(reserve)
       : [];
     const seen = new Set<string>();
-    return [...due, ...oldest, ...newest].filter(row => {
+    // Look beyond a burst of low-level arrivals. Filter AFTER a bounded
+    // index walk, never search an entire retention period for a rare level.
+    // The first two reserves are untouchable, newest still has >= 3/8.
+    const extra = systemId && limit >= 32 && oldest.length + newest.length === limit
+      ? await this.db.from(query.clone().orderBy('events.timestamp','desc').orderBy('id','desc')
+          .limit(Math.min(20000, 4 * limit)).as('sample'))
+        .whereIn('severity', ['critical','alert','emergency','error'])
+        .orderByRaw("CASE WHEN severity='error' THEN 1 ELSE 0 END")
+        .orderBy('timestamp','desc').orderBy('id','desc').limit(Math.floor(limit / 8))
+      : [];
+    return [...due, ...oldest, ...extra, ...newest].filter(row => {
       const id = key(row);
       if (seen.has(id)) return false;
       seen.add(id);

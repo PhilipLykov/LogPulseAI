@@ -1,5 +1,7 @@
 # LogPulse AI
 
+[Delivery, queue priorities and recovery of rejected Fluent Bit batches](docs/ingestion-reliability.md)
+
 **AI-Powered Log Intelligence and SIEM Platform with MITRE ATT&CK Mapping**
 
 LogPulse AI transforms raw log streams into actionable security and operational intelligence. It continuously collects, normalizes, and stores log events from any source, then applies multi-dimensional AI analysis to surface threats, predict failures, and detect anomalies — with optional MITRE ATT&CK technique identification and confidence scoring — all through an intuitive real-time dashboard.

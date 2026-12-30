@@ -136,9 +136,9 @@ test('real HTTP handler with embedded PostgreSQL counts inserts, rejects and bot
     }
     assert.equal((await loadPrecisionBoundary(db)).through,future);
   });
-  const request = async(body:unknown, authorizedFeed=false) => {
+  const request = async(body:unknown, authorizedFeed=false, replay=false) => {
     let status=0;
-    const res=await handle({body,ip:'192.0.2.1',apiKey:authorizedFeed ? {id:'test'} : null},{
+    const res=await handle({body,routeOptions:{url:replay?'/api/v1/ingest/replay':'/api/v1/ingest'},ip:'192.0.2.1',apiKey:authorizedFeed ? {id:'test'} : null},{
       code(n:number){status=n;return this;},send(v:unknown){return v;},
     });
     return {status,...res};
@@ -487,6 +487,30 @@ test('real HTTP handler with embedded PostgreSQL counts inserts, rejects and bot
       assert.equal(retry.inserted,0);
     }
     assert.equal((await db('events').where({program:'postgres'})).length,3);
+  });
+  await t.test('collector recovery holds partial flushes, recovers lost replies and rolls receipts back', async()=>{
+    await pg.exec('CREATE TABLE audit_log(id uuid PRIMARY KEY,actor text,action text,resource_type text,resource_id text,details jsonb)');
+    const row = {...base,timestamp:'2026-04-16T10:00:05.123456Z',message:'dlq first'};
+    const replay = (rows:unknown[]) => request(structuredClone(rows),true,true);
+    assert.equal((await request([row],false,true)).status,403);
+    for (const bad of [{host:'no-match'},{timestamp:'bad'},{timestamp:'2099-01-01T00:00:00.000000Z'},
+      {message:' '},{collector:'other'},{timestamp:'2026-02-31T00:00:00.000000Z'}]) {
+      assert.equal((await replay([row,{...row,...bad}])).status,422);
+    }
+    assert.equal(await db('events').where({message:row.message}).first(),undefined);
+    assert.equal((await request([{...row}],true)).inserted,1);
+    const batch=[row,...Array.from({length:128},(_,i)=>({...row,message:'dlq item '+i})),row];
+    await pg.exec("ALTER TABLE events ADD CONSTRAINT fail_dlq CHECK (message <> 'dlq item 127')");
+    assert.equal((await replay(batch)).status,500);
+    assert.equal(await db('audit_log').first(),undefined);
+    assert.equal(await db('events').whereLike('message','dlq item%').first(),undefined);
+    await pg.exec("ALTER TABLE events DROP CONSTRAINT fail_dlq");
+    const sent=await replay(batch);
+    assert.deepEqual([sent.status,sent.inserted,sent.duplicates,sent.records],[200,128,2,130]);
+    const again=await replay(batch);
+    assert.deepEqual([again.already_committed,again.inserted,again.receipt],[true,0,sent.receipt]);
+    assert.equal((await db('audit_log').select('*')).length,1);
+    assert.equal((await db('events').whereLike('message','dlq %')).length,129);
   });
   await t.test('a source deleted after routing cannot create an orphan or commit a partial batch',async()=>{
     const other={...base,host:'second-host',message:'other system'};

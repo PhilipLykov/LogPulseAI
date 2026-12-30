@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Give potential failures earlier scoring turns under load while preserving historical, overdue and regular work.
+- Recover retained Fluent Bit 5.2.2 deliveries through a strict replay endpoint with atomic PostgreSQL receipts and a bounded host tool.
+
 - Share historical scoring capacity between due windows and the oldest eligible rows while preserving the live share and whole template groups.
 
 - Accept compact Fluent Bit flushes beyond 8,192 events after API key authorization, preserving atomic writes, existing body limits and idempotent replay.

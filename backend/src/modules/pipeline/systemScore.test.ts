@@ -233,6 +233,13 @@ test('PG window evidence, re-evaluation and dashboard', async t => {
     assert.equal(all.length, 503);
     assert.equal(all[0].service, 'service-a');
     assert.equal(all[0].source_ip, '192.0.2.1');
+    await db('events').where({id:'440'}).update({severity:'critical'});
+    await db('events').where({id:'441'}).update({severity:'alert', acknowledged_at:db.fn.now()});
+    const priority = (await source.getUnscoredEvents('a',32)).map(e=>e.id);
+    assert.ok(priority.includes('440') && priority.includes('1') && priority.includes('quiet'));
+    assert.ok(!priority.includes('441'));
+    assert.equal(new Set(priority).size,32);
+    await db('events').whereIn('id',['440','441']).update({severity:null,acknowledged_at:null});
   });
   await t.test('sustained failures are grouped by unit or port, never by unrelated messages', async () => {
     process.env.LOGPULSE_SCORE_MODE = 'guarded';

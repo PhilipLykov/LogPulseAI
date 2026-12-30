@@ -1,6 +1,7 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { v4 as uuidv4 } from 'uuid';
+import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
+import { createHash } from 'node:crypto';
 import { getDb } from '../../db/index.js';
 import { requireAuth } from '../../middleware/auth.js';
 import { PERMISSIONS } from '../../middleware/permissions.js';
@@ -135,10 +136,20 @@ function boundedBatch(handle: (
 export async function registerIngestRoutes(app: FastifyInstance): Promise<void> {
   const boundary = await loadPrecisionBoundary(getDb());
   startFlowSnapshot(app);
-  app.post(
-    '/api/v1/ingest',
-    { ...ingestHttp(), preHandler: requireAuth(PERMISSIONS.INGEST) },
-    boundedBatch(async (request, reply, rawEntries) => {
+  const replayPath = '/api/v1/ingest/replay';
+  const handler = boundedBatch(async (request, reply, rawEntries) => {
+      // A separate path fails closed on older backends. Only a configured
+      // API key can replay a complete collector flush. Hash before adapting.
+      const replay = request.routeOptions?.url === replayPath;
+      if (replay && !request.apiKey) return reply.code(403).send({error:'Ingestion key required.'});
+      if (replay && (!Array.isArray(request.body) || !rawEntries.every(row => {
+        const value = row as IngestEntry;
+        return value?.collector === 'fluent-bit' && typeof value.timestamp === 'string' &&
+          /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{6}Z$/.test(value.timestamp) &&
+          Number.isFinite(Date.parse(value.timestamp)) &&
+          new Date(value.timestamp).toISOString() === value.timestamp.slice(0,23) + 'Z';
+      }))) return reply.code(422).send({error:'Expected a complete timestamped Fluent Bit flush.'});
+      const receipt = replay ? createHash('sha256').update(JSON.stringify(rawEntries)).digest('hex') : undefined;
       const flow = newFlow();
       flow.raw = rawEntries.length;
       flow.batches = 1;
@@ -153,6 +164,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
           ? (typeof cfgRow.value === 'string' ? JSON.parse(cfgRow.value) : cfgRow.value) ?? {}
           : {};
       } catch (err) {
+        if (replay) return reply.code(503).send({error:'Replay configuration unavailable.'});
         app.log.warn(`[${localTimestamp()}] Pipeline config read failed, using defaults: ${err}`);
       }
 
@@ -175,6 +187,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
         try {
           sourceHints = await getSourceHints(db);
         } catch {
+          if (replay) return reply.code(503).send({error:'Replay source hints unavailable.'});
           // Without a reliable rule set, keep all original records separate.
         }
         const before = entries.length;
@@ -208,6 +221,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
           }
         }
       } catch {
+        if (replay) return reply.code(503).send({error:'Replay clock settings unavailable.'});
         // Non-critical — proceed without timezone correction
       }
 
@@ -392,11 +406,31 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
           'Future timestamps clamped in ingest batch');
       }
 
+      // A normal 200 may cover partial acceptance. Never acknowledge a
+      // replay that depends on a new wall clock or drops even one record.
+      if (replay && (rejected || !accepted || futureClamped || flow.unstable_time ||
+          flow.corrected || flow.syslog_clock_fallback || accepted !== entries.length)) {
+        return reply.code(422).send({error:'Replay requires review. No rows committed.', rejected});
+      }
       // Batch insert inside a transaction (all-or-nothing)
       if (unique.length > 0) {
         try {
           const persisted = await db.transaction(async (trx) => {
             if (!await lockBatchSources(trx, unique)) return false;
+            if (receipt) {
+              // The immutable PK serializes concurrent attempts. A failed
+              // insert rolls back the receipt together with the entire flush.
+              const id = uuidv5('logpulse:collector:replay:v1:' + receipt, uuidv5.URL);
+              const claimed = await trx('audit_log').insert({
+                id, actor:request.apiKey!.id, action:'replay', resource_type:'collector_flush',
+                resource_id:receipt, details:JSON.stringify({records:flow.raw,accepted}),
+              }).onConflict('id').ignore().returning('id');
+              if (!claimed.length) {
+                const done = await trx('audit_log').where({id,resource_id:receipt,action:'replay'}).first('id');
+                if (!done) throw new Error('Inconsistent replay receipt');
+                return 'seen';
+              }
+            }
             const CHUNK_SIZE = 100;
             for (let i = 0; i < unique.length; i += CHUNK_SIZE) {
               const pending = await precision.excludeLegacy(trx,unique.slice(i, i + CHUNK_SIZE));
@@ -410,6 +444,9 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
               inserted += stored.length;
             }
             return true;
+          });
+          if (persisted === 'seen') return reply.code(200).send({
+            receipt, records:flow.raw, already_committed:true, inserted:0, rejected:0,
           });
           if (!persisted) {
             invalidateSourceCache();
@@ -428,7 +465,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
       }
 
       // Flush discovery buffer (non-blocking, fire-and-forget)
-      if (discoveryRows.length > 0) {
+      if (discoveryRows.length > 0 && !replay) {
         db.batchInsert('discovery_buffer',discoveryRows,250)
           .catch(() => {
             ingestLedger.record({ discovery_failures: 1 });
@@ -459,7 +496,10 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
         response.errors = errors;
       }
 
-      return reply.code(accepted > 0 ? 200 : 400).send(response);
-    }),
-  );
+      return reply.code(accepted > 0 ? 200 : 400).send(receipt
+        ? {...response, receipt, records:flow.raw, already_committed:false} : response);
+    });
+  for (const path of ['/api/v1/ingest', replayPath]) {
+    app.post(path, { ...ingestHttp(), preHandler: requireAuth(PERMISSIONS.INGEST) }, handler);
+  }
 }
