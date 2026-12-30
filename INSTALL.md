@@ -947,9 +947,12 @@ docker compose exec backend sh -c "ls -la /app/data/backups/"
 
 ## 14. Environment Variable Reference
 
+See [hybrid TLS, SSH and certificate verification](docs/transport-security.md) for existing encrypted connections, runtime checks and PostgreSQL compatibility.
+
 | Variable | Required | Default | Description |
 |----------|----------|---------|-------------|
 | `DB_HOST` | **Yes** | `localhost` | PostgreSQL hostname (set to `postgres` for bundled DB) |
+| `LOGPULSE_TLS_GROUPS` | No | `prefer-hybrid` | Prefer X25519MLKEM768 on existing Node TLS connections. Use `native` for runtime defaults. |
 | `DB_PASSWORD` | **Yes** | — | PostgreSQL password |
 | `DB_NAME` | No | `logpulse_ai` | Database name |
 | `DB_USER` | No | `syslog_ai` | Database username |

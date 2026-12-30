@@ -7,6 +7,9 @@
  */
 import 'dotenv/config';
 import type { Knex } from 'knex';
+import { initializeTls } from './src/config/tlsPolicy.js';
+
+initializeTls();
 
 const config: Knex.Config = {
   client: 'pg',

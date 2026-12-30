@@ -1,4 +1,5 @@
 import { config, localTimestamp } from './config/index.js';
+import { initializeTls } from './config/tlsPolicy.js';
 import { initDb, closeDb } from './db/index.js';
 import { ensureAdminKey } from './middleware/apiKeys.js';
 import { ensureAdminUser } from './middleware/bootstrapAdmin.js';
@@ -24,6 +25,8 @@ function envIntervalMs(value: string | undefined, fallback: number): number {
 
 async function main(): Promise<void> {
   console.log(`[${localTimestamp()}] Starting LogPulse AI backend…`);
+
+  initializeTls();
 
   // 1. Initialize database (run migrations + seeds)
   await initDb();

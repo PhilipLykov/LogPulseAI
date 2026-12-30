@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Prefer hybrid ML-KEM key exchange on existing Node TLS connections. Verify OpenSSL support when building the backend and preserve classical peers, certificate checks and unencrypted transports.
+
 - Keep Telegram delivery tied to the incident after the last eight examples rotate. Recheck task outcomes before delivery, including retries, and retain independent confirmed losses during cooldown.
 - Separate a recurring scheduled task failure from confirmed service impact. Include slower schedules and break the series on later completions. Apply the same evidence range to reassessment and incident attribution.
 - Bound the Telegram evidence query by system and event time before looking up individual scores.

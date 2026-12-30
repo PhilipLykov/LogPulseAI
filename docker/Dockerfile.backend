@@ -21,6 +21,9 @@ RUN addgroup -S appgroup && adduser -S appuser -G appgroup
 WORKDIR /app
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/package.json ./
+# Verify the production Node binary itself, including its bundled OpenSSL.
+# No sockets, credentials or application configuration are used during build.
+RUN node --input-type=module -e "import tls from 'node:tls'; import {PREFERRED_GROUPS} from './dist/config/tlsPolicy.js'; tls.createSecureContext({ecdhCurve:PREFERRED_GROUPS})"
 COPY --from=builder /app/package-lock.json* ./
 
 # Install only production dependencies (smaller image, no devDependencies)
