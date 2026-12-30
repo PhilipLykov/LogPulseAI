@@ -49,6 +49,12 @@ The key ignores the top-level request UUID and the order of distinct top-level o
 
 Check the per-event queue with a fixed time cohort. At the same time count the new arrivals and the number of records published in a short rolling period. A count of waiting windows can lag progress on individual events because one pending row can still block completion of its window.
 
+## Keep historical work moving
+
+A PostgreSQL scoring page can include a due window, the oldest reserve and recent arrivals. When those lanes are busy a short pass might publish only the first few requests. Scheduled batches of four or more representatives continue to serve three fresh groups per non-fresh position while both are available. Within the non-fresh positions alternate groups older than the selected window start with those in the due range. A group follows its newest member. Each lane keeps its original order, unused slots remain available, and the worker never splits a group to meet a ratio. At the default size of 40, fully occupied lanes contribute 30 fresh, five oldest and five due representatives.
+
+Compare a fixed oldest interval over time. An overall falling backlog or the number of events older than an hour can conceal starvation of the oldest day.
+
 ## Waiting windows
 
 For PostgreSQL meta-analysis a pending event in a window blocks publication. The worker checks the half-open interval for one eligible pending event before it joins scores and ranks examples. This preflight and the full evidence calculation use the same repeatable-read transaction and normal-behavior masks. Acknowledged events never block the window. If the preflight finds a pending event, the worker defers the job and leaves scores untouched. Ready windows still use the full evidence calculation and its exact pending count. A timeout or database error is never evidence that a window is ready.

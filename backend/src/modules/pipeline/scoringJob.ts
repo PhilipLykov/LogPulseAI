@@ -179,22 +179,32 @@ function canPackHistoricalTail(
  * let those representatives consume every request before the time slice ends.
  * Reorder complete groups only, never split the ownership of a template. */
 export function mixByAge<T extends { eventIds: string[] }>(
-  groups: T[], timestamp: (id: string) => number, now: number, _liveFrom?: string,
+  groups: T[], timestamp: (id: string) => number, now: number, liveFrom?: string,
 ): T[] {
-  const live: T[] = [], older: T[] = [];
-  // liveFrom protects due windows in the SQL selection and when packing
-  // historical tails. An overdue window must not extend the fresh bucket
-  // back by hours and leave new templates at the end of every slice.
+  const live: T[] = [], due: T[] = [], history: T[] = [];
+  // The PG page places due rows before its oldest reserve. A pass may end
+  // after only one request. Share the existing non-live positions between
+  // those lanes so an overdue window cannot consume every historical slot.
   const cutoff = now - 15 * 60_000;
+  const start = liveFrom ? Date.parse(liveFrom) : NaN;
   for (const g of groups) {
-    const recent = g.eventIds.some(id => timestamp(id) >= cutoff);
-    (recent ? live : older).push(g);
+    let newest = -Infinity;
+    for (const id of g.eventIds) {
+      const value = timestamp(id);
+      if (value > newest) newest = value;
+      if (newest >= cutoff) break;
+    }
+    (newest >= cutoff ? live : newest < start ? history : due).push(g);
   }
-  if (!live.length || !older.length) return groups;
+  if (live.length === groups.length || history.length === groups.length || due.length === groups.length) {
+    return groups;
+  }
   const out: T[] = [];
-  for (let l=0, o=0; l < live.length || o < older.length;) {
-    for (let n=0; n<3 && l<live.length; n++) out.push(live[l++]);
-    if (o < older.length) out.push(older[o++]);
+  let l = 0, h = 0, d = 0;
+  while (l < live.length || h < history.length || d < due.length) {
+    for (let n = 0; n < 3 && l < live.length; n++) out.push(live[l++]);
+    if (h < history.length && (h <= d || d === due.length)) out.push(history[h++]);
+    else if (d < due.length) out.push(due[d++]);
   }
   return out;
 }
@@ -977,7 +987,7 @@ export async function runPerEventScoringJob(
     }
     if (sliced && batchSize >= 4) {
       for (const [id, group] of batches) {
-        batches.set(id, mixByAge(group, eid => Date.parse(eventMap.get(eid)?.timestamp), now));
+        batches.set(id, mixByAge(group, eid => Date.parse(eventMap.get(eid)?.timestamp), now, recentStarts.get(id)));
       }
     }
     for (const id of deferred) if (!batches.has(id)) deferred.delete(id);

@@ -23,6 +23,41 @@ it('mixes recent and old templates inside the same request without losing shared
   assert.deepEqual(mixByAge(old, () => now-86_400_000, now),old);
 });
 
+it('a due page cannot occupy the oldest reserve when time slices end mid-page', () => {
+  const now = Date.parse('2026-12-20T03:00:00Z');
+  const boundary = now - 65 * 60_000;
+  const group = (label: string, count: number) =>
+    Array.from({length:count}, (_, i) => ({eventIds:[label+i]}));
+  const due = group('d',1250), history = group('h',1250), live = group('l',2500);
+  const stamp = (id:string) => id[0]==='l' ? now : id[0]==='h' ? boundary-1 : boundary;
+  const all = [...due, ...history, ...live];
+  const mixed = mixByAge(all, stamp, now, new Date(boundary).toISOString());
+  assert.equal(mixed.length,all.length);
+  assert.equal(new Set(mixed).size,all.length);
+  assert.ok(mixed.every(g=>all.includes(g)));
+  for (let start=0;start<200;start+=40) {
+    const page = mixed.slice(start,start+40);
+    for (const [kind,size] of [['l',30],['d',5],['h',5]] as const) {
+      assert.equal(page.filter(g=>g.eventIds[0][0]===kind).length,size);
+    }
+  }
+  assert.deepEqual(mixed.filter(g=>g.eventIds[0][0]==='h'),history);
+  assert.deepEqual(mixed.filter(g=>g.eventIds[0][0]==='d'),due);
+  assert.deepEqual(mixed.filter(g=>g.eventIds[0][0]==='l'),live);
+});
+
+it('a shared group follows its newest member and lanes lend all unused capacity', () => {
+  const now = Date.parse('2026-12-20T03:00:00Z');
+  const boundary = now - 3_600_000;
+  const start = new Date(boundary).toISOString();
+  const stamp = (id:string) => id==='new' ? now : id==='due' ? boundary : boundary-1;
+  const old={eventIds:['old']}, overdue={eventIds:['old','due']}, fresh={eventIds:['due','new']};
+  assert.deepEqual(mixByAge([overdue,old,fresh],stamp,now,start),[fresh,old,overdue]);
+  assert.deepEqual(mixByAge([overdue,old],stamp,now,start),[old,overdue]);
+  assert.deepEqual(mixByAge([overdue,old],stamp,now,'invalid'),[overdue,old]);
+  assert.deepEqual(mixByAge([overdue,old],stamp,now),[overdue,old]);
+});
+
 it('an old due window cannot turn the entire backlog into fresh work', () => {
   const now = Date.parse('2026-12-20T03:00:00Z');
   const from = now - 2 * 60 * 60_000;
