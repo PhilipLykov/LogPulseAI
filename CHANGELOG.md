@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Accept compact Fluent Bit flushes beyond 8,192 events after API key authorization, preserving atomic writes, existing body limits and idempotent replay.
+
 - Defer blocked PostgreSQL windows after the first eligible pending event, retaining the same snapshot, acknowledgement policy and normal-behavior rules.
 
 - Persist Fluent Bit deliveries and rejected chunks within disk limits. Raise the Docker tail buffer, preserve other projects’ services and verify replay across a restart.

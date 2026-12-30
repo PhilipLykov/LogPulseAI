@@ -136,9 +136,9 @@ test('real HTTP handler with embedded PostgreSQL counts inserts, rejects and bot
     }
     assert.equal((await loadPrecisionBoundary(db)).through,future);
   });
-  const request = async(body:unknown) => {
+  const request = async(body:unknown, authorizedFeed=false) => {
     let status=0;
-    const res=await handle({body,ip:'192.0.2.1'},{
+    const res=await handle({body,ip:'192.0.2.1',apiKey:authorizedFeed ? {id:'test'} : null},{
       code(n:number){status=n;return this;},send(v:unknown){return v;},
     });
     return {status,...res};
@@ -198,6 +198,41 @@ test('real HTTP handler with embedded PostgreSQL counts inserts, rejects and bot
   const source=totals.sources[0];
   assert.equal(source.previously_seen,expectedReplay);
   assert.equal(source.accepted-source.previously_seen-source.within_batch,totals.totals.inserted);
+
+  await t.test('large key-authenticated collector flushes stay atomic and idempotent', async t => {
+    const repeated=Array(8193).fill(base);
+    assert.equal((await request([...repeated,{...base,collector:'other'}],true)).status,400);
+    assert.equal((await request(Array(65_537).fill(base),true)).status,400);
+    const items=Array.from({length:9100},(_,i)=>({...base,message:'large delivery '+i}));
+    const events=[...items,items[0],{...base,message:'large delivery end\0marker'}];
+    const before=ingestLedger.snapshot().totals;
+    await pg.exec("ALTER TABLE events ADD CONSTRAINT reject_end CHECK (message NOT LIKE 'large delivery end%')");
+    assert.equal((await request(events,true)).status,500);
+    assert.equal((await db('events').whereLike('message','large delivery%').first()),undefined);
+    await pg.exec('ALTER TABLE events DROP CONSTRAINT reject_end');
+    const start=performance.now();
+    const sent=await request(events,true);
+    const wrote=performance.now();
+    assert.deepEqual(sent,{status:200,accepted:9102,inserted:9101,duplicates:1,rejected:0,unicode_repaired:1});
+    const retry=await request(events,true);
+    assert.equal(retry.inserted,0);
+    assert.equal(retry.duplicates,9102);
+    t.diagnostic('PGlite 9102 collector records '+Math.round(wrote-start)+' ms, replay '+Math.round(performance.now()-wrote)+' ms');
+    const end=await db('events').where({message:'large delivery end␀marker'}).first();
+    assert.ok(end);
+    const after=ingestLedger.snapshot().totals;
+    assert.equal(after.large_flushes-before.large_flushes,2);
+    assert.equal(after.aborted-before.aborted,9102);
+    assert.equal(after.within_batch-before.within_batch,2);
+    assert.equal(after.previously_seen-before.previously_seen,9101);
+    // Start both requests before their first asynchronous configuration query.
+    const active=[request(repeated,true),request(repeated,true)];
+    assert.equal((await request(repeated,true)).status,503);
+    assert.equal((await request([base])).status,200);
+    assert.deepEqual((await Promise.all(active)).map(r=>r.status),[200,200]);
+    assert.equal((await request(repeated,true)).status,200);
+    assert.equal(ingestLedger.snapshot().totals.large_deferred-before.large_deferred,1);
+  });
 
   await t.test('original Docker clocks and request IDs survive in counts only, before JSON expansion',async t=>{
     const { invalidateSourceCache } = await import('./sourceMatch.js');

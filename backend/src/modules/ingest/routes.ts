@@ -1,4 +1,5 @@
-import type { FastifyInstance } from 'fastify';
+import { setImmediate as yieldTurn } from 'node:timers/promises';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { v4 as uuidv4 } from 'uuid';
 import { getDb } from '../../db/index.js';
 import { requireAuth } from '../../middleware/auth.js';
@@ -23,6 +24,7 @@ const MAX_BATCH_SIZE = 1000;
 // A collector flush may exceed the public API limit during retries. Keep the
 // HTTP body limit and a separate hard cap, with small SQL inserts throughout.
 const MAX_COLLECTOR_BATCH = 8192;
+const MAX_AUTHENTICATED_FLUSH = 65_536;
 
 // In-memory only. Multiline spreads the head's properties, and every JSON
 // line inherits its envelope's index. A symbol cannot arrive from the wire,
@@ -82,6 +84,47 @@ function normalizeMessageFieldForMultiline(entry: unknown): unknown {
   return { ...obj, message: alias };
 }
 
+// The auth pre-handler runs before this wrapper. A tag alone never grants the
+// extended budget. Keep one transaction and one clock across the entire flush.
+function boundedBatch(handle: (
+  request: FastifyRequest, reply: FastifyReply, entries: unknown[],
+) => Promise<unknown>) {
+  let busy = 0;
+  return async (request: FastifyRequest, reply: FastifyReply) => {
+    const entries = extractEntries(request.body);
+    if (!entries) {
+      ingestLedger.record({ bad_requests: 1 });
+      return reply.code(400).send({
+        error: 'Request body must be: {"events":[...]}, a JSON array [...], or a single event object.',
+      });
+    }
+    const collector = entries.length > MAX_BATCH_SIZE &&
+      entries.every(v => v !== null && typeof v === 'object' && !Array.isArray(v) &&
+        (v as IngestEntry).collector === 'fluent-bit');
+    const limit = !collector ? MAX_BATCH_SIZE
+      : request.apiKey ? MAX_AUTHENTICATED_FLUSH : MAX_COLLECTOR_BATCH;
+    if (entries.length > limit) {
+      ingestLedger.record({ oversized: entries.length, bad_requests: 1 });
+      return reply.code(400).send({
+        error: `Batch too large. Maximum ${limit} events per request.`,
+      });
+    }
+    if (entries.length <= MAX_COLLECTOR_BATCH) return handle(request, reply, entries);
+    // Two HTTP workers on the standard collector. Let other large flushes
+    // retry from the spool while small live traffic can still make progress.
+    if (busy >= 2) {
+      ingestLedger.record({ large_deferred: 1 });
+      return reply.code(503).send({ error: 'Large deliveries busy. Retry this batch.' });
+    }
+    busy++;
+    try {
+      return await handle(request, reply, entries);
+    } finally {
+      busy--;
+    }
+  };
+}
+
 /**
  * POST /api/v1/ingest
  *
@@ -95,29 +138,11 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
   app.post(
     '/api/v1/ingest',
     { ...ingestHttp(), preHandler: requireAuth(PERMISSIONS.INGEST) },
-    async (request, reply) => {
-      const rawEntries = extractEntries(request.body);
-
-      if (!rawEntries) {
-        ingestLedger.record({ bad_requests: 1 });
-        return reply.code(400).send({
-          error: 'Request body must be: {"events":[...]}, a JSON array [...], or a single event object.',
-        });
-      }
-
-      const limit = rawEntries.length > MAX_BATCH_SIZE &&
-        rawEntries.every(v => v !== null && typeof v === 'object' && (v as IngestEntry).collector === 'fluent-bit')
-        ? MAX_COLLECTOR_BATCH : MAX_BATCH_SIZE;
-      if (rawEntries.length > limit) {
-        ingestLedger.record({ oversized: rawEntries.length, bad_requests: 1 });
-        return reply.code(400).send({
-          error: `Batch too large. Maximum ${limit} events per request.`,
-        });
-      }
-
+    boundedBatch(async (request, reply, rawEntries) => {
       const flow = newFlow();
       flow.raw = rawEntries.length;
       flow.batches = 1;
+      flow.large_flushes = Number(rawEntries.length > MAX_COLLECTOR_BATCH);
       const db = getDb();
 
       // ── Load pipeline config ────────────────────────────────────
@@ -221,6 +246,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
       const unique: any[] = [];
 
       for (let i = 0; i < entries.length; i++) {
+        if (flow.large_flushes && i && i % 512 === 0) await yieldTurn();
         const entry = entries[i];
 
         // Guard: skip null/undefined/non-object entries
@@ -434,6 +460,6 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
       }
 
       return reply.code(accepted > 0 ? 200 : 400).send(response);
-    },
+    }),
   );
 }
