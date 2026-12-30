@@ -43,6 +43,12 @@ The key ignores the top-level request UUID and the order of distinct top-level o
 
 Check the per-event queue with a fixed time cohort. At the same time count the new arrivals and the number of records published in a short rolling period. A count of waiting windows can lag progress on individual events because one pending row can still block completion of its window.
 
+## Waiting windows
+
+For PostgreSQL meta-analysis a pending event in a window blocks publication. The worker checks the half-open interval for one eligible pending event before it joins scores and ranks examples. This preflight and the full evidence calculation use the same repeatable-read transaction and normal-behavior masks. Acknowledged events never block the window. If the preflight finds a pending event, the worker defers the job and leaves scores untouched. Ready windows still use the full evidence calculation and its exact pending count. A timeout or database error is never evidence that a window is ready.
+
+Track the oldest pending event, the number of eligible rows for a fixed interval, and actual publication times, separately from the count of waiting windows. The quick check reduces work on blocked windows and has a small cost for a ready window. It neither consumes model credits nor changes the number of events needing a score.
+
 ## Unreadable output
 
 A redacted event containing a single repaired character still follows the normal analysis path. The event and summary prompts use a data-quality notice for highly corrupted fragments with at least eight Unicode replacement characters, two control markers, at least 25% replacement characters and at least 40% combined corruption. Readable words, status codes and common short conditions prevent this conversion. This is a conservative signal of decoding failure and does not prove that a service is healthy, failed or recovered. It cannot reconstruct the source bytes.

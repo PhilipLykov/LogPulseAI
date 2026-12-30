@@ -265,8 +265,12 @@ export async function metaAnalyzeWindow(
     if (!source.getWindowEvidence) {
       return { external: true, revision, templates: await loadNormalBehaviorTemplates(trx, system.id) } as const;
     }
+    const filterNormal = revision.masks !== null;
+    if (await source.hasPendingWindowEvents?.(system.id, window.from_ts, window.to_ts, filterNormal)) {
+      throw new WindowNotReadyError(`Window ${windowId} has unscored events. Deferring meta-analysis.`);
+    }
     const data = await source.getWindowEvidence(system.id, window.from_ts, window.to_ts, {
-      limit: effectiveMaxEvents, excludeAcknowledged: effectiveExcludeAcked, filterNormal: revision.masks !== null,
+      limit: effectiveMaxEvents, excludeAcknowledged: effectiveExcludeAcked, filterNormal,
     });
     if (data.active && !data.pending && policy.mode === 'guarded' && system.event_source !== 'elasticsearch') {
       Object.assign(policy, await repeatedFailures(trx, windowId));

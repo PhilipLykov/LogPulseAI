@@ -562,6 +562,35 @@ export class PgEventSource implements EventSource {
     return query;
   }
 
+  private windowMask(filterNormal: boolean) {
+    // Use the same rule scope for both readiness and evidence queries.
+    const ruleSet = filterNormal ? `applicable AS MATERIALIZED (
+      SELECT program_pattern, host_pattern, pattern_regex FROM normal_behavior_templates
+      WHERE enabled AND ${excludesFromAnalysis('normal_behavior_templates')} AND (system_id IS NULL OR system_id = ?)
+    )` : '';
+    const normalFilter = filterNormal
+      ? `AND NOT EXISTS (SELECT 1 FROM applicable n WHERE ${NORMAL_MATCH_SQL})` : '';
+    return { ruleSet, normalFilter };
+  }
+
+  // For a blocked window this needs only one witness from the partial
+  // pending-events index. Match pending_count, including the ACK policy,
+  // within the same snapshot as the full evidence read.
+  async hasPendingWindowEvents(
+    systemId: string, fromTs: string, toTs: string, filterNormal: boolean,
+  ): Promise<boolean> {
+    const { ruleSet, normalFilter } = this.windowMask(filterNormal);
+    const { rows } = await this.db.raw(`
+      ${ruleSet ? 'WITH ' + ruleSet : ''}
+      SELECT 1 FROM events e
+      WHERE e.system_id = ? AND e.timestamp >= ? AND e.timestamp < ?
+        AND e.scored_at IS NULL AND e.acknowledged_at IS NULL
+        ${normalFilter}
+      LIMIT 1
+    `, [...(filterNormal ? [systemId] : []), systemId, fromTs, toTs]);
+    return rows.length > 0;
+  }
+
   /**
    * Compute one snapshot for the entire interval. Keep messages out of the
    * aggregate and sort. Only the selected representatives need their text.
@@ -572,14 +601,7 @@ export class PgEventSource implements EventSource {
     toTs: string,
     opts: { limit: number; excludeAcknowledged: boolean; filterNormal: boolean },
   ): Promise<WindowEvidence> {
-    // Limit the rule scan to this system once per report. Keep it inside
-    // the evidence statement so every match uses the same PG snapshot.
-    const ruleSet = opts.filterNormal ? `applicable AS MATERIALIZED (
-      SELECT program_pattern, host_pattern, pattern_regex FROM normal_behavior_templates
-      WHERE enabled AND ${excludesFromAnalysis('normal_behavior_templates')} AND (system_id IS NULL OR system_id = ?)
-    ),` : '';
-    const normalFilter = opts.filterNormal
-      ? `AND NOT EXISTS (SELECT 1 FROM applicable n WHERE ${NORMAL_MATCH_SQL})` : '';
+    const { ruleSet, normalFilter } = this.windowMask(opts.filterNormal);
     const scores = CRITERIA.map(({ id, slug }) =>
       `COALESCE(MAX(s.score) FILTER (WHERE s.criterion_id = ${id}), 0) AS ${slug}`).join(', ');
     const maxima = CRITERIA.map(({ slug }) =>
@@ -592,7 +614,7 @@ export class PgEventSource implements EventSource {
       `(SELECT id, timestamp FROM representatives WHERE NOT ack AND ${slug} > 0
         ORDER BY ${slug} DESC, ${priority} LIMIT 1)`).join(' UNION ALL ');
     const { rows } = await this.db.raw(`
-      WITH ${ruleSet} per_event AS (
+      WITH ${ruleSet ? ruleSet + ',' : ''} per_event AS (
         SELECT e.id, e.timestamp, COALESCE(e.template_id, e.id) AS group_id,
                e.acknowledged_at IS NOT NULL AS ack, e.scored_at IS NULL AS pending,
                BOOL_OR(s.score_type='${NORMAL_SKIP}') IS TRUE AS omitted,

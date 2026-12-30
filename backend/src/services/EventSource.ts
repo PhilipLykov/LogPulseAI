@@ -217,6 +217,11 @@ export interface EventSource {
     opts?: { limit?: number; excludeAcknowledged?: boolean },
   ): Promise<LogEvent[]>;
 
+  /** Optional fast check for an unacknowledged, eligible event awaiting a score. */
+  hasPendingWindowEvents?(
+    systemId: string, fromTs: string, toTs: string, filterNormal: boolean,
+  ): Promise<boolean>;
+
   /** Storage-side aggregation, when available. */
   getWindowEvidence?(
     systemId: string,
