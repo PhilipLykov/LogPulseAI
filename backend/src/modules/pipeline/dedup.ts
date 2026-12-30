@@ -1,4 +1,5 @@
 import { accountingTemplate, accountingRepresentative, type AccountingPeak } from './numericTemplates.js';
+import { grpcSuccessTemplate } from './grpcTemplate.js';
 import { media } from './gatewayMedia.js';
 import { isIPv4 } from 'node:net';
 import { queueVector } from '../features/vectorStore.js';
@@ -256,7 +257,13 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
     const accountingReport = event.program === 'systemd' && event.message.includes(': Consumed ');
     const accounting = accountingReport && allowMeasurement && !esSystems?.has(event.system_id) && allowMeasurement(event)
       ? accountingTemplate(event) : undefined;
-    const template = connection?.text ?? access?.text ?? radio?.text ?? accounting?.text ??
+    // The transport code cannot establish the application outcome.
+    // Keep every response, permission decision, latency and participant.
+    // Only the order of distinct fields and the trace UUID can vary.
+    const grpc = groupConnections && !esSystems?.has(event.system_id) && event.log_source_id &&
+      event.host && event.program && !event.connector_id && (event.severity == null || event.severity === 'info')
+      ? grpcSuccessTemplate(event.message) : undefined;
+    const template = grpc ?? connection?.text ?? access?.text ?? radio?.text ?? accounting?.text ??
       (clientRecord || accountingReport ? event.message : parameterizeMessage(event.message, normalizeSql));
     // Some forwarders put RFC5424 PROCID in "program" and retain both
     // NILVALUE fields. Merge only identical typed JSON or PAM session
@@ -266,6 +273,7 @@ export function groupTemplateEvents(events: TemplateEvent[], normalizeSql = fals
         || /^- - (?:\(?[\w.-]+\)?\[\d+\]: )?pam_unix\([\w.-]+:session\): session (?:opened|closed) for user \S+/.test(event.message))
       ? '<FORWARDED_PID>' : event.program;
     const patternHash = createHash('sha256').update(JSON.stringify([
+      grpc ? ['grpc-call-v1', event.facility, event.connector_id] :
       connection ? ['mqtt-accept-v1', connection.hour, event.facility, event.connector_id] :
         access ? [access.kind, access.hour, event.facility, event.connector_id] :
         radio?.exactDuration ? ['sort-tick-v1', radio.hour, event.facility] :

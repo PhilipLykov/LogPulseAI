@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Reuse scoring work for equivalent structured gRPC calls without losing streamed results, authorization decisions, exact timings or event references.
+
 - Isolate authenticated ingest bursts from the dashboard request limit, count early HTTP failures, and preserve valid batch siblings when PostgreSQL receives NUL or malformed Unicode. See [ingest diagnostics](docs/ingestion-reliability.md).
 
 - Prefer hybrid ML-KEM key exchange on existing Node TLS connections. Verify OpenSSL support when building the backend and preserve classical peers, certificate checks and unencrypted transports.
