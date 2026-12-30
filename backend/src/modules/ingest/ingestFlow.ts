@@ -20,6 +20,9 @@ const diagnostics = Object.keys(newDiagnostics()) as (keyof ReturnType<typeof ne
 // A fixed-size process-local ledger. Only system IDs and counters, no raw log content.
 export function newFlow() {
   return {
+    http_2xx: 0, http_400: 0, http_401: 0, http_403: 0, http_413: 0, http_429: 0,
+    http_503: 0, http_5xx: 0, http_other: 0, http_aborted: 0, http_timeout: 0, http_ms: 0,
+    unicode_repaired: 0, db_encoding_failures: 0, db_failures: 0, discovery_failures: 0,
     batches: 0, raw: 0, merged: 0, expanded: 0, accepted: 0, inserted: 0,
     within_batch: 0, previously_seen: 0, separated: 0, invalid: 0, blank: 0,
     unmatched: 0, truncated: 0, clamped: 0, corrected: 0,

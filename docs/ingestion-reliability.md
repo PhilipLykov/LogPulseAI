@@ -1,0 +1,22 @@
+# Ingestion reliability
+
+## Delivery boundary
+
+Fluent Bit sends independent batches for active tags. With a one-second flush interval a modest system can generate more than 200 HTTP requests per minute. The ingest endpoint has its own Fastify rate-limit store. A previously authorized X-API-Key from the same IP with a successful batch in the last minute uses a shared per-IP allowance of 100 requests per two seconds. A short window bounds the time to retry. Other ingest requests use 200 per minute per IP. Other API routes retain their existing shared limit. The collector field in a JSON body cannot select a faster bucket.
+
+The in-process rate classifier retains up to 256 recent IP and header digest pairs. It grants no permissions. Authorization, scope, expiry and IP restrictions are checked on each request. A failed credential check evicts the pair. On restart every credential starts in the ordinary ingest bucket. A 429 remains a failed delivery and clients must respect Retry-After. For a larger deployment measure burst size, database capacity and retries before tuning. See the [Fastify plugin](https://github.com/fastify/fastify-rate-limit) and the [Fluent Bit HTTP output](https://github.com/fluent/fluent-bit/blob/v5.2.2/plugins/out_http/http.c).
+
+## PostgreSQL text
+
+Source selection, filtering, redaction and the delivery digest precede the database projection. PostgreSQL text cannot store U+0000. In text columns a visible ␀ replaces it, and an orphan UTF-16 surrogate becomes �. In JSONB the writer marks unrepresentable characters, including those in object keys, with a non-colliding Unicode marker. Valid pairs and literal backslash escapes are preserved. Malformed connector and external identifiers move into the redacted metadata to avoid assigning a synthetic identity. Only the affected representations change. The original wire bytes cannot be reconstructed from the displayed text. A real database error still rolls back the batch and returns an error for retry.
+
+## Reconcile the same intervals
+
+Compare differences for the same running processes. The backend resets its counters on restart and writes an aggregate snapshot every five seconds on Linux to `/dev/shm/logpulse-ingest.json`. Each request contributes its final status, including early rejections. Use the last complete minutes and account for in-flight buffers and snapshot lag.
+
+* Check `http_429`, `http_400`, `http_401`, `http_403`, `http_413`, `http_503`, other `http_5xx`, `http_other`, `http_timeout` and `http_aborted`. An interrupted request may have no final status. Total response time is `http_ms`.
+* Check `db_failures`, the subset `db_encoding_failures`, `discovery_failures` and `unicode_repaired`. Repairs count distinct projected rows per successful batch, including replays. Aborted attempts may count the same records multiple times.
+* For a completed interval verify `accepted = inserted + within_batch + previously_seen`. Inspect blank, invalid, unmatched, oversized and partial results separately. Multiline assembly and structured expansion can change the number of records. The delivery digest and AI grouping serve different purposes.
+* Compare the HTTP output counters in Fluent Bit /api/v1/metrics with /api/v1/storage, tail long-line counters, filter drops and the host UDP receive error counters. A dropped output record is a failed delivery attempt after retry exhaustion or permanent failure. It is not a count of unique missing event IDs. Retain original sender logs to reconcile and replay any missing data.
+* The current collector keeps pending batches in memory. Its persistent tail cursor alone cannot recover those batches after restart. Avoid restarting a collector with pending chunks. An outage exceeding the configured retry budget can still lose messages. Disk buffering and a bounded [dead letter queue](https://docs.fluentbit.io/manual/administration/dead-letter-queue) need separate storage, capacity monitoring and a tested replay procedure.
+* Monitor outstanding window jobs separately from unscored events. Compare a fixed receipt interval over time and exclude acknowledged events from pending counts. Do not mark old work as completed to make the queue shorter.

@@ -7,6 +7,8 @@ import { localTimestamp } from '../../config/index.js';
 import { DeliveryPrecision, loadPrecisionBoundary } from './deliveryPrecision.js';
 import { discardRemainder, hasDeliveryHeader, makeSyslogTimeCorrection, expandStructuredLogs, normalizeEntry, computeNormalizedHash, flattenECS, resolveIngestOrigin, applyTimezoneOffset, applyTimezoneByName, clampFutureTimestamp } from './normalize.js';
 import { redactEvent } from './redact.js';
+import { ingestHttp } from './httpBudget.js';
+import { discoveryFields, storageFields } from './postgresText.js';
 import { matchSource, getSourceHints, invalidateSourceCache, lockBatchSources } from './sourceMatch.js';
 import { ingestLedger, newFlow, DeliveryBatch, startFlowSnapshot } from './ingestFlow.js';
 import { textPrefix } from '../llm/textPrefix.js';
@@ -92,7 +94,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
   startFlowSnapshot(app);
   app.post(
     '/api/v1/ingest',
-    { preHandler: requireAuth(PERMISSIONS.INGEST) },
+    { ...ingestHttp(), preHandler: requireAuth(PERMISSIONS.INGEST) },
     async (request, reply) => {
       const rawEntries = extractEntries(request.body);
 
@@ -195,11 +197,8 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
           discoveryEnabled = true; // default: enabled
         }
       } catch { /* non-critical */ }
-      const discoveryRows: Array<{
-        host: string | null; source_ip: string | null; program: string | null;
-        facility: string | null; severity: string | null;
-        message_sample: string; received_at: string;
-      }> = [];
+      const discoveryRows: ReturnType<typeof discoveryFields>[] = [];
+      const projected = { unicode_repaired: 0 };
 
       let inserted = 0;
       let rejected = 0;
@@ -279,15 +278,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
 
           // Buffer unmatched event for auto-discovery (non-blocking)
           if (discoveryEnabled) {
-            discoveryRows.push({
-              host: normalized.host || null,
-              source_ip: normalized.source_ip || null,
-              program: normalized.program || null,
-              facility: normalized.facility || null,
-              severity: normalized.severity || null,
-              message_sample: textPrefix(redactEvent(normalized).message, 512),
-              received_at: normalized.timestamp || new Date().toISOString(),
-            });
+            discoveryRows.push(discoveryFields(redactEvent(normalized)));
           }
 
           continue;
@@ -354,15 +345,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
         // Buffer catch-all matches for discovery so the grouping engine can
         // suggest more specific systems even when a catch-all source exists.
         if (match.isCatchAll && discoveryEnabled) {
-          discoveryRows.push({
-            host: normalized.host || null,
-            source_ip: normalized.source_ip || null,
-            program: normalized.program || null,
-            facility: normalized.facility || null,
-            severity: normalized.severity || null,
-            message_sample: textPrefix(redacted.message, 512),
-            received_at: normalized.timestamp || new Date().toISOString(),
-          });
+          discoveryRows.push(discoveryFields(redacted));
         }
 
         // 5. Build only one row per independent delivery.
@@ -370,21 +353,10 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
           id: uuidv4(),
           system_id: match.system_id,
           log_source_id: match.log_source_id,
-          connector_id: redacted.connector_id ?? null,
           received_at: receivedAt,
           timestamp: redacted.timestamp,
-          message: redacted.message,
-          severity: redacted.severity ?? null,
-          host: redacted.host ?? null,
-          source_ip: redacted.source_ip ?? null,
-          service: redacted.service ?? null,
-          facility: redacted.facility ?? null,
-          program: redacted.program ?? null,
-          trace_id: redacted.trace_id ?? null,
-          span_id: redacted.span_id ?? null,
-          raw: redacted.raw ? JSON.stringify(redacted.raw) : null,
+          ...storageFields(redacted, projected),
           normalized_hash: normalizedHash,
-          external_id: redacted.external_id ?? null,
         });
       }
 
@@ -419,8 +391,12 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
             return reply.code(503).send({ error: 'Sources changed during ingestion. Retry this batch.' });
           }
         } catch (err) {
-          ingestLedger.record({ aborted: flow.raw, unsuccessful: 1 });
-          app.log.error(`[${localTimestamp()}] Ingest batch insert failed: ${err}`);
+          // Knex errors may include the SQL text of a whole batch.
+          const code = (err as { code?: unknown })?.code;
+          const sqlstate = typeof code === 'string' && /^[0-9A-Z]{5}$/.test(code) ? code : 'unknown';
+          ingestLedger.record({ aborted: flow.raw, unsuccessful: 1, db_failures: 1,
+            db_encoding_failures: Number(sqlstate === '22021' || sqlstate === '22P05') });
+          app.log.error({ sqlstate, records: flow.raw }, 'Ingest batch insert failed');
           return reply.code(500).send({ error: 'Failed to persist events.' });
         }
       }
@@ -428,8 +404,9 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
       // Flush discovery buffer (non-blocking, fire-and-forget)
       if (discoveryRows.length > 0) {
         db.batchInsert('discovery_buffer',discoveryRows,250)
-          .catch((err: any) => {
-            app.log.debug(`[${localTimestamp()}] Discovery buffer insert failed: ${err.message}`);
+          .catch(() => {
+            ingestLedger.record({ discovery_failures: 1 });
+            app.log.debug('Discovery buffer insert failed');
           });
       }
 
@@ -437,18 +414,21 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
       const diagnostics = ingestLedger.recordSources(deliveries);
       const duplicates = accepted - inserted;
       ingestLedger.record({
-        ...flow, ...diagnostics, accepted, inserted, clamped: futureClamped,
+        ...flow, ...projected, ...diagnostics, accepted, inserted, clamped: futureClamped,
         within_batch: accepted - unique.length, previously_seen: unique.length - inserted,
         precise_records: precision.records, precision_splits: precision.splits(unique), legacy_replays: precision.legacyReplays,
         separated: deliveries.separated, partial: Number(!!accepted && !!rejected),
         unsuccessful: Number(!accepted),
       });
       app.log.debug(
-        { accepted, inserted, duplicates, rejected, futureClamped, ip: request.ip },
+        { accepted, inserted, duplicates, rejected, ...projected, futureClamped, ip: request.ip },
         `[${localTimestamp()}] Ingest complete`,
       );
 
-      const response: IngestResponse & { inserted: number; duplicates: number } = { accepted, inserted, duplicates, rejected };
+      const response: IngestResponse & { inserted: number; duplicates: number; unicode_repaired?: number } =
+        { accepted, inserted, duplicates, rejected };
+      // Distinct projected rows in this batch. Replays still need projection.
+      if (projected.unicode_repaired) response.unicode_repaired = projected.unicode_repaired;
       if (errors.length > 0) {
         response.errors = errors;
       }

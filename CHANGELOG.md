@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- Isolate authenticated ingest bursts from the dashboard request limit, count early HTTP failures, and preserve valid batch siblings when PostgreSQL receives NUL or malformed Unicode. See [ingest diagnostics](docs/ingestion-reliability.md).
+
 - Prefer hybrid ML-KEM key exchange on existing Node TLS connections. Verify OpenSSL support when building the backend and preserve classical peers, certificate checks and unencrypted transports.
 
 - Keep Telegram delivery tied to the incident after the last eight examples rotate. Recheck task outcomes before delivery, including retries, and retain independent confirmed losses during cooldown.
