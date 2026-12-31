@@ -534,16 +534,23 @@ export class PgEventSource implements EventSource {
         .orderBy('events.timestamp','asc').orderBy('id','asc').limit(reserve)
       : [];
     const seen = new Set<string>();
-    // Look beyond a burst of low-level arrivals. Filter AFTER a bounded
-    // index walk, never search an entire retention period for a rare level.
+    // On a busy sender a few seconds can bury a failure below 80,000
+    // other rows. Search the full recent interval by severity in that
+    // case. A sparse sender only needs the bounded historical index walk.
     // The first two reserves are untouchable, newest still has >= 3/8.
-    const extra = systemId && limit >= 32 && oldest.length + newest.length === limit
-      ? await this.db.from(query.clone().orderBy('events.timestamp','desc').orderBy('id','desc')
-          .limit(Math.min(20000, 4 * limit)).as('sample'))
-        .whereIn('severity', ['critical','alert','emergency','error'])
+    let extra: typeof newest = [];
+    if (systemId && limit >= 32 && oldest.length + newest.length === limit) {
+      const horizon = now - 30 * 60_000;
+      const busy = Date.parse(newest[newest.length - 1].timestamp) >= horizon;
+      const candidates: Knex.QueryBuilder = busy
+        ? query.clone().where('events.timestamp', '>=', new Date(horizon).toISOString())
+        : this.db.from(query.clone().orderBy('events.timestamp','desc').orderBy('id','desc')
+            .limit(Math.min(20000, 4 * limit)).as('sample'));
+      extra = await candidates.whereIn('severity', ['critical','alert','emergency','error'])
         .orderByRaw("CASE WHEN severity='error' THEN 1 ELSE 0 END")
-        .orderBy('timestamp','desc').orderBy('id','desc').limit(Math.floor(limit / 8))
-      : [];
+        .orderBy(busy ? 'events.timestamp' : 'timestamp',busy ? 'asc' : 'desc')
+        .orderBy('id',busy ? 'asc' : 'desc').limit(Math.floor(limit / 8));
+    }
     return [...due, ...oldest, ...extra, ...newest].filter(row => {
       const id = key(row);
       if (seen.has(id)) return false;

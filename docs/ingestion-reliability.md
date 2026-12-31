@@ -69,7 +69,7 @@ For standard cached scoring, low or missing severity in the same UTC minute may 
 
 ## Scheduling during a burst
 
-For PostgreSQL pages of at least 32 rows that reach the existing page budget, the worker checks up to four page lengths of pending events, capped at 20,000. Only after that limit does it select severe and error records. At most one eighth of a page is reserved this way. The normal time and ownership predicates, deferred template exclusions, oldest reserve and outstanding-window reserve remain in force. Older buried records outside the sample must advance through the ordinary queue.
+On full PostgreSQL pages of at least 32 rows, if the newest portion of the page fits within 30 minutes the priority query covers the entire last 30 minutes of event time. It prefers emergency through critical over errors and takes older records first within each class. This prevents a large low-level burst from hiding an earlier failure. For lower rates the worker checks up to four page lengths, capped at 20,000, before filtering for severity. At most one eighth of a page is reserved this way. The normal time and ownership predicates, deferred template exclusions, oldest reserve and outstanding-window reserve remain in force. Older buried records outside the sample must advance through the ordinary queue.
 
 Evidence checks skip expensive Unicode scans when there is no candidate level, impact or outcome. A standalone successful run or a passing total with zero failures does not get priority solely because its stream was labelled error. Additional failure text remains eligible. This never marks a record as recovered.
 

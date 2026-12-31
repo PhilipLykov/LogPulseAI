@@ -241,6 +241,21 @@ test('PG window evidence, re-evaluation and dashboard', async t => {
     assert.equal(new Set(priority).size,32);
     await db('events').whereIn('id',['440','441']).update({severity:null,acknowledged_at:null});
   });
+  await t.test('a live error buried beyond four pages is visible even during a high-rate burst', async()=>{
+    await pg.exec(`
+      INSERT INTO events(id,system_id,timestamp,message,severity,acknowledged_at)
+      SELECT 'depth-'||n, 'deep', now()-interval '6 minutes'+n*interval '1 millisecond','input',
+        CASE WHEN n=40 THEN 'error' WHEN n=41 THEN 'critical' WHEN n=42 THEN 'alert' ELSE NULL END,
+        CASE WHEN n=42 THEN now() END
+      FROM generate_series(1,1500) AS n
+    `);
+    const page = (await source.getUnscoredEvents('deep',32)).map(e=>e.id);
+    assert.equal(new Set(page).size,32);
+    assert.deepEqual(page.slice(0,8),Array.from({length:8},(_,i)=>'depth-'+(i+1)));
+    assert.deepEqual(page.slice(8,10),['depth-41','depth-40']);
+    assert.ok(page.includes('depth-1500') && !page.includes('depth-42'));
+    await db('events').where({system_id:'deep'}).del();
+  });
   await t.test('sustained failures are grouped by unit or port, never by unrelated messages', async () => {
     process.env.LOGPULSE_SCORE_MODE = 'guarded';
     await pg.exec(`
