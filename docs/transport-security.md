@@ -15,6 +15,14 @@ The policy applies to Node client defaults before database initialization or any
 
 Existing HTTP listeners, HTTP URL schemes, unencrypted collectors, database connections without TLS and stored data keep their previous formats. This feature does not install roots, create listeners, issue certificates or change the SSH daemon.
 
+## Strict PostgreSQL connections
+
+`LOGPULSE_PG_TLS_GROUPS=inherit` keeps the default group policy. After verifying the endpoint, set `LOGPULSE_PG_TLS_GROUPS=require-hybrid` on an existing `PGSSLMODE=verify-full` installation to require TLS 1.3 and only `X25519MLKEM768` in the Node PostgreSQL pool and Knex CLI. The explicit PostgreSQL setting takes precedence over the process-wide group preference on those connections. It leaves other clients, including libpq utilities, unchanged.
+
+Strict mode rejects missing or weaker SSL modes, an unsupported runtime, a classical-only peer and invalid certificates. A failed connection can prevent startup. Verify the database DNS name, all failover peers, trusted roots and the actual Node build first. Mount the CA and set `NODE_EXTRA_CA_CERTS` before starting Node when a private root is required. To revert, use `inherit` and recreate the client process with the previous trust configuration. No server change or data migration is required on an already compatible cluster.
+
+The hybrid group protects key establishment. Certificate signatures follow the existing PKI. See the [PostgreSQL 18 test procedure](pg18-templates.md).
+
 ## Verification
 
 Use a known endpoint and an independently verified trust root. Avoid passing tokens, request bodies or private keys to these diagnostics.

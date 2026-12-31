@@ -1,8 +1,29 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import type { Knex } from 'knex';
-import { startVectorWorker } from './vectorStore.js';
+import { startVectorWorker, TemplatePageBudget } from './vectorStore.js';
 import { VectorHealth, observeVectorWorker, vectorHealthSnapshot } from './vectorHealth.js';
+
+test('template cancellation scales the sweep and hints, then recovers only on committed work',()=>{
+  const budget=new TemplatePageBudget();
+  const current=()=>[budget.size,budget.hints];
+  budget.failed('summary',{code:'57014'});
+  budget.failed('template',{code:'55P03'});
+  budget.failed(null,{code:'57014'});
+  assert.deepEqual(current(),[192,64]);
+  for (const expected of [[96,32],[48,16],[24,16],[24,16]]) {
+    budget.failed('template',{code:'57014'});
+    assert.deepEqual(current(),expected);
+  }
+  for (let i=0;i<12;i++) budget.completed(0);
+  for (let i=0;i<7;i++) budget.completed(24);
+  assert.deepEqual(current(),[24,16]);
+  budget.failed('summary',{code:'57014'});
+  budget.completed(24);
+  assert.deepEqual(current(),[24,16]);
+  for (let i=0;i<32;i++) budget.completed(24);
+  assert.deepEqual(current(),[192,64]);
+});
 
 const start=Date.parse('2026-12-20T12:02:15Z');
 const when=(minutes:number)=>start+minutes*60_000;

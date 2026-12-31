@@ -5,7 +5,7 @@ import { media } from './gatewayMedia.js';
 import { isIPv4 } from 'node:net';
 import { queueVector } from '../features/vectorStore.js';
 import { createHash } from 'node:crypto';
-import { v4 as uuidv4 } from 'uuid';
+import { v7 as uuidv7 } from 'uuid';
 import type { Knex } from 'knex';
 import { localTimestamp } from '../../config/index.js';
 import { logger } from '../../config/logger.js';
@@ -352,17 +352,34 @@ export const TEMPLATE_BATCH = 250;
 
 async function reserveBatch(trx: Knex.Transaction, batch: TemplateGroup[], esSystemIds?: Set<string>) {
   await lockScoreOwners(trx, batch.map(group => group.events[0].system_id), esSystemIds);
-  const proposed = batch.map(group => ({
-    id: uuidv4(), system_id: group.events[0].system_id, template_text: group.templateText,
-    pattern_hash: group.patternHash, occurrence_count: 0, last_seen_at: trx.fn.now(),
-  }));
-  const rows = await trx('message_templates').insert(proposed)
-    .onConflict('pattern_hash').merge(['last_seen_at'])
-    .returning(['id', 'pattern_hash', 'system_id']);
-  // A conflict keeps the existing UUID, even if another writer just created
-  // the template. Match by hash, never by the order of RETURNING rows.
-  const candidate = new Map(proposed.map(row => [row.pattern_hash, row.id]));
-  return rows.map(row => ({ ...row, inserted: candidate.get(row.pattern_hash) === row.id }));
+  type Reservation = { id:string; system_id:string; pattern_hash:string; inserted:boolean };
+  const hashes = batch.map(group => group.patternHash);
+  // Four bound arrays preserve the caller's stable lock order. A conflict
+  // locks the existing row until commit, but does not create a new version.
+  // Only a real link advances last_seen_at, together with occurrence_count.
+  const rows: Reservation[] = (await trx.raw(`
+    INSERT INTO message_templates (id,system_id,template_text,pattern_hash,occurrence_count,last_seen_at)
+    SELECT id,owner,body,pattern,0,now()
+    FROM unnest(?::uuid[],?::uuid[],?::text[],?::text[]) WITH ORDINALITY x(id,owner,body,pattern,ord)
+    ORDER BY ord
+    ON CONFLICT (pattern_hash) DO UPDATE SET last_seen_at=excluded.last_seen_at WHERE false
+    RETURNING id,system_id,pattern_hash,true AS inserted`, [
+      batch.map(() => uuidv7()), batch.map(g => g.events[0].system_id),
+      batch.map(g => g.templateText), hashes,
+    ])).rows;
+  if (rows.length !== batch.length) {
+    // A concurrent insert can win after the INSERT's statement snapshot.
+    // Read the locked conflicts in a fresh statement, never via a sibling CTE.
+    const created = new Set(rows.map(row => row.pattern_hash));
+    const missing = hashes.filter(h => !created.has(h));
+    rows.push(...(await trx.raw(`SELECT id,system_id,pattern_hash,false AS inserted
+      FROM message_templates WHERE pattern_hash=ANY(?::varchar[])`,[missing])).rows);
+  }
+  const owners = new Map(batch.map(g => [g.patternHash,g.events[0].system_id]));
+  if (rows.length !== batch.length || rows.some(row => owners.get(row.pattern_hash) !== row.system_id)) {
+    throw new Error('Template owner changed');
+  }
+  return rows;
 }
 
 function representativesFor(groups: TemplateGroup[], templateIds: Map<string, string>): TemplateRepresentative[] {
@@ -455,7 +472,8 @@ export async function linkTemplateGroups(
           await trx.raw(
             'WITH linked AS (' + linkQuery + '), totals AS (' +
             'SELECT template_id, COUNT(*)::int AS n FROM linked GROUP BY template_id) ' +
-            'UPDATE message_templates AS t SET occurrence_count = t.occurrence_count + totals.n ' +
+            'UPDATE message_templates AS t SET occurrence_count = t.occurrence_count + totals.n, ' +
+            'last_seen_at=greatest(t.last_seen_at,now()) ' +
             'FROM totals WHERE t.id = totals.template_id', params,
           );
         }

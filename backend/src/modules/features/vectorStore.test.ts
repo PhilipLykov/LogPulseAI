@@ -137,6 +137,29 @@ test('optional pgvector store indexes local evidence and returns only current sc
     assert.equal((await db(templates)).length, 1);
   });
 
+  await t.test('one bounded template range excludes overlapping hints from cursor advancement', async () => {
+    const progress = () => db('logpulse_vector_progress').where({kind:'template'});
+    const calls:string[]=[];
+    inspect = sql => { if (sql.includes('message_templates')) calls.push(sql); };
+    try {
+      await progress().update({cursor:null,next_sweep:null});
+      queueVector('template',id(11)); // overlap
+      queueVector('template',id(12)); // beyond page
+      assert.deepEqual((await indexVectorPage(db,1))?.template,{examined:2,written:0});
+      assert.equal(calls.length,1);
+      assert.equal((await progress().first()).cursor,id(11));
+      queueVector('template',id(11)); // behind cursor
+      assert.equal((await indexVectorPage(db,1))?.template.examined,2);
+      assert.equal((await progress().first()).cursor,id(12));
+      queueVector('template',id(11));
+      assert.equal((await indexVectorPage(db,1))?.template.examined,1);
+      const exhausted = await progress().first();
+      assert.equal(exhausted.cursor,null);
+      assert.ok(exhausted.next_sweep);
+      assert.equal(calls.length,3);
+    } finally { inspect=undefined; }
+  });
+
   await t.test('unchanged vectors and manual summaries stay out of the worker payload', async () => {
     const payload: unknown[] = [];
     const capture = (result: {rows?: unknown[]}) => {

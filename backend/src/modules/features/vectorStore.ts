@@ -141,32 +141,50 @@ async function page(t: Knex.Transaction, kind: Kind, limit: number, hot: string[
   const owner = summary ? 'w.system_id' : 's.system_id';
   const when = summary ? 'w.from_ts' : 's.created_at';
   const body = summary ? 's.summary' : 's.template_text';
-  const ids: string[] = scan ? await t(source).modify(b=>{ if (resume) b.where('id','>',resume); })
+  // A UUID sweep of templates used to visit the source index twice and
+  // send the same IDs across the wire twice. Read the bounded range once.
+  // Hints can fall on either side of the cursor and never advance it.
+  const templateScan = scan && !summary;
+  const ids: string[] = scan && summary ? await t(source).modify(b=>{ if (resume) b.where('id','>',resume); })
     .orderBy('id').limit(limit).pluck('id') : [];
   const repair = startup && summary && !scan ? await recentMissingSummaries(t,hot,limit) : [];
   const batch = [...new Set([...hot,...ids,...repair])];
   if (!batch.length && !scan) return { examined:0, written:0 };
   // Compute each eligible hash once on this bounded page. The worker needs
   // the source text only when building or replacing an embedding.
-  const rows:Source[] = batch.length ? (await t.raw(`
-    WITH checked AS MATERIALIZED (
-      SELECT s.id, ${owner} AS owner, ${when}::text AS at,
+  const scanArgs = resume ? [resume,limit] : [limit];
+  const range = templateScan ? `
+    sweep AS MATERIALIZED (
+      SELECT id,system_id,created_at,template_text FROM public.message_templates
+      ${resume ? 'WHERE id > ?::uuid' : ''}
+      ORDER BY id LIMIT ?
+    ), requested AS (
+      SELECT p.*, true AS swept FROM sweep p
+      ${batch.length ? `UNION ALL
+      SELECT h.id,h.system_id,h.created_at,h.template_text,false FROM public.message_templates h
+      WHERE h.id=ANY(?::uuid[]) AND NOT EXISTS (SELECT FROM sweep p WHERE p.id=h.id)` : ''}
+    ),` : '';
+  const args = templateScan ? [...scanArgs,...(batch.length ? [batch] : []),model] : [model,batch];
+  const rows:(Source & {swept:boolean})[] = templateScan || batch.length ? (await t.raw(`
+    WITH ${range} checked AS MATERIALIZED (
+      SELECT s.id, ${templateScan ? 's.swept' : 'false AS swept'}, ${owner} AS owner, ${when}::text AS at,
         v.source_id IS NOT NULL AS present, ${body} AS original,
         CASE WHEN ${owner} IS NOT NULL ${summary ? "AND w.trigger <> 'manual'" : ''}
           THEN ${digest(body)} END AS current_hash,
         CASE WHEN v.system_id=${owner} AND v.model=? AND v.at=${when}
           THEN v.content_hash END AS previous_hash
-      FROM public.${source} s
+      FROM ${templateScan ? 'requested' : 'public.'+source} s
       ${summary ? 'LEFT JOIN public.windows w ON w.id=s.window_id' : ''}
       LEFT JOIN public.${table} v ON v.source_id=s.id
-      WHERE s.id=ANY(?::uuid[])
+      ${templateScan ? '' : 'WHERE s.id=ANY(?::uuid[])'}
     )
-    SELECT id, owner, at, present,
+    SELECT id, swept, owner, at, present,
       current_hash IS NOT NULL AND current_hash IS NOT DISTINCT FROM previous_hash AS unchanged,
       CASE WHEN current_hash IS DISTINCT FROM previous_hash THEN encode(current_hash,'hex') END AS hash,
       CASE WHEN current_hash IS NOT NULL AND current_hash IS DISTINCT FROM previous_hash
         THEN ${prefixBytes('original',2048)} END AS body
-    FROM checked ORDER BY id`, [model,batch])).rows : [];
+    FROM checked ORDER BY id`, args)).rows : [];
+  if (templateScan) for (const row of rows) if (row.swept) ids.push(row.id);
   const put = [], remove:string[] = [];
   for (const r of rows) {
     if (r.unchanged) continue;
@@ -197,12 +215,35 @@ export async function indexVectorPage(db:Knex, limit=192) {
   return runVectorPage(db,limit);
 }
 
-async function runVectorPage(db:Knex, limit:number, phase?:(kind:Kind|null)=>void) {
+// A combined read has a single 1.5 s statement budget. Back off on
+// cancellation in this phase only. Never advance a failed cursor or reduce
+// the summary budget. Recovery requires real progress, not an idle tick.
+export class TemplatePageBudget {
+  private limit = 192;
+  private successes = 0;
+  get size() { return this.limit; }
+  get hints() { return Math.max(16,this.limit / 3); }
+  failed(phase:Kind|null,error:unknown) {
+    this.successes = 0;
+    if (phase === 'template' && (error as {code?:string}|null)?.code === '57014') {
+      this.limit = Math.max(24,this.limit / 2);
+    }
+  }
+  completed(examined:number) {
+    if (examined > 0 && this.limit < 192 && ++this.successes >= 8) {
+      this.limit *= 2;
+      this.successes = 0;
+    }
+  }
+}
+
+async function runVectorPage(db:Knex, limit:number, phase?:(kind:Kind|null)=>void, budget?:TemplatePageBudget) {
   if (!Number.isInteger(limit) || limit<1 || limit>512) throw Error('Invalid vector page size');
   // Leave up to 8 refreshes per page for missed backfill. Either queue may
   // use every free slot when the other runs short.
-  const fresh = takeHints(newTemplates, hintPage - Math.min(8, hints.template.size));
-  const pending = {template:takeHints(hints.template, hintPage - fresh.length),
+  const cap = budget?.hints ?? hintPage;
+  const fresh = takeHints(newTemplates, cap - Math.min(8, hints.template.size));
+  const pending = {template:takeHints(hints.template, cap - fresh.length),
     summary:takeHints(hints.summary, hintPage)};
   const result = await db.transaction(async t=>{
     await t.raw("SET LOCAL lock_timeout='180ms'");
@@ -215,7 +256,7 @@ async function runVectorPage(db:Knex, limit:number, phase?:(kind:Kind|null)=>voi
     if ((await t(progress).where({enabled:true}).whereIn('kind',kinds).pluck('kind')).length !== kinds.length) return null;
     const cfg = settings(await loadPrivacyFilterConfig(t));
     phase?.('template');
-    const template = await page(t,'template',limit,[...fresh,...pending.template],cfg);
+    const template = await page(t,'template',budget?.size ?? limit,[...fresh,...pending.template],cfg);
     phase?.('summary');
     const summary = await page(t,'summary',limit,pending.summary,cfg,
       !db.isTransaction && !startupChecked.has(db));
@@ -238,6 +279,7 @@ async function runVectorPage(db:Knex, limit:number, phase?:(kind:Kind|null)=>voi
 
 export function startVectorWorker(db:Knex) {
   const monitor = observeVectorWorker(db);
+  const budget = new TemplatePageBudget();
   let stopped = false;
   let timer: ReturnType<typeof setTimeout>;
   const vectorTick = async () => {
@@ -245,13 +287,15 @@ export function startVectorWorker(db:Knex) {
     let delay = 60_000;
     let phase: Kind|null = null;
     try {
-      const result = await runVectorPage(db,192,kind=>{ phase=kind; });
+      const result = await runVectorPage(db,192,kind=>{ phase=kind; },budget);
       if (stopped) { active.delete(db); return; }
       monitor.health.completed(result);
+      if (result) budget.completed(result.template.examined);
       if (result) delay = result.template.examined || result.summary.examined ? 3500 : 15000;
     } catch (err) {
       active.delete(db);
       monitor.health.failed(err,phase);
+      budget.failed(phase,err);
       logger.warn('LogPulse vector indexing deferred', {reason:monitor.health.snapshot().reason});
     }
     if (!stopped) timer = setTimeout(vectorTick,delay).unref();

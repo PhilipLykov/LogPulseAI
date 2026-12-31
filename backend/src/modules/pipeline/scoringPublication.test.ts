@@ -261,15 +261,17 @@ test('atomic event publication and accounting on PostgreSQL', async t => {
       const change = {
         ES: "INSERT INTO es_event_metadata(system_id,es_event_id) VALUES(md5('es')::uuid,md5('check')::uuid::text)",
         microsecond: `UPDATE events SET "timestamp"="timestamp"+interval '1 microsecond' WHERE id=md5('check')::uuid`,
-        linked: "UPDATE events SET template_id=NEW.id WHERE id=md5('check')::uuid",
+        linked: "UPDATE events SET template_id=(SELECT id FROM message_templates) WHERE id=md5('check')::uuid",
         'prior score': "INSERT INTO event_scores VALUES(gen_random_uuid(),md5('check')::uuid::text,1,0.7,'event')",
         ACK: "UPDATE events SET acknowledged_at=now() WHERE id=md5('check')::uuid",
       }[conflict];
+      // Fire at reservation even when a conflict locked an existing row
+      // without rewriting it. A counter update happens too late for this race.
       await pg.exec(`
         CREATE FUNCTION during_reserve() RETURNS trigger LANGUAGE plpgsql AS $$
-          BEGIN ${change}; RETURN NEW; END $$;
-        CREATE TRIGGER during_reserve AFTER UPDATE OF last_seen_at ON message_templates
-          FOR EACH ROW EXECUTE FUNCTION during_reserve();
+          BEGIN ${change}; RETURN NULL; END $$;
+        CREATE TRIGGER during_reserve AFTER INSERT ON message_templates
+          FOR EACH STATEMENT EXECUTE FUNCTION during_reserve();
       `);
       tc.after(async()=>{await pg.exec('DROP TRIGGER during_reserve ON message_templates; DROP FUNCTION during_reserve()');});
       const p = await idle();

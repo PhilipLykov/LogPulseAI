@@ -1,4 +1,5 @@
 import { config } from '../config/index.js';
+import { postgresTlsOptions } from '../config/tlsPolicy.js';
 import type { Knex } from 'knex';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
@@ -25,6 +26,7 @@ const knexConfig: Knex.Config = {
     database: config.db.database,
     user: config.db.user,
     password: config.db.password,
+    ...postgresTlsOptions(),
   },
   pool: { min: 2, max: 10 },
   migrations: {

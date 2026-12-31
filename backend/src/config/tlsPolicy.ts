@@ -33,6 +33,21 @@ export function configureTlsGroups(
   return 'prefer-hybrid';
 }
 
+// Opt into strict KEM negotiation only on an already verified PostgreSQL
+// connection. Leave node-postgres' native PGSSLMODE handling untouched
+// otherwise. Never silently retry a rejected connection with another group.
+export function postgresTlsOptions(env: NodeJS.ProcessEnv = process.env) {
+  const mode = env.LOGPULSE_PG_TLS_GROUPS?.trim() || 'inherit';
+  if (mode === 'inherit') return {};
+  if (mode !== 'require-hybrid') throw Error('LOGPULSE_PG_TLS_GROUPS must be inherit or require-hybrid');
+  if (env.PGSSLMODE !== 'verify-full') {
+    throw Error('PostgreSQL require-hybrid requires an existing PGSSLMODE=verify-full deployment');
+  }
+  const ssl = { minVersion: 'TLSv1.3' as const, ecdhCurve: 'X25519MLKEM768', rejectUnauthorized: true };
+  tls.createSecureContext(ssl);
+  return { ssl };
+}
+
 export function initializeTls(): void {
   const result = configureTlsGroups();
   if (result === 'unavailable') {

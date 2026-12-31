@@ -131,9 +131,12 @@ async function replay(t: TestContext, mode: 'valid' | 'partial' | 'failed' | 'wr
         rows = [{value:{state:'paused',pause_until:new Date(Date.now()+60_000).toISOString()}}];
       }
       if (text.includes('from "monitored_systems"')) rows = [{ id: 'prod' }];
-      if (text.includes('insert into "message_templates"')) {
-        rows = values.filter(v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v))
-          .map(pattern_hash => ({ id: 'tpl-' + pattern_hash, system_id: 'prod', pattern_hash }));
+      if (text.includes('INSERT INTO message_templates')) {
+        const [ids,owners,bodies,hashes] = values as string[][];
+        assert.ok([ids,owners,bodies].every(a=>a.length===hashes.length));
+        rows = hashes.map((pattern_hash,i) => ({
+          id: 'tpl-' + pattern_hash, system_id: owners[i], pattern_hash, inserted:true,
+        }));
       }
       if (text.includes('INSERT INTO event_scores') && (mode === 'write-failed' || (mode === 'slow-write' && calls === 2))) {
         cb(new Error('simulated write failure'));

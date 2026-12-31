@@ -7,7 +7,7 @@
  */
 import 'dotenv/config';
 import type { Knex } from 'knex';
-import { initializeTls } from './src/config/tlsPolicy.js';
+import { initializeTls, postgresTlsOptions } from './src/config/tlsPolicy.js';
 
 initializeTls();
 
@@ -19,6 +19,7 @@ const config: Knex.Config = {
     database: process.env.DB_NAME || 'logpulse_ai',
     user: process.env.DB_USER || 'syslog_ai',
     password: process.env.DB_PASSWORD ?? '',
+    ...postgresTlsOptions(),
   },
   pool: { min: 2, max: 10 },
   migrations: {

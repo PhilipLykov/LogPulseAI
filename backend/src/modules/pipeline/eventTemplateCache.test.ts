@@ -6,7 +6,7 @@ import { invalidateAiConfigCache } from '../llm/aiConfig.js';
 import { invalidatePrivacyFilterCache } from '../llm/llmPrivacyFilter.js';
 import type { LlmAdapter } from '../llm/adapter.js';
 import { observedOutcome, withRestartEvidence } from './outcomePolicy.js';
-import { groupTemplateEvents } from './dedup.js';
+import { groupTemplateEvents, extractTemplatesAndDedup, reserveLocalPage } from './dedup.js';
 import { runPerEventScoringJob } from './scoringJob.js';
 import { PgEventSource } from '../../services/PgEventSource.js';
 
@@ -117,6 +117,34 @@ test('template cost and historical page boundaries on PostgreSQL', async t => {
       FROM unnest(?::text[]) WITH ORDINALITY t(message,n)`,[system,age,messages]);
   };
   const sizes = () => calls.map(c=>c.messages.length);
+  await t.test('reservation preserves IDs and only new links update counters and observation time',async()=>{
+    await reset();
+    const msg='disk warning, "quoted" {braces} '+String.raw`c:\logs\test`+' Пример';
+    await insert([msg,msg]);
+    const read=()=>db('events').select('id','system_id','message',db.raw('"timestamp"::text AS "timestamp"'));
+    const events=await read();
+    const [first]=await extractTemplatesAndDedup(db,events);
+    assert.equal(first.templateId[14],'7');
+    const slot=()=>db('message_templates').where({id:first.templateId});
+    assert.equal((await slot().first()).occurrence_count,2);
+    await slot().update({last_seen_at:'2024-01-01T00:00:00Z'});
+    const before=await slot().first();
+    const [retry]=await extractTemplatesAndDedup(db,events);
+    assert.equal(retry.templateId,first.templateId);
+    assert.deepEqual(await slot().first(),before);
+    const created=new Set<string>();
+    const mixed=[events[0],{...events[1],message:'different'}];
+    await db.transaction(t=>reserveLocalPage(t,groupTemplateEvents(mixed),created));
+    assert.equal(created.size,1);
+    assert.ok(!created.has(first.templateId));
+    await insert([msg]);
+    await extractTemplatesAndDedup(db,await read());
+    const after=await slot().first();
+    assert.equal(after.occurrence_count,3);
+    assert.ok(new Date(after.last_seen_at)>new Date(before.last_seen_at));
+    await slot().update({system_id:db.raw("md5('b')::uuid")});
+    await assert.rejects(extractTemplatesAndDedup(db,events),/owner changed/);
+  });
   await t.test('quota-only scans preserve leases, recoveries, misses and the pending paid probe',async()=>{
     await reset();
     const warm='sample for cache';

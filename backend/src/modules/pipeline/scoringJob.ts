@@ -1443,7 +1443,8 @@ async function publishLocalPage(
       ), totals AS (
         SELECT template_id, count(*)::int AS n FROM linked WHERE changed GROUP BY template_id
       ), counted AS (
-        UPDATE message_templates t SET occurrence_count=t.occurrence_count+totals.n
+        UPDATE message_templates t SET occurrence_count=t.occurrence_count+totals.n,
+          last_seen_at=greatest(t.last_seen_at,now())
         FROM totals WHERE t.id=totals.template_id RETURNING totals.n
       )
       SELECT (SELECT coalesce(sum(n),0)::int FROM counted) AS linked, count(*)::int AS updated,
