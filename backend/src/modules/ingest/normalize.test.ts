@@ -103,6 +103,40 @@ describe('Fluent Bit RFC 3164 clock', () => {
       assert.equal(makeSyslogTimeCorrection(want)({...input,timestamp:stamp,time:clock},stamp,zone),want);
     }
   });
+  it('repairs yearless times across UTC New Year in both directions before hashing', () => {
+    for (const [wrapper,time,zone,expected] of [
+      ['2026-01-01T01:40:30.000Z','Jan  1 01:40:30','Europe/Chisinau','2026-12-31T23:40:30.000Z'],
+      ['2025-12-31T19:00:01.000Z','Dec 31 19:00:01','America/New_York','2025-01-01T00:00:01.000Z'],
+      ['2024-01-01T05:44:59.000Z','Jan 1 05:44:59','Asia/Kathmandu','2024-12-31T23:59:59.000Z'],
+    ]) {
+      const row = { ...input, time, timestamp:wrapper.replace('.000Z','.000000Z') };
+      const event = normalizeEntry(row)!;
+      assert.equal(event.timestamp,wrapper);
+      const key = (received: string) => {
+        const timestamp=makeSyslogTimeCorrection(received)(row,event.timestamp,zone);
+        assert.equal(timestamp,expected);
+        return computeNormalizedHash({...event,timestamp});
+      };
+      assert.equal(key(expected),key(new Date(Date.parse(expected)+60_000).toISOString()));
+    }
+  });
+  it('never infers a year for explicit dates, unsupported zones, distant replays or unrelated skew', () => {
+    const jan = '2026-01-01T01:40:30.000Z';
+    const row = { ...input,time:'Jan  1 01:40:30', timestamp:jan };
+    const fix = makeSyslogTimeCorrection('2026-12-31T23:40:31Z');
+    assert.equal(fix(row,jan,undefined,120),'2026-12-31T23:40:30.000Z');
+    for (const override of [{time:'Jan 1 2026 01:40:30'},{time:'Jan  1 01:40:29'},
+      {collector:'other'},{time:undefined},{timestamp:jan.replace('Z','+00:00')}]) {
+      assert.equal(fix({...row,...override},jan,undefined,120),jan);
+    }
+    assert.equal(fix(row,jan,'Unknown/Zone'),jan);
+    assert.equal(fix(row,jan),jan);
+    assert.equal(makeSyslogTimeCorrection('2027-01-01T00:01:00Z')(row,jan,undefined,120),jan);
+    const noon = '2026-01-01T12:00:00.000Z';
+    assert.equal(makeSyslogTimeCorrection('2027-01-01T10:00:00Z')(
+      {...row,timestamp:noon,time:'Jan  1 12:00:00'},noon,undefined,120),noon);
+    assert.equal(makeSyslogTimeCorrection('2028-12-31T23:40:31Z')(row,jan,undefined,120),jan);
+  });
   it('keeps explicit timestamps, corrected sources, unrelated drift and unknown zones intact', () => {
     for(const override of [{collector:'other'},{time:'Dec 19 18:25:11'},{time:'Dec 20 19:25:11'},
       {time:winter},{time:undefined},{timestamp:'2026-12-19T21:25:11+02:00'}]) {

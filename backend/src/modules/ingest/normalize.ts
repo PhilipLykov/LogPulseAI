@@ -544,13 +544,24 @@ export function makeSyslogTimeCorrection(receivedAt: string) {
     const stamp = Date.parse(iso);
     if (!clock || !Number.isFinite(stamp) || !Number.isFinite(received) ||
         stamp !== Date.parse(entry.timestamp) || Math.abs(stamp-received) < 300_000 ||
-        Math.abs(stamp-received) > 15 * 3600_000) return iso;
+        VALIDATED_SYSLOG_TIME in entry || STRUCTURED_LINE in entry) return iso;
     const date = new Date(stamp);
     if (months[date.getUTCMonth()] !== clock[1] || date.getUTCDate() !== Number(clock[2]) ||
         iso.slice(11,19) !== clock[3]) return iso;
+    // The yearless parser can attach the collector's UTC year to the
+    // sender's local Jan 1 or Dec 31 clock. Only repair this if the zone
+    // actually crosses that year boundary and receipt corroborates it.
+    const distant = Math.abs(stamp-received) > 15 * 3600_000;
+    if (distant && !((date.getUTCMonth() === 0 && date.getUTCDate() === 1) ||
+        (date.getUTCMonth() === 11 && date.getUTCDate() === 31))) return iso;
     const delta = zone ? offset(received,zone) : minutes;
     if (!delta || !Number.isInteger(delta) || Math.abs(delta) > 14*60) return iso;
-    const corrected = stamp - delta * 60000;
+    if (distant) {
+      const wrapperYear = date.getUTCFullYear();
+      date.setUTCFullYear(wrapperYear + (stamp < received ? 1 : -1));
+      if (new Date(date.getTime() - delta * 60000).getUTCFullYear() !== wrapperYear) return iso;
+    }
+    const corrected = date.getTime() - delta * 60000;
     if (Math.abs(corrected-received)>300_000 || (zone && offset(corrected,zone)!==delta)) return iso;
     return new Date(corrected).toISOString();
   };
