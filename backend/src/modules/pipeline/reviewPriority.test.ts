@@ -13,6 +13,15 @@ test('priority can override a low label without deriving a score or trusting rec
   }
   assert.equal(reviewPriority({severity:'alert',message:'\uFFFD␀'.repeat(36)}),0);
   assert.equal(reviewPriority({severity:'critical',message:'sensor 4'}),2);
+  assert.equal(reviewPriority({severity:'error',message:'Passed: 25, Failed: 0'}),0);
+  assert.equal(reviewPriority({severity:'error',message:'Failed: 2, Passed: 25'}),1);
+  assert.equal(reviewPriority({severity:'error',message:'Test run successful but quorum lost'}),2);
+  assert.equal(reviewPriority({severity:'info',message:'fault: ' + '�'.repeat(16) + ' quorum lost'}),2);
+  assert.equal(reviewPriority({severity:'error',message:'Test run successful.'}),0);
+  assert.equal(reviewPriority({severity:'error',message:'Test run successful. Publishing artifacts failed.'}),1);
+  assert.equal(reviewPriority({severity:'error',message:'Passed: 32, Failed: 0, export failed'}),1);
+  assert.equal(reviewPriority({severity:'emergency'}),2);
+  assert.equal(reviewPriority({message:'no output'}),0);
   assert.equal(reviewPriority({severity:'error',message:'operation failed'}),1);
   const now=Date.now();
   const event={severity:'notice',message:'cluster offline',timestamp:new Date(now).toISOString(),received_at:new Date(now)};

@@ -71,6 +71,8 @@ For standard cached scoring, low or missing severity in the same UTC minute may 
 
 For PostgreSQL pages of at least 32 rows that reach the existing page budget, the worker checks up to four page lengths of pending events, capped at 20,000. Only after that limit does it select severe and error records. At most one eighth of a page is reserved this way. The normal time and ownership predicates, deferred template exclusions, oldest reserve and outstanding-window reserve remain in force. Older buried records outside the sample must advance through the ordinary queue.
 
+Evidence checks skip expensive Unicode scans when there is no candidate level, impact or outcome. A standalone successful run or a passing total with zero failures does not get priority solely because its stream was labelled error. Additional failure text remains eligible. This never marks a record as recovered.
+
 The scheduled time-sliced worker interleaves whole template groups inside each age lane for batches of four or more. Every other turn is reserved for the original order. A higher level or direct evidence of harm in any sibling can promote its group. A low label alone cannot defer an explicit loss of service for another 80 seconds. This does not change event scores, silence or recovery rules, request budgets, cache keys, or retry ownership. A priority match is a scheduling hint and can be wrong in either direction.
 
 ## Recovering rejected deliveries
