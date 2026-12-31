@@ -75,18 +75,87 @@ class TestRecovery(unittest.TestCase):
             # Windows has no O_NOFOLLOW. Operational scan is Linux only.
             with patch.multiple(os, O_NOFOLLOW=getattr(os, 'O_NOFOLLOW', 0),
                                 O_NONBLOCK=getattr(os, 'O_NONBLOCK', 0), create=True):
-                self.assertEqual(recovery.scan(folder)['verified'], 18)
+                report = recovery.scan(folder)
+                self.assertEqual(report['verified'], 16)
+                self.assertEqual(report['pending'], 2)
                 push.assert_not_called()
                 push.side_effect=TimeoutError()
                 first=recovery.scan(folder, 'fixture', state)
-                self.assertEqual(first['held'], {'io': 8})
-                self.assertEqual(first['pending'], 2)
+                self.assertEqual(first['held'], {'io': 1})
+                self.assertEqual(first['pending'], 9)
                 push.side_effect=None
                 push.return_value=0
                 self.assertEqual(recovery.scan(folder,'fixture',state)['committed'], 8)
                 self.assertEqual(recovery.scan(folder,'fixture',state)['committed'], 1)
                 self.assertEqual(recovery.scan(folder,'fixture',state)['skipped'], 9)
                 self.assertTrue(all(p.read_bytes()==DATA for p in folder.iterdir()))
+
+
+    @patch('recover_rejected.ready', return_value=False)
+    @patch('recover_rejected.local_feed')
+    @patch('recover_rejected.scan', side_effect=AssertionError("must not decode"))
+    @patch('builtins.print')
+    def test_install_and_unavailable(self, output, scan, feed, ready):
+        from types import SimpleNamespace
+        with tempfile.TemporaryDirectory() as base:
+            folder = Path(base)
+            for i in range(150):
+                (folder/f'{i}.flb').write_bytes(DATA)
+            feed.return_value = (folder, 'fixture')
+            with patch.object(recovery, 'sys', SimpleNamespace(argv=['cli', '--check'])), patch('os.umask'):
+                recovery.main()
+            info = json.loads(output.call_args.args[0])
+            self.assertEqual((info['files'], info['bytes'], info['recent']), (150, 150*len(DATA), 150))
+            self.assertFalse(info['truncated'])
+            ready.assert_not_called()
+            with patch.object(recovery, 'sys', SimpleNamespace(argv=['cli', '--apply'])), patch('os.umask'):
+                recovery.main()
+            self.assertEqual(json.loads(output.call_args.args[0])['deferred'], 'backend_unavailable')
+            scan.assert_not_called()
+
+    @patch('recover_rejected.deliver')
+    def test_budget_progress_and_retry(self, push):
+        with tempfile.TemporaryDirectory() as base, patch.multiple(
+                os, O_NOFOLLOW=getattr(os, 'O_NOFOLLOW', 0),
+                O_NONBLOCK=getattr(os, 'O_NONBLOCK', 0), create=True):
+            state = Path(base)
+            for i in range(4):
+                path = state/f'{i}.flb'
+                path.write_bytes(DATA)
+                os.utime(path, (time.time()-120,)*2)
+            push.side_effect = recovery.Hold('http_503')
+            r = recovery.scan(state, 'test', state)
+            self.assertEqual((r['held'], r['pending']), ({'http_503': 1}, 3))
+            self.assertEqual(json.loads((state/'receipts.json').read_bytes())['cursor'], '0.flb')
+            push.side_effect = [recovery.Hold('http_422'), 2]
+            with patch('recover_rejected.time.monotonic', side_effect=[0, 0, 48, 80]):
+                r = recovery.scan(state, 'test', state)
+            self.assertEqual((r['held'], r['pending'], r['inserted']), ({'http_422': 1}, 2, 2))
+            push.side_effect = None
+            push.return_value = 2
+            with patch.object(recovery,'MAX_FILE', len(DATA)):
+                r = recovery.scan(state, 'test', state)
+            self.assertEqual((r['inserted'], r['skipped'], r['pending']), (2,1,2))
+            r = recovery.scan(state, 'test', state)
+            self.assertEqual((r['inserted'], r['skipped']), (4,2))
+            self.assertEqual(recovery.scan(state, 'test', state)['skipped'], 4)
+
+
+    @patch('recover_rejected.deliver', return_value=1)
+    def test_review_files_do_not_exhaust_budget(self, push):
+        with tempfile.TemporaryDirectory() as base, patch.multiple(
+                os, O_NOFOLLOW=getattr(os, 'O_NOFOLLOW', 0),
+                O_NONBLOCK=getattr(os, 'O_NONBLOCK', 0), create=True):
+            state = Path(base)
+            for i in range(21):
+                path = state/f'{i:02d}.flb'
+                path.write_bytes(DATA)
+                os.utime(path, (time.time()-(120 if i == 20 else 90000),)*2)
+            review = recovery.scan(state, 'test', state)
+            self.assertEqual((review['held'], review['committed']), ({'age': 20}, 1))
+            self.assertEqual(recovery.scan(state,'test',state)['skipped'], 1)
+            push.assert_called_once()
+            self.assertEqual(len(list(state.glob('*.flb'))), 21)
 
 
 if __name__ == '__main__':

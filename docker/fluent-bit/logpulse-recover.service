@@ -1,0 +1,26 @@
+[Unit]
+Description=Recover rejected LogPulse collector files
+After=docker.service
+ConditionPathExists=/var/run/docker.sock
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/logpulse-recover --apply
+StateDirectory=logpulse-recovery
+StateDirectoryMode=0700
+RuntimeDirectory=logpulse-recovery
+RuntimeDirectoryMode=0755
+RuntimeDirectoryPreserve=yes
+SuccessExitStatus=2
+UMask=0077
+TimeoutStartSec=150
+MemoryMax=384M
+Nice=10
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET

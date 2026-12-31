@@ -1,0 +1,11 @@
+[Unit]
+Description=Check for retained LogPulse deliveries every minute
+
+[Timer]
+OnActiveSec=3s
+OnUnitInactiveSec=45s
+AccuracySec=5s
+Unit=logpulse-recover.service
+
+[Install]
+WantedBy=timers.target

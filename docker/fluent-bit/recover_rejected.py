@@ -173,7 +173,48 @@ def deliver(data, count, key):
     return ack['inserted']
 
 
-def scan(directory, key=None, state=STATE):
+def inventory(directory):
+    """Installation check. Do not decode data or contact the ingest service."""
+    result = dict(files=0, bytes=0, recent=0, unsafe=0, truncated=False)
+    if not directory.exists():
+        require(directory.parent.is_dir(), 'buffer_missing')
+        return result
+    require(directory.is_dir() and not directory.is_symlink(), 'volume')
+    deadline = time.monotonic() + 5
+    now = time.time()
+    with os.scandir(directory) as entries:
+        for i, entry in enumerate(entries):
+            if i >= 100000 or time.monotonic() >= deadline:
+                result['truncated'] = True
+                break
+            if not entry.name.endswith('.flb'):
+                continue
+            try:
+                info = os.lstat(entry.path)
+            except FileNotFoundError:
+                continue
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                result['unsafe'] += 1
+                continue
+            result['files'] += 1
+            result['bytes'] += info.st_size
+            result['recent'] += int(now - info.st_mtime < 90)
+    return result
+
+
+def ready():
+    client = http.client.HTTPConnection('127.0.0.1', 3000, timeout=3)
+    try:
+        client.request('GET', '/healthz')
+        response = client.getresponse()
+        return response.status == 200 and json.loads(response.read(4096)).get('status') == 'ok'
+    except (OSError, http.client.HTTPException, ValueError, AttributeError):
+        return False
+    finally:
+        client.close()
+
+
+def scan(directory, key=None, state=STATE, *, limit=8):
     # Keep the live ChunkIO stream under exclusive ownership of Fluent Bit.
     # Only a bounded record of completed file identities lives outside it.
     report = dict(files=0, stable=0, verified=0, committed=0, inserted=0, skipped=0, held={}, pending=0)
@@ -187,6 +228,10 @@ def scan(directory, key=None, state=STATE):
     cursor = prior.get('cursor', '')
     keep = set()
     attempted = 0
+    # Leave time for one final HTTP timeout, persisting state and clean exit.
+    deadline = time.monotonic() + (65 if key else 12)
+    paused = False
+    byte_count = 0
     for path in sorted(directory.glob('*.flb'), key=lambda p: (p.name <= cursor, p.name)):
         report['files'] += 1
         try:
@@ -202,12 +247,16 @@ def scan(directory, key=None, state=STATE):
                 keep.add(identity)
                 report['skipped'] += 1
                 continue
-            if attempted >= 8:
+            if key:
+                require(time.time() - before.st_mtime <= 86400, 'age')
+            if (paused or attempted >= limit or time.monotonic() >= deadline or
+                    byte_count + before.st_size > MAX_FILE):
+                paused = True
                 report['pending'] += 1
                 continue
-            if key:
-                attempted += 1
-                cursor = path.name
+            attempted += 1
+            byte_count += before.st_size
+            cursor = path.name
             with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), 'rb') as f:
                 after = os.fstat(f.fileno())
                 require(os.path.samestat(before, after) and stat.S_ISREG(after.st_mode), 'changed')
@@ -217,10 +266,17 @@ def scan(directory, key=None, state=STATE):
             blob, n = decode(raw)
             report['verified'] += n
             if key:
-                # Files predating this short retry horizon need operator
-                # review of changes to routing, redaction and retention.
-                require(time.time() - before.st_mtime <= 86400, 'age')
-                report['inserted'] += deliver(blob, n, key)
+                # Stop this pass on a transport failure. File-specific
+                # validation failures must not starve subsequent files.
+                try:
+                    inserted = deliver(blob, n, key)
+                except Hold as exc:
+                    paused = str(exc) != 'http_422'
+                    raise
+                except (OSError, http.client.HTTPException, ValueError):
+                    paused = True
+                    raise
+                report['inserted'] += inserted
                 report['committed'] += 1
                 keep.add(identity)
         except Hold as err:
@@ -243,21 +299,42 @@ def scan(directory, key=None, state=STATE):
     return report
 
 
+def publish(report):
+    # Optional systemd runtime directory. No paths, identifiers or log text.
+    runtime = Path('/run/logpulse-recovery')
+    data = json.dumps(dict(at=int(time.time()), **report), sort_keys=True)
+    print(data, flush=True)
+    if os.environ.get('RUNTIME_DIRECTORY') == str(runtime):
+        require(runtime.resolve() == runtime and runtime.stat().st_uid == 0
+                and not runtime.stat().st_mode & 0o022, 'runtime')
+        tmp = runtime/'status.tmp'
+        with tmp.open('w', encoding='ascii') as f:
+            f.write(data)
+            os.fchmod(f.fileno(), 0o644)
+        os.replace(tmp, runtime/'status.json')
+
+
 def main():
-    import fcntl
-    require(sys.argv[1:] in ([], ['--apply']), 'usage')
+    require(sys.argv[1:] in ([], ['--apply'], ['--check']), 'usage')
     os.umask(0o077)
     location, key = local_feed()
+    if sys.argv[1:] == ['--check']:
+        print(json.dumps(inventory(location)))
+        return
     if not sys.argv[1:]:
         print(json.dumps(scan(location)))
         return
+    if not ready():
+        publish(dict(deferred='backend_unavailable', **inventory(location)))
+        return
+    import fcntl
     STATE.mkdir(mode=0o700, exist_ok=True)
     require(STATE.resolve() == STATE and STATE.stat().st_uid == 0 and
             not STATE.stat().st_mode & 0o077, 'state')
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        report = scan(location, key)
-        print(json.dumps(report))
+        report = scan(location, key, limit=64)
+        publish(report)
         if report['held']:
             sys.exit(2)
 
