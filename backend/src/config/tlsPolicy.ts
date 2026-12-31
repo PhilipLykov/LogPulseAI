@@ -1,4 +1,5 @@
 import tls from 'node:tls';
+import { requireHybridPostgres } from './pgTlsProfile.js';
 
 // OpenSSL 3.5 group syntax. Both initial shares matter: listing a hybrid
 // group without '*' can leave clients waiting for a HelloRetryRequest.
@@ -36,8 +37,11 @@ export function configureTlsGroups(
 // Opt into strict KEM negotiation only on an already verified PostgreSQL
 // connection. Leave node-postgres' native PGSSLMODE handling untouched
 // otherwise. Never silently retry a rejected connection with another group.
-export function postgresTlsOptions(env: NodeJS.ProcessEnv = process.env) {
-  const mode = env.LOGPULSE_PG_TLS_GROUPS?.trim() || 'inherit';
+export function postgresTlsOptions(env: NodeJS.ProcessEnv = process.env, strictBuild = requireHybridPostgres) {
+  const mode = env.LOGPULSE_PG_TLS_GROUPS?.trim() || (strictBuild ? 'require-hybrid' : 'inherit');
+  if (strictBuild && mode !== 'require-hybrid') {
+    throw Error('This PostgreSQL build requires LOGPULSE_PG_TLS_GROUPS=require-hybrid or unset');
+  }
   if (mode === 'inherit') return {};
   if (mode !== 'require-hybrid') throw Error('LOGPULSE_PG_TLS_GROUPS must be inherit or require-hybrid');
   if (env.PGSSLMODE !== 'verify-full') {
@@ -50,6 +54,7 @@ export function postgresTlsOptions(env: NodeJS.ProcessEnv = process.env) {
 
 export function initializeTls(): void {
   const result = configureTlsGroups();
+  if (requireHybridPostgres) console.log('[TLS] PostgreSQL requires TLS 1.3, X25519MLKEM768 and verify-full');
   if (result === 'unavailable') {
     console.warn('Hybrid TLS group preference unavailable. Keeping native TLS settings. Check Node and OpenSSL 3.5+.');
   } else {

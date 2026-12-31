@@ -23,6 +23,12 @@ Strict mode rejects missing or weaker SSL modes, an unsupported runtime, a class
 
 The hybrid group protects key establishment. Certificate signatures follow the existing PKI. See the [PostgreSQL 18 test procedure](pg18-templates.md).
 
+### Strict backend artifact
+
+Use `npm run build:pg-hybrid` in the backend directory for an explicitly strict compiled deployment. It compiles the application and replaces only the deployment policy module in `dist/config/pgTlsProfile.js` using the TypeScript profile in `profiles/pg-hybrid`. Verify that the compiled export `requireHybridPostgres` is true before distributing the artifact. The runtime still requires `PGSSLMODE=verify-full` and trusted Node roots. An unset `LOGPULSE_PG_TLS_GROUPS` selects strict mode on this artifact. A conflicting value aborts startup.
+
+Keep this profile when replacing the image. A normal `npm run build` or a stock Dockerfile build restores the environment-controlled default. For those builds and for a standalone source-based Knex CLI, set `LOGPULSE_PG_TLS_GROUPS=require-hybrid` explicitly to retain the same guarantee. Treat the profile module, TLS policy and database configuration as one release unit. Roll back to the last verified image if startup or a verified application read fails.
+
 ## Verification
 
 Use a known endpoint and an independently verified trust root. Avoid passing tokens, request bodies or private keys to these diagnostics.

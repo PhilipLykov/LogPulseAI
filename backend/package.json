@@ -7,6 +7,7 @@
   "scripts": {
     "dev": "tsx watch src/server.ts",
     "build": "tsc",
+    "build:pg-hybrid": "tsc && tsc --target ES2022 --module NodeNext --skipLibCheck --sourceMap --rootDir profiles/pg-hybrid --outDir dist/config profiles/pg-hybrid/pgTlsProfile.ts",
     "start": "node dist/server.js",
     "migrate": "tsx node_modules/.bin/knex migrate:latest --knexfile knexfile.ts",
     "migrate:rollback": "tsx node_modules/.bin/knex migrate:rollback --knexfile knexfile.ts",

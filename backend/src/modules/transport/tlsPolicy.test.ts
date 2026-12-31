@@ -17,6 +17,12 @@ test('strict PostgreSQL groups cannot opt a plaintext or unverified deployment i
   assert.throws(() => postgresTlsOptions({LOGPULSE_PG_TLS_GROUPS:'invalid'}), /LOGPULSE_PG_TLS_GROUPS/);
 });
 
+test('a strict PostgreSQL build refuses downgrade or unverified transport', () => {
+  assert.throws(() => postgresTlsOptions({},true), /verify-full/);
+  assert.throws(() => postgresTlsOptions({PGSSLMODE:'require'},true), /verify-full/);
+  assert.throws(() => postgresTlsOptions({PGSSLMODE:'verify-full',LOGPULSE_PG_TLS_GROUPS:'inherit'},true), /requires/);
+});
+
 test('prefer hybrid without replacing a configured policy or enabling another transport', () => {
   const env = {...process.env};
   const probes: string[] = [];
@@ -85,6 +91,8 @@ test('real TLS clients interoperate with hybrid-only and classical peers and val
       await new Promise<void>(resolve=>server.close(()=>resolve()));
     }
   }
+  assert.deepEqual(postgresTlsOptions({PGSSLMODE:'verify-full'},true),
+    postgresTlsOptions({PGSSLMODE:'verify-full',LOGPULSE_PG_TLS_GROUPS:'require-hybrid'}));
   await check('X25519MLKEM768','TLSv1.3');
   await check('X25519MLKEM768','TLSv1.3','localhost',true,true);
   await assert.rejects(check('P-256','TLSv1.3','localhost',true,true), /handshake failure|alert/i);
