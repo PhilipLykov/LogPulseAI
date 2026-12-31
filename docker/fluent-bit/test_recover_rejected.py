@@ -158,5 +158,33 @@ class TestRecovery(unittest.TestCase):
             self.assertEqual(len(list(state.glob('*.flb'))), 21)
 
 
+    def test_scheduled_pacing_and_backoff(self):
+        with tempfile.TemporaryDirectory() as base, patch.multiple(
+                os, O_NOFOLLOW=getattr(os, 'O_NOFOLLOW', 0),
+                O_NONBLOCK=getattr(os, 'O_NONBLOCK', 0), create=True):
+            state = Path(base)
+            for i in range(110):
+                path = state/f'{i:03}.flb'
+                path.write_bytes(chunk(ROW * 900) if i == 0 else DATA)
+                os.utime(path, (time.time()-120,)*2)
+            starts = []
+            now = [10.0]
+            def submit(data, count, key):
+                starts.append(now[0])
+                if len(starts) == 100:
+                    raise recovery.Hold('http_429')
+                return count
+            with patch('recover_rejected.deliver', side_effect=submit), \
+                    patch('recover_rejected.time.monotonic', side_effect=lambda: now[0]), \
+                    patch('recover_rejected.time.sleep', side_effect=lambda t: now.__setitem__(0,now[0]+t)):
+                r = recovery.scan(state, 'test', state, limit=1024, paced=True)
+            self.assertEqual(len(starts),100)
+            self.assertAlmostEqual(starts[1]-starts[0],1)
+            self.assertAlmostEqual(starts[99]-starts[1],98*0.05)
+            self.assertEqual((r['committed'],r['pending'],r['held']), (99,10,{'http_429':1}))
+            self.assertEqual(r['remaining_bytes'],10*len(DATA))
+            self.assertIsInstance(r['oldest_pending'],int)
+
+
 if __name__ == '__main__':
     unittest.main()

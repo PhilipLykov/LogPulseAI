@@ -1,6 +1,6 @@
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
-import { v4 as uuidv4, v5 as uuidv5 } from 'uuid';
+import { v5 as uuidv5, v7 as uuidv7 } from 'uuid';
 import { createHash } from 'node:crypto';
 import { getDb } from '../../db/index.js';
 import { requireAuth } from '../../middleware/auth.js';
@@ -390,7 +390,9 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
 
         // 5. Build only one row per independent delivery.
         unique.push({
-          id: uuidv4(),
+          // Insertion-time locality for both UUID indexes, even during
+          // historical replay. Event time and the delivery key stay independent.
+          id: uuidv7(),
           system_id: match.system_id,
           log_source_id: match.log_source_id,
           received_at: receivedAt,

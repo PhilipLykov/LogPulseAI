@@ -499,6 +499,9 @@ test('real HTTP handler with embedded PostgreSQL counts inserts, rejects and bot
     }
     assert.equal(await db('events').where({message:row.message}).first(),undefined);
     assert.equal((await request([{...row}],true)).inserted,1);
+    // Keep a pre-upgrade key on the event that will be delivered again.
+    const legacyId='f6810c3e-d778-4216-b7f7-b64a11204218';
+    await db('events').where({message:row.message}).update({id:legacyId});
     const batch=[row,...Array.from({length:128},(_,i)=>({...row,message:'dlq item '+i})),row];
     await pg.exec("ALTER TABLE events ADD CONSTRAINT fail_dlq CHECK (message <> 'dlq item 127')");
     assert.equal((await replay(batch)).status,500);
@@ -510,7 +513,14 @@ test('real HTTP handler with embedded PostgreSQL counts inserts, rejects and bot
     const again=await replay(batch);
     assert.deepEqual([again.already_committed,again.inserted,again.receipt],[true,0,sent.receipt]);
     assert.equal((await db('audit_log').select('*')).length,1);
-    assert.equal((await db('events').whereLike('message','dlq %')).length,129);
+    const recovered=await db('events').whereLike('message','dlq item %').select('id','timestamp');
+    assert.equal(recovered.length,128);
+    assert.equal(new Set(recovered.map(e=>e.id)).size,128);
+    for (const e of recovered) {
+      assert.match(e.id,/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+      assert.equal(new Date(e.timestamp).getTime(),Date.parse(row.timestamp));
+    }
+    assert.deepEqual(await db('events').where({message:row.message}).select('id'),[{id:legacyId}]);
   });
   await t.test('a source deleted after routing cannot create an orphan or commit a partial batch',async()=>{
     const other={...base,host:'second-host',message:'other system'};

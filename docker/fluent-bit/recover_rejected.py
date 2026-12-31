@@ -214,7 +214,7 @@ def ready():
         client.close()
 
 
-def scan(directory, key=None, state=STATE, *, limit=8):
+def scan(directory, key=None, state=STATE, *, limit=8, paced=False):
     # Keep the live ChunkIO stream under exclusive ownership of Fluent Bit.
     # Only a bounded record of completed file identities lives outside it.
     report = dict(files=0, stable=0, verified=0, committed=0, inserted=0, skipped=0, held={}, pending=0)
@@ -232,6 +232,13 @@ def scan(directory, key=None, state=STATE, *, limit=8):
     deadline = time.monotonic() + (65 if key else 12)
     paused = False
     byte_count = 0
+    next_send = 0.0
+    report.update(remaining_bytes=0, oldest_pending=None)
+    def pending(info):
+        report['pending'] += 1
+        report['remaining_bytes'] += info.st_size
+        stamp = int(info.st_mtime)
+        report['oldest_pending'] = min(report['oldest_pending'] or stamp, stamp)
     for path in sorted(directory.glob('*.flb'), key=lambda p: (p.name <= cursor, p.name)):
         report['files'] += 1
         try:
@@ -249,10 +256,10 @@ def scan(directory, key=None, state=STATE, *, limit=8):
                 continue
             if key:
                 require(time.time() - before.st_mtime <= 86400, 'age')
-            if (paused or attempted >= limit or time.monotonic() >= deadline or
+            if (paused or attempted >= limit or max(next_send, time.monotonic()) >= deadline or
                     byte_count + before.st_size > MAX_FILE):
                 paused = True
-                report['pending'] += 1
+                pending(before)
                 continue
             attempted += 1
             byte_count += before.st_size
@@ -269,6 +276,18 @@ def scan(directory, key=None, state=STATE, *, limit=8):
                 # Stop this pass on a transport failure. File-specific
                 # validation failures must not starve subsequent files.
                 try:
+                    if paced:
+                        # One in flight. Reserve headroom in the 50/s feed bucket
+                        # for live delivery. A large file consumes the next turns.
+                        wait = next_send - time.monotonic()
+                        if wait > 0:
+                            time.sleep(wait)
+                        started = time.monotonic()
+                        if started >= deadline:
+                            pending(before)
+                            paused = True
+                            continue
+                        next_send = started + max(0.05, n / 900)
                     inserted = deliver(blob, n, key)
                 except Hold as exc:
                     paused = str(exc) != 'http_422'
@@ -333,7 +352,7 @@ def main():
             not STATE.stat().st_mode & 0o077, 'state')
     with (STATE/'lock').open('a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        report = scan(location, key, limit=64)
+        report = scan(location, key, limit=1024, paced=True)
         publish(report)
         if report['held']:
             sys.exit(2)
