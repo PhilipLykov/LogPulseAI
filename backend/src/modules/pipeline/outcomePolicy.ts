@@ -1,3 +1,4 @@
+import {memberState} from '../attention/continuity.js';
 import { isStorageFailure } from '../ingest/storageFailure.js';
 import { operationalImpact } from '../ingest/operationalImpact.js';
 import type { ScoreResult } from '../llm/adapter.js';
@@ -18,6 +19,8 @@ export function calibratedOutcome(message: string, model: ScoreResult, program?:
   if (!outcome) return model;
   // A blocked port is direct evidence, but the model can see a higher-risk context.
   if (outcome.it_security > 0) return { ...outcome, it_security: Math.max(outcome.it_security, model.it_security) };
+  if(memberState(message,program)?.signal==='down')
+    return {...model,operational_risk:Math.max(.4,model.operational_risk)};
   const impact = operationalImpact(message, program);
   if (impact) return { ...outcome, [impact.criterion]: Math.max(impact.score, model[impact.criterion]) };
   return outcome;
@@ -61,6 +64,8 @@ export function failedUnitName(raw: string): string | undefined {
 
 export function observedOutcome(raw: string, program?: string | null): ScoreResult | undefined {
   if (!raw || raw.length > 16384) return;
+  // A failed member reduces redundancy. It cannot prove a group outage.
+  if(memberState(raw,program)?.signal==='down')return scores(.4);
   const impact = operationalImpact(raw, program);
   if (impact) return { ...scores(0), [impact.criterion]: impact.score };
   const body = raw.trim().replace(/^- - /, '');

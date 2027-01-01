@@ -292,12 +292,16 @@ export function impactDeliveryId(key:TelegramTransition,windowId:string,fingerpr
 
 export function canPage(impact:ServiceImpact|null|undefined,score:number,end:string|Date,now:Date) {
   const age=+now-millis(end);
-  return !!impact && impact.version===1 && impact.kind==='operation' &&
+  return !!impact && impact.version===1 &&
     Number.isFinite(impact.floor) && impact.floor>=.8 && impact.floor<=1 &&
     Math.fround(impact.floor)===Math.fround(score) &&
     Number.isFinite(impact.base) && impact.base>=0 && impact.base<impact.floor &&
-    Number.isFinite(impact.failures) && impact.failures>0 && Number.isFinite(impact.successes) && impact.successes>0 &&
-    impact.rate!==null && Number.isFinite(impact.rate) && impact.rate>0 && impact.rate<1 &&
+    ((impact.kind==='operation' && Number.isFinite(impact.failures) && impact.failures>0 &&
+      Number.isFinite(impact.successes) && impact.successes>0 &&
+      impact.rate!==null && Number.isFinite(impact.rate) && impact.rate>0 && impact.rate<1) ||
+     (impact.kind==='connectivity' && impact.floor===.85 && Number.isInteger(impact.failures) &&
+      impact.failures>=3 && impact.failures<=32 && impact.subjects===2 && impact.instants===3 &&
+      impact.span_seconds>=6 && impact.span_seconds<=45 && impact.rate===null && impact.successes===0)) &&
     typeof impact.fingerprint==='string' && /^[a-f0-9]{64}$/.test(impact.fingerprint) &&
     age>=0 && age<=300000;
 }
@@ -313,6 +317,11 @@ export async function impactNotice(db:Knex,item:TelegramTransition & {
   const proof=(await loadImpacts(db,[item.window_id])).get(item.window_id);
   if(!proof||proof.fingerprint!==stored.fingerprint||
      !canPage(proof,item.checked_score,item.window_end,new Date())||!proof.refs.length) return;
+  if(proof.kind==='connectivity'){
+    const owner=await db('windows').where({id:item.window_id,system_id:item.system_id,trigger:'time'}).first('id');
+    if(!owner || stored.kind!==proof.kind)return;
+    return {origin:'Network path',impact:proof.failures+' link members down and DNS timeouts on a second system. Check shared connectivity.'};
+  }
   // Never take an origin from another high score. Request only vetted
   // reference IDs and omit the raw messages even on a failed lookup.
   const refs=await db('windows as w').join('events as e','e.system_id','w.system_id')

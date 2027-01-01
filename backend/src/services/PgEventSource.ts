@@ -474,13 +474,14 @@ export class PgEventSource implements EventSource {
   // One small page across all local systems. Once an unknown template is
   // linked, only the regular scorer should see it again. Exclude retained PG
   // rows for systems now configured to read Elasticsearch.
-  async getIdleCandidates(limit: number, systemId?: string): Promise<LogEvent[]> {
+  async getIdleCandidates(limit: number, systemId?: string, priorityIds?: string[]): Promise<LogEvent[]> {
     if (!Number.isInteger(limit) || limit < 1) return [];
     const now = Date.now();
     const query = this.pendingEvents(new Date(now - 15 * 60_000).toISOString(), now)
       .whereNull('template_id')
       .whereIn('system_id', this.db('monitored_systems').select('id').where('event_source', 'postgresql'));
     if (systemId) query.where('system_id', systemId);
+    if (priorityIds) query.whereIn('events.id',priorityIds.slice(0,512));
     return query.orderBy('events.timestamp', 'asc').orderBy('id', 'asc').limit(Math.min(2000, limit));
   }
 

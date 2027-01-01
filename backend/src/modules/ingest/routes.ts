@@ -1,3 +1,4 @@
+import {observeCommitted} from '../attention/rapid.js';
 import { setImmediate as yieldTurn } from 'node:timers/promises';
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { v5 as uuidv5, v7 as uuidv7 } from 'uuid';
@@ -258,6 +259,7 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
 
       // Collect rows for batch insert
       const unique: any[] = [];
+      const committed = new Set<string>();
 
       for (let i = 0; i < entries.length; i++) {
         if (flow.large_flushes && i && i % 512 === 0) await yieldTurn();
@@ -441,8 +443,11 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
                 .insert(pending)
                 .onConflict(['normalized_hash', 'timestamp'])
                 .ignore()
-                .returning('system_id');
-              for (const row of stored) deliveries.inserted(row.system_id);
+                .returning(['system_id','id']);
+              for (const row of stored) {
+                deliveries.inserted(row.system_id);
+                if(!replay) committed.add(row.id);
+              }
               inserted += stored.length;
             }
             return true;
@@ -465,6 +470,8 @@ export async function registerIngestRoutes(app: FastifyInstance): Promise<void> 
           return reply.code(500).send({ error: 'Failed to persist events.' });
         }
       }
+
+      if(!replay && committed.size) observeCommitted(unique,committed);
 
       // Flush discovery buffer (non-blocking, fire-and-forget)
       if (discoveryRows.length > 0 && !replay) {

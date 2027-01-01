@@ -1,3 +1,4 @@
+import {startRapid} from './modules/attention/rapid.js';
 import { config, localTimestamp } from './config/index.js';
 import { initializeTls } from './config/tlsPolicy.js';
 import { initDb, closeDb } from './db/index.js';
@@ -40,6 +41,19 @@ async function main(): Promise<void> {
   //    UPDATE first, so port 3000 never opened and the dashboard showed
   //    "Network error".
   const app = await buildApp();
+  let nextProbe=0,ready=false;
+  app.get('/readyz',async(_req,reply)=>{
+    const now=Date.now();
+    if(now>=nextProbe){
+      nextProbe=now+4000;
+      ready=false;
+      try{
+        const row=await db.raw("SELECT NOT pg_is_in_recovery() AND NOT current_setting('transaction_read_only')::boolean AS ready").timeout(1500);
+        ready=row.rows[0]?.ready===true;
+      }catch{/* no connection details on the health endpoint */}
+    }
+    return reply.header('Cache-Control','no-store').code(ready?200:503).send({ready});
+  });
 
   try {
     await app.listen({ host: config.host, port: config.port });
@@ -57,6 +71,7 @@ async function main(): Promise<void> {
   //    (API key may come from env or DB, and can be set/changed via UI at runtime)
   const llm = new OpenAiAdapter();
   const pipelineScheduler = startPipelineScheduler(db, llm);
+  const stopRapid=startRapid(db,pipelineScheduler.priority);
 
   // 6. Start connector poll scheduler
   const connectorIntervalMs = envIntervalMs(process.env.CONNECTOR_POLL_INTERVAL_MS, 60_000);
@@ -81,6 +96,7 @@ async function main(): Promise<void> {
     try {
       await closeAllEsClients();
       await app.close();
+      await stopRapid();
       await closeDb();
     } catch (err) {
       console.error(`[${localTimestamp()}] Error during shutdown:`, err);

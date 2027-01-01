@@ -1,3 +1,4 @@
+import {prioritySelection,completedPriority} from '../attention/rapid.js';
 import { startFindingReview } from './findingReview.js';
 import type { Knex } from 'knex';
 import { startRuleAudit } from '../normalBehavior/ruleAudit.js';
@@ -215,6 +216,23 @@ async function runPass(
         logger.error('Local event scoring failed', err);
       }
       pass.localMs = Math.floor(performance.now() - began);
+    } else if (pass && !pass.stopped() && scoring?.errors===0 && !scoring.llmPaused &&
+        summaries.status==='fulfilled' && !wakeBefore && !wakeAfter) {
+      const ids=prioritySelection(Date.now());
+      if(ids.length){
+        const began=performance.now();
+        try {
+          const page=await runPerEventScoringJob(db,llm,{
+            localOnly:true,priorityIds:ids,chunkSize:512,normalizeSql:cfg.normalize_sql_statements,
+          });
+          if(!page.errors&&!page.llmPaused){
+            completedPriority(ids,page.scored);
+            if(page.batchWakeAt!==undefined && retryMs===undefined)
+              batchWakeAt=Math.min(batchWakeAt??Infinity,page.batchWakeAt);
+          }
+        }catch{logger.warn('Priority follow-up deferred');}
+        pass.localMs=Math.floor(performance.now()-began);
+      }
     }
     return { scored: scoring?.scored ?? 0, windows: windows.length, analyzed, retryMs,
       ...(batchWakeAt !== undefined ? { batchWakeAt } : {}) };
@@ -261,7 +279,7 @@ export function startWindowScanner(db: Knex, afterScan?: (startedAt: number) => 
 export function startPipelineScheduler(
   db: Knex,
   llm: OpenAiAdapter,
-): { stop: () => void } {
+): { stop: () => void; priority:(ids:string[])=>Promise<boolean> } {
   let running = false;
   let stopped = false;
   let currentTimer: ReturnType<typeof setTimeout> | null = null;
@@ -366,7 +384,7 @@ export function startPipelineScheduler(
     await scoreDuringIdle(startedAt, false);
   });
 
-  async function scoreDuringIdle(startedAt: number, between: boolean) {
+  async function scoreDuringIdle(startedAt: number, between: boolean, priorityIds?:string[]) {
     const expected = idleTimer;
     if (!expected || stopped || running || currentTimer !== expected) return;
     if (between && (!warm || localRun || idleUntil - Date.now() < LOCAL_MARGIN_MS || !timeForLocalPage(startedAt))) return;
@@ -395,7 +413,9 @@ export function startPipelineScheduler(
         const start = performance.now();
         localPageStats.midpoint_passes++;
         try {
-          const page = await localPage(db, llm, cfg);
+          const page = priorityIds ? await runPerEventScoringJob(db,llm,{
+            localOnly:true,priorityIds,chunkSize:512,normalizeSql:cfg.normalize_sql_statements,
+          }) : await localPage(db, llm, cfg);
           localPageStats.midpoint_scored += page.scored;
           if (page.errors) localPageStats.midpoint_errors++;
           due = page.batchWakeAt;
@@ -573,6 +593,13 @@ export function startPipelineScheduler(
   })();
 
   return {
+    async priority(ids) {
+      if(!ids.length || !warm || stopped || running || localRun || blocked || !idleTimer ||
+        idleUntil-Date.now()<LOCAL_MARGIN_MS)return false;
+      const before=localPageStats.midpoint_passes;
+      await scoreDuringIdle(Date.now(),true,ids);
+      return localPageStats.midpoint_passes>before;
+    },
     stop: () => {
       stopped = true;
       scanner.stop();

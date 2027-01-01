@@ -1,3 +1,4 @@
+import {prioritySelection} from '../attention/rapid.js';
 import { prioritizeGroups, reviewPriority } from './reviewPriority.js';
 import { excludesFromAnalysis } from './normalBehavior.js';
 import { topologyContext } from '../attention/windows.js';
@@ -264,7 +265,7 @@ export function liveBatchDeadline(
 export async function runPerEventScoringJob(
   db: Knex,
   llm: LlmAdapter,
-  options?: { chunkSize?: number; systemId?: string; normalizeSql?: boolean; maxChunks?: number; passMs?: number; prioritizeLive?: boolean; localOnly?: boolean; quotaOnly?: boolean; batchLive?: boolean },
+  options?: { chunkSize?: number; systemId?: string; normalizeSql?: boolean; maxChunks?: number; passMs?: number; prioritizeLive?: boolean; localOnly?: boolean; priorityIds?: string[]; quotaOnly?: boolean; batchLive?: boolean },
 ): Promise<{ scored: number; templates: number; errors: number; llmPaused: boolean; morePending?: boolean; deferredErrors?: number; batchWakeAt?: number }> {
   const chunkSize = Math.max(1, Math.floor(options?.chunkSize ?? DEFAULT_CHUNK_SIZE));
   const quotaOnly = options?.quotaOnly === true;
@@ -303,7 +304,7 @@ export async function runPerEventScoringJob(
   // Fetch once before loading configuration so an empty queue costs one indexed read.
   const idlePage = quotaOnly ? await new PgEventSource(db).getQuotaCandidates(chunkSize)
     : localOnly && !probePending
-    ? await new PgEventSource(db).getIdleCandidates(chunkSize, options?.systemId) : undefined;
+    ? await new PgEventSource(db).getIdleCandidates(chunkSize, options?.systemId, options?.priorityIds) : undefined;
   if (localOnly && !idlePage?.length) {
     return { scored: 0, templates: 0, errors: 0, llmPaused: quotaOnly };
   }
@@ -1028,7 +1029,12 @@ export async function runPerEventScoringJob(
         const elapsedMs = Date.now() - jobStart;
         // If cache preparation used the slice, still permit one request before
         // yielding. Never start a new request after the hard ten-minute guard.
-        if (elapsedMs >= MAX_SCORING_JOB_MS || (attempted && elapsedMs >= passMs)) {
+        // Yield at a request boundary when fresh priority work arrived
+        // outside this page. Never cancel a paid request or consume another
+        // sender's retry. Rotation and the ordinary backlog timer are retained.
+        const urgentTurn=scheduled && attempted && elapsedMs>=12000 &&
+          prioritySelection(Date.now()).some(id=>!eventMap.has(id));
+        if (elapsedMs >= MAX_SCORING_JOB_MS || (attempted && elapsedMs >= passMs) || urgentTurn) {
           expired = true;
           break;
         }

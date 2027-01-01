@@ -127,7 +127,7 @@ test('real HTTP handler with embedded PostgreSQL counts inserts, rejects and bot
       put(path:string,_opts:unknown,fn:unknown){ if(path==='/api/v1/config') put=fn; },
     } as unknown as FastifyInstance);
     let status=0;
-    for (const key of [PRECISION_BOUNDARY_KEY, PROBE_BOUNDARY_KEY]) {
+    for (const key of [PRECISION_BOUNDARY_KEY, PROBE_BOUNDARY_KEY, 'continuity_state_v1']) {
       status=0;
       await put({body:{key,value:{}}},{
         code(n:number){ status=n;return this; },send(){},

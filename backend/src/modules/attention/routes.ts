@@ -1,3 +1,4 @@
+import {rapidStatus} from './rapid.js';
 import {bumpEpoch,epoch,parseConfirmation,parseRoleEdit,roleKey} from './topologyRoles.js';
 import {observedHost} from './incidents.js';
 import { maskedReturns } from './maskedReturns.js';
@@ -284,6 +285,7 @@ export async function attentionRoutes(app: FastifyInstance): Promise<void> {
     requireAll(P.SYSTEMS_MANAGE,...edit,P.RAG_USE),actor,busy);
   const viewMap=[P.DASHBOARD_VIEW,P.SYSTEMS_VIEW,P.EVENTS_VIEW] as const;
   const changeMap=[P.SYSTEMS_MANAGE,...viewMap,P.EVENTS_ACKNOWLEDGE] as const;
+  app.get('/continuity',{preHandler:requireAll(...viewMap)},async()=>rapidStatus());
   app.get('/topology',{preHandler:requireAll(...viewMap)},async(req,reply)=>{
     reply.header('Cache-Control','private, no-store');
     try {return await topologyView(db,boardRows);}

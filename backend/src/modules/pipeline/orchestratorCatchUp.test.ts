@@ -1,3 +1,4 @@
+import {startRapid,observeCommitted,rapidStatus} from '../attention/rapid.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
@@ -161,6 +162,7 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
   }
 
   async function drive(options: {
+    priority?:boolean;
     scans: number[]; finish: number; catchUp: boolean; sqlMs?: number; localHitsOnly?: boolean; fireMidpoint?: boolean;
     guard?: 'stop' | 'pause' | 'retry' | 'ready' | 'error' | 'localError';
   }) {
@@ -198,6 +200,10 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
             assert.equal(locks, 1);
           }
           clock = base + finish;
+          if(options.priority){
+            const rows=await db('events').whereNot('kind','trigger');
+            observeCommitted(rows.map(row=>({...row,severity:'error'})),new Set(rows.map(row=>row.id)));
+          }
           if (guard === 'retry' || guard === 'ready') {
             await db('analysis_jobs').insert({
               held: false, system_id: a, window_id: randomUUID(),
@@ -281,6 +287,16 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
       assert.equal(warm.score_count, 1);
     } finally { scheduler.stop(); }
   }
+
+  await t.test('priority commits during a paid batch reuse its leader and never bill cache hits',async()=>{
+    const end=startRapid(db,async()=>false);
+    try{
+      const before=rapidStatus();
+      await drive({priority:true,localHitsOnly:true,scans:[],finish:15000,catchUp:true});
+      assert.equal(rapidStatus().busy_scored-before.busy_scored,2);
+      assert.equal(rapidStatus().priority_buffer,0);
+    }finally{await end();}
+  });
 
   for (const reason of ['pause','config']) {
     await t.test('resume at the next scan after ' + reason + ' without invoking the provider from scan', async () => {
@@ -407,6 +423,7 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
   }
 
   type IdleCase = {
+    priority:(ids:string[])=>Promise<boolean>;
     timer: Timer;
     idle: Timer;
     calls: string[][];
@@ -453,12 +470,26 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
         ]);
         clock = timer.due;
         localReads = locks = unlocks = 0;
-        await check({ timer, idle, calls, stop: scheduler.stop });
+        await check({ timer, idle, calls, stop: scheduler.stop, priority:scheduler.priority });
       } finally {
         scheduler.stop();
         failLocalRead = denyLeader = false;
         afterLock = holdRead = undefined;
       }
+    });
+
+  await idleCase('fresh priority IDs use the idle leader, respect ACKs and leave unrelated events in order',
+    async ({priority,calls,idle})=>{
+      const ids=await db('events').whereIn('kind',['ack','direct']).pluck('id');
+      assert.equal(await priority(ids),true);
+      assert.deepEqual(await pending(),['ack','cached']);
+      assert.deepEqual(calls,[['recent score']]);
+      assert.equal(idle.cancelled,false);
+      assert.equal(locks,1);
+      assert.equal(unlocks,1);
+      await queueWindow();
+      assert.equal(await priority(ids),false);
+      assert.equal(locks,1);
     });
 
   for (const mode of ['normal', 'duplicate callback'] as const) {

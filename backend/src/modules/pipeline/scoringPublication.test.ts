@@ -1,3 +1,5 @@
+import {randomUUID} from 'node:crypto';
+import {startRapid,observeCommitted,prioritySelection,completedPriority} from '../attention/rapid.js';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { PGlite } from '@electric-sql/pglite';
@@ -909,6 +911,43 @@ test('atomic event publication and accounting on PostgreSQL', async t => {
     id = (await db('events').first()).id;
     assert.equal((await run(undefined,esId)).scored,0);
     assert.equal(await count('llm_usage'),0);
+  });
+  await t.test('yield between requests only for a new priority ID outside the selected page',async t=>{
+    await pg.exec('CREATE TEMP TABLE windows(id uuid,from_ts timestamptz); CREATE TEMP TABLE analysis_jobs(system_id uuid,window_id uuid,to_ts timestamptz,held boolean,historical boolean)');
+    const stop=startRapid(db,async()=>false);
+    let clock=Date.now();
+    t.mock.method(Date,'now',()=>clock);
+    try{
+      for(const arrival of [false,true]){
+        await reset(2);
+        await pg.exec(`UPDATE monitored_systems SET event_source='postgresql' WHERE id=md5('es')::uuid;
+          UPDATE events SET system_id=md5('es')::uuid,message='failure-B' WHERE id=md5('2')::uuid;
+          UPDATE events SET message='failure-A' WHERE id=md5('1')::uuid`);
+        const ids=await db('events').pluck('id');
+        let calls=0;
+        const llm={async scoreEvents(batch:unknown[]){
+          calls++;
+          clock+=13000;
+          if(calls===1){
+            const id=arrival?randomUUID():ids[0];
+            observeCommitted([{id,system_id:pgId,message:'operation failed',severity:'error',
+              timestamp:new Date(clock),received_at:new Date(clock)}],new Set([id]));
+          }
+          return {scores:batch.map(()=>score),usage};
+        }} as unknown as LlmAdapter;
+        const step=()=>runPerEventScoringJob(db,llm,{prioritizeLive:true,maxChunks:1,chunkSize:1000,passMs:90000});
+        const result=await step();
+        assert.equal(calls,arrival?1:2);
+        assert.equal(result.scored,calls);
+        completedPriority(prioritySelection(clock),0);
+        if(arrival){
+          assert.ok(result.morePending);
+          assert.equal((await step()).scored,1);
+        }
+        assert.equal(calls,2);
+        assert.equal(await count('llm_usage'),2);
+      }
+    }finally{await stop();await pg.exec('DROP TABLE windows,analysis_jobs');}
   });
   await t.test('a slow failing sender cannot occupy the first request in every scheduled pass', async t => {
     await reset(2);
