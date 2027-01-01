@@ -88,7 +88,17 @@ PADDED = (
     ('tcp', 'Feb 14 23:59:59', '', 'mgr', '12345 mgr:  second'),
     ('udp', 'Mar  9 09:02:03', '', 'links', '00012 links:  third'),
 )
-SYSLOG_INPUTS = (19, 6, 1)  # UDP/5140, TCP/5140, TCP/5141
+# A device restart can emit several lines with the same sequence.
+# They have neither a clock nor a component header.
+CONTINUATIONS = (
+    ('udp', '12', 'Software version for fixture platform, build 17'),
+    ('tcp', '12', 'Includes various components by Example Inc.'),
+    ('udp', '12', 'Compiled on Thursday 13 by fixture'),
+    ('tcp', '12', 'Support: https://example.invalid/fixture'),
+    ('udp', '0', 'Dec 31 status pending'),
+    ('udp', '123456789', 'Jan  1 00:00:00.123: diagnostic without a facility'),
+)
+SYSLOG_INPUTS = (23, 8, 1)  # UDP/5140, TCP/5140, TCP/5141
 EXPECTED = sum(SYSLOG_INPUTS) + 6 + 2  # Docker after filtering, OTLP HTTP and gRPC
 
 
@@ -200,6 +210,8 @@ def probe(resume):
         frames.append((transport, 5140, '<188>' + prefix + clock + ': ' + body))
     for transport, clock, host, _, body in PADDED:
         frames.append((transport, 5140, f'<188> {clock} {host} {body}'))
+    for transport, seq, body in CONTINUATIONS:
+        frames.append((transport, 5140, f'<189>{seq}: {body}'))
     frames.extend((case.transport, case.port, case.wire()) for case in MODERN)
     frames.append(('udp', 5140, MALFORMED))
     frames.extend(('udp', 5140, raw) for raw in (
@@ -396,6 +408,11 @@ def verify(version, result, require_flat):
         check(item.get('pri') == '188' and 'seq' not in item, text + ' event code')
         check(item.get('device_clock') == clock, text + ' padded clock')
         check(item.get('host', '') == host and item.get('program') == topic, text + ' padded header')
+    for transport, seq, text in CONTINUATIONS:
+        item = syslog(text, transport)
+        check_receipt_time(item, text)
+        check(item.get('pri') == '189' and item.get('seq') == seq, text + ' continuation')
+        check(not any(key in item for key in ('device_clock', 'host', 'program')), text + ' invented fields')
     for case in MODERN:
         row = syslog(case.message, case.transport)
         for field in ('pri', 'host', 'program', 'pid', 'msgid', 'extradata'):
