@@ -71,7 +71,17 @@ MODERN = (
     RFC5424('sample-207', '-', None, pid='124'),
 )
 MALFORMED = '<14>invalid-header sample-208'
-SYSLOG_INPUTS = (14, 2, 1)  # UDP/5140, TCP/5140, TCP/5141
+# Include both calendar layouts. The previous BSD expression swallowed
+# the first token of the date or made the hour look like a program.
+NETWORK = (
+    ('udp', '4521', 'Dec 31 22:59:23.698', '%STACK-4-REDUNDANCY_LOSS: first'),
+    ('tcp', '4522', 'Jan  1 00:00:23.699', '%STACK-4-REDUNDANCY_LOSS: second'),
+    ('udp', '123', '*Feb  9 09:12:01', '%LINK-3-UPDOWN: interface changed'),
+    ('tcp', '124', '.Oct 10 11:00:00.123456 UTC', '%LINK-3-UPDOWN: state changed'),
+    ('udp', None, 'Jul 17 11:00:00.123', '%MODULE-5-EDGE: no sequence'),
+    ('tcp', '1', 'Mar  1 12:00:00', '%SVC-4-WARN: count 1'),
+)
+SYSLOG_INPUTS = (17, 5, 1)  # UDP/5140, TCP/5140, TCP/5141
 EXPECTED = sum(SYSLOG_INPUTS) + 6 + 2  # Docker after filtering, OTLP HTTP and gRPC
 
 
@@ -174,6 +184,9 @@ def probe(resume):
     sent_at = time.time()
     frames = [('udp', 5140, '<14>Dec 19 19:25:11 device app[123]: fixture-udp'),
               ('tcp', 5140, '<11>Jul  2 12:15:42 device app[456]: fixture-tcp')]
+    for transport, seq, clock, body in NETWORK:
+        prefix = (seq + ': ') if seq else ''
+        frames.append((transport, 5140, '<188>' + prefix + clock + ': ' + body))
     frames.extend((case.transport, case.port, case.wire()) for case in MODERN)
     frames.append(('udp', 5140, MALFORMED))
     frames.extend(('udp', 5140, raw) for raw in (
@@ -302,6 +315,8 @@ def replay(version, folder, resume):
                 result['failures'].append('version mismatch')
             if docker('inspect', '--format', '{{.State.ExitCode}}', collector) != '0':
                 result['failures'].append('unclean shutdown')
+            if any(x in diag.lower() for x in ('invalid time format','cannot parse','invalid time string','time string length')):
+                result['failures'].append('clock parser diagnostic')
             result['errors'] = [line.split('[error]', 1)[1] for line in diag.splitlines() if '[error]' in line]
             return result
         finally:
@@ -356,6 +371,12 @@ def verify(version, result, require_flat):
               and row.get('pid') == pid and row.get('time') == wall
               and row.get('timestamp', '')[5:].startswith(utc), transport + ' RFC 3164 fields')
 
+    for transport, seq, clock, text in NETWORK:
+        item = syslog(text, transport)
+        check_receipt_time(item, text)
+        check(item.get('pri') == '188' and item.get('seq') == seq, text + ' sequence')
+        check(item.get('device_clock') == clock, text + ' clock')
+        check('program' not in item and 'host' not in item, text + ' spurious identity')
     for case in MODERN:
         row = syslog(case.message, case.transport)
         for field in ('pri', 'host', 'program', 'pid', 'msgid', 'extradata'):

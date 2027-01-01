@@ -5,6 +5,7 @@ import { DeliveryPrecision } from './deliveryPrecision.js';
 import { DeliveryBatch } from './ingestFlow.js';
 import { computeNormalizedHash, hasDeliveryHeader, normalizeEntry } from './normalize.js';
 import { redactEvent } from './redact.js';
+import { adaptSyslog } from './syslogWire.js';
 
 // Synthetic records shaped like Fluent Bit output on the mixed UDP/TCP port.
 const route = { system_id: 'site', log_source_id: 'device' };
@@ -126,5 +127,36 @@ test('recover the exact empty MSG frame emitted by the mixed collector without d
     assert.equal(syslogHeader(malformed)?.invalid,true);
     assert.equal(parse(malformed).message,'Invalid RFC 5424 header');
     assert.doesNotMatch(JSON.stringify(parse(malformed)),/fixture-private/);
+  }
+});
+
+test('yearless sequenced messages keep the code, priority and sender fraction across retries', () => {
+  const frame = {collector:'fluent-bit', pri:'188', seq:'4521', message:'%MODULE-4-REDUNDANCY_LOSS: member unavailable',
+    device_clock:'Dec 31 23:59:59.683245', timestamp:'2027-01-01T00:00:01.411000Z',source_ip:'udp://192.0.2.10:51002'};
+  const read = (overrides: Record<string,unknown>={}) =>
+    normalizeEntry(adaptSyslog({...frame,...overrides},300) as Parameters<typeof normalizeEntry>[0])!;
+  const a=read();
+  assert.equal(a.timestamp,'2026-12-31T23:59:59.683Z');
+  assert.equal(a.message,frame.message);
+  assert.equal(a.severity,'warning');
+  assert.equal(a.host,'192.0.2.10');
+  assert.equal(a.program,undefined);
+  assert.equal(a.raw?.device_clock,frame.device_clock);
+  const h=computeNormalizedHash(a,route);
+  assert.equal(h,computeNormalizedHash(read(),route));
+  assert.notEqual(h,computeNormalizedHash(read({seq:'4522'}),route));
+  assert.notEqual(h,computeNormalizedHash(read({device_clock:'Dec 31 23:59:59.683246'}),route));
+  assert.equal(read({device_clock:'Jan  1 00:00:00.011'}).timestamp,'2027-01-01T00:00:00.011Z');
+  assert.equal(read({device_clock:'Jan  1 00:00:00 UTC'}).timestamp,'2027-01-01T00:00:00.000Z');
+});
+
+test('clock quality, unrelated messages and implausible network clocks retain collector time', () => {
+  const row={collector:'fluent-bit',pri:'11',seq:'3',timestamp:'2027-03-01T00:00:00.100000Z',
+    device_clock:'Mar  1 00:00:00.020',message:'%LINK-3-STATE: sample'};
+  for (const changes of [{collector:'other'},{pri:'192'},{message:'not a device header'},
+    ...['Feb 29 23:59:59','Mar 1 02:00:00','Mar 1 00:00:07','Mar 1 00:00:01 PST',
+        '*Mar 1 00:00:00','.Mar 1 00:00:00','Feb 28 23:54:59'].map(device_clock=>({device_clock}))]) {
+    const input={...row,...changes};
+    assert.equal(adaptSyslog(input,300),input);
   }
 });
