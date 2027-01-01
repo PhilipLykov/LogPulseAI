@@ -191,7 +191,9 @@ async function runPass(
       }
     };
     const produce = async () => {
-      if (pass) await focusedTurn(true);
+      // A slow first request can leave another full burst waiting. Allow
+      // exactly one refill before the ordinary page, even under continuous load.
+      if (pass && await focusedTurn(true)) await focusedTurn(true);
       if (failed) return { ...failed, scored: 0 };
       const page = await runPerEventScoringJob(db, llm, {
         chunkSize: options?.chunkSize ?? cfg.scoring_chunk_size,

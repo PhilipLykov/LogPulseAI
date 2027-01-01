@@ -317,6 +317,46 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
     } finally { await end(); }
   });
 
+  await t.test('a replenished burst gets a second turn, then ordinary work must run', async()=>{
+    clock=base;
+    await pg.exec('TRUNCATE events,event_scores,message_templates,llm_usage,analysis_jobs');
+    await db('app_config').where({key:'llm_provider_health'}).del();
+    const end=startRapid(db,async()=>false);
+    const enqueue=async(message:string)=>{
+      const rows=Array.from({length:4},(_,i)=>({
+        ...event(message+i,a,message,0),severity:'error',received_at:new Date(clock),timestamp:new Date(clock-1),
+      }));
+      await db('events').insert(rows);
+      observeCommitted(rows,new Set(rows.map(row=>row.id)));
+    };
+    const calls:string[][]=[];
+    const adapter={
+      updateConfig(){}, isConfigured:()=>true,
+      async scoreEvents(batch:{message:string}[]){
+        calls.push(batch.map(row=>row.message));
+        clock+=5000;
+        if(calls.length===1)await enqueue('second urgent message');
+        if(calls.length===2)await enqueue('third urgent message');
+        const score={it_security:.2,performance_degradation:0,failure_prediction:0,anomaly:0,compliance_audit:0,operational_risk:0};
+        return {scores:batch.map(()=>score),usage:{model:'gpt-6-luna',request_count:1,token_input:400,token_output:10,token_cached:0}};
+      },
+    } as unknown as OpenAiAdapter;
+    await db('events').insert({...event('normal',a,'ordinary status',0),severity:'warning'});
+    await enqueue('first urgent message');
+    const scheduler=startPipelineScheduler(db,adapter);
+    try {
+      const timer=await nextTick();
+      clock=timer.due;
+      await timer.run();
+      assert.deepEqual(calls.slice(0,2),[['first urgent message'],['second urgent message']]);
+      assert.equal(calls.length,3);
+      assert.deepEqual(calls[2].slice().sort(),['ordinary status','third urgent message']);
+      assert.deepEqual(await pending(),[]);
+      assert.equal(rapidStatus().priority_buffer,0);
+      assert.equal((await db('llm_usage')).length,3);
+    } finally {scheduler.stop();await end();}
+  });
+
   for (const reason of ['pause','config']) {
     await t.test('resume at the next scan after ' + reason + ' without invoking the provider from scan', async () => {
       clock = base;
