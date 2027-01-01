@@ -912,6 +912,40 @@ test('atomic event publication and accounting on PostgreSQL', async t => {
     assert.equal((await run(undefined,esId)).scored,0);
     assert.equal(await count('llm_usage'),0);
   });
+  await t.test('priority miss survives local linking and deadline, bills once and skips an ACK', async () => {
+    await reset(5);
+    await pg.exec(`UPDATE events SET "timestamp"=now()-interval '2 seconds',received_at=now()-interval '1 second',
+      message=CASE WHEN id=md5('5')::uuid THEN 'ordinary row' ELSE 'red widget' END`);
+    const rows = await db('events').whereNot('message','ordinary row');
+    const stop = startRapid(db,async()=>false);
+    let calls = 0;
+    const llm = {async scoreEvents(batch: unknown[]){
+      calls++;
+      assert.equal(batch.length,1);
+      return { scores:[score], usage };
+    }} as unknown as LlmAdapter;
+    try {
+      observeCommitted(rows,new Set(rows.map(e=>e.id)));
+      const ids=prioritySelection(Date.now());
+      assert.equal(ids.length,4);
+      const page=await runPerEventScoringJob(db,llm,{localOnly:true,priorityIds:ids});
+      assert.equal(page.scored,0);
+      assert.equal(calls,0);
+      assert.equal((await db('events').whereNotNull('template_id')).length,4);
+      assert.equal(prioritySelection(Date.now()+31000).length,4);
+      await db('events').where({id:ids[0]}).update({acknowledged_at:new Date()});
+      const focused=()=>runPerEventScoringJob(db,llm,{priorityIds:ids,prioritizeLive:true,passMs:12000,maxChunks:1,chunkSize:512});
+      assert.equal((await focused()).scored,3);
+      assert.equal((await focused()).scored,0);
+      assert.equal((await db('events').whereNull('scored_at')).length,2);
+      assert.equal((await db('message_templates').first()).occurrence_count,4);
+      assert.equal(await count('llm_usage'),1);
+      assert.equal(calls,1);
+    } finally {
+      completedPriority(prioritySelection(Date.now()),0);
+      await stop();
+    }
+  });
   await t.test('yield between requests only for a new priority ID outside the selected page',async t=>{
     await pg.exec('CREATE TEMP TABLE windows(id uuid,from_ts timestamptz); CREATE TEMP TABLE analysis_jobs(system_id uuid,window_id uuid,to_ts timestamptz,held boolean,historical boolean)');
     const stop=startRapid(db,async()=>false);

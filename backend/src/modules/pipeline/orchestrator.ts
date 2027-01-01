@@ -116,6 +116,7 @@ const LOCAL_MARGIN_MS = 15_000;
 type PipelineOptions = { windowMinutes?: number; wMeta?: number; chunkSize?: number };
 interface ScheduledPass {
   workersStartedAt?: number;
+  priority?: () => Promise<boolean>;
   missedScanAt?: number;
   missedMidpointAt?: number;
   localMs: number;
@@ -158,17 +159,67 @@ async function runPass(
     // Independent progress: a long per-event batch cannot hold up completed windows.
     // One producer and a bounded window dispatcher share the existing pool.
     if (pass) pass.workersStartedAt = Date.now();
-    const [events, summaries] = await Promise.allSettled([
-      runPerEventScoringJob(db, llm, {
+    // The elected leader owns one event producer. Reuse it between pages
+    // and while the independent window dispatcher is finishing a long call.
+    // Do not grant a second lease or race a paid batch with another scorer.
+    type Page = Awaited<ReturnType<typeof runPerEventScoringJob>>;
+    let extraScored = 0;
+    let inFlight: Promise<boolean> | undefined;
+    let failed: Page | undefined;
+    const focusedTurn = async (opening = false): Promise<boolean> => {
+      if (!pass || pass.stopped() || failed || scoringRetries(db).size) return false;
+      const ids = prioritySelection(Date.now());
+      // Coalesce isolated arrivals into the regular page on entry.
+      if (!ids.length || (opening && ids.length < 4)) return false;
+      const began = performance.now();
+      try {
+        const page = await runPerEventScoringJob(db, llm, {
+          priorityIds: ids, chunkSize: 512, normalizeSql: cfg.normalize_sql_statements,
+          maxChunks: 1, passMs: 12_000, prioritizeLive: true,
+        });
+        extraScored += page.scored;
+        if (page.errors || page.llmPaused) failed = page;
+        // Partial pages have already retired the published IDs individually.
+        completedPriority(page.morePending || failed ? [] : ids, page.scored, true);
+        return true;
+      } catch (err) {
+        logger.error('Priority page deferred', err);
+        failed = { scored: 0, errors: 1, llmPaused: false, templates: 0 };
+        return false;
+      } finally {
+        pass.localMs += Math.floor(performance.now() - began);
+      }
+    };
+    const produce = async () => {
+      if (pass) await focusedTurn(true);
+      if (failed) return { ...failed, scored: 0 };
+      const page = await runPerEventScoringJob(db, llm, {
         chunkSize: options?.chunkSize ?? cfg.scoring_chunk_size,
         normalizeSql: cfg.normalize_sql_statements, maxChunks: 1, passMs: 90_000, prioritizeLive: true,
         batchLive: pass?.batchLive,
-      }),
+      });
+      if (pass && !page.errors && !page.llmPaused) {
+        pass.priority = () => {
+          if (inFlight) return Promise.resolve(false);
+          inFlight = focusedTurn().finally(() => { inFlight = undefined; });
+          return inFlight;
+        };
+        await pass.priority();
+      }
+      return page;
+    };
+    const [events, summaries] = await Promise.allSettled([
+      produce(),
       workWindows(db, llm, options?.wMeta ?? cfg.effective_score_meta_weight),
     ]);
+    if (pass) pass.priority = undefined;
+    // A timer may have acquired the producer while the last window finished.
+    if (inFlight) await inFlight;
     if (events.status === 'rejected') logger.error('Per-event processing failed', events.reason);
     if (summaries.status === 'rejected') logger.error('Window processing failed', summaries.reason);
-    const scoring = events.status === 'fulfilled' ? events.value : undefined;
+    const scoring = events.status === 'fulfilled' ? {
+      ...(failed ?? events.value), scored: events.value.scored + extraScored,
+    } : undefined;
     const analyzed = summaries.status === 'fulfilled' ? summaries.value : 0;
     // Window analysis commits its own effective scores after all inputs are
     // ready. Never rescan the entire dashboard period on a scheduler tick.
@@ -215,24 +266,7 @@ async function runPass(
         if (midpoint) localPageStats.busy_midpoint_errors++;
         logger.error('Local event scoring failed', err);
       }
-      pass.localMs = Math.floor(performance.now() - began);
-    } else if (pass && !pass.stopped() && scoring?.errors===0 && !scoring.llmPaused &&
-        summaries.status==='fulfilled' && !wakeBefore && !wakeAfter) {
-      const ids=prioritySelection(Date.now());
-      if(ids.length){
-        const began=performance.now();
-        try {
-          const page=await runPerEventScoringJob(db,llm,{
-            localOnly:true,priorityIds:ids,chunkSize:512,normalizeSql:cfg.normalize_sql_statements,
-          });
-          if(!page.errors&&!page.llmPaused){
-            completedPriority(ids,page.scored);
-            if(page.batchWakeAt!==undefined && retryMs===undefined)
-              batchWakeAt=Math.min(batchWakeAt??Infinity,page.batchWakeAt);
-          }
-        }catch{logger.warn('Priority follow-up deferred');}
-        pass.localMs=Math.floor(performance.now()-began);
-      }
+      pass.localMs += Math.floor(performance.now() - began);
     }
     return { scored: scoring?.scored ?? 0, windows: windows.length, analyzed, retryMs,
       ...(batchWakeAt !== undefined ? { batchWakeAt } : {}) };
@@ -438,8 +472,9 @@ export function startPipelineScheduler(
       setIdleTimer(delay);
       return;
     }
-    // Only the minute scanner is allowed to wake the scheduler for windows.
-    if (between) return;
+    // A priority signal can wake a normal pass even when a ready window
+    // prevented the cheap local read. A midpoint alone cannot do so.
+    if (between && !(priorityIds && prioritySelection(Date.now()).length)) return;
     clearTimeout(expected);
     idleTimer = null;
     scheduleIn(2_000);
@@ -594,8 +629,18 @@ export function startPipelineScheduler(
 
   return {
     async priority(ids) {
-      if(!ids.length || !warm || stopped || running || localRun || blocked || !idleTimer ||
-        idleUntil-Date.now()<LOCAL_MARGIN_MS)return false;
+      if (!ids.length || stopped || blocked) return false;
+      if (running) return pass?.priority ? pass.priority() : false;
+      if (!warm || localRun || !idleTimer) return false;
+      if (idleUntil - Date.now() < LOCAL_MARGIN_MS) {
+        // Not enough room for a local scan. Advance the regular timer,
+        // leaving pauses, retries and cold starts on their own timers.
+        if (idleUntil - Date.now() > 2_000 && currentTimer === idleTimer) {
+          clearTimeout(idleTimer);
+          setIdleTimer(2_000);
+        }
+        return false;
+      }
       const before=localPageStats.midpoint_passes;
       await scoreDuringIdle(Date.now(),true,ids);
       return localPageStats.midpoint_passes>before;

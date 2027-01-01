@@ -4,16 +4,16 @@ import {applyBatch,emptyState,type State} from './continuityStore.js';
 import {reviewPriority} from '../pipeline/reviewPriority.js';
 
 const key='continuity_state_v1';
-const stats={examined:0,priority:0,urgent:0,late:0,overflow:0,failures:0,checks:0,fast_passes:0,busy_passes:0,busy_scored:0,
+const stats={examined:0,priority:0,urgent:0,late:0,overflow:0,failures:0,checks:0,fast_passes:0,busy_passes:0,busy_scored:0,focused_passes:0,focused_scored:0,
   last_input:0,last_check:0,limited_until:0,streams:0,ambiguities:0,latest_commits:0};
 const delays:number[]=[];
-const candidates=new Map<string,{rank:number;until:number}>();
+const candidates=new Map<string,{rank:number;received:number;ready:number;until:number}>();
 const maxBatch=1024;
 let pending:Point[]=[],limited=false;
 let enabled=false;
 
-// Only fresh, newly committed records. This lane can ask for an earlier
-// local pass. It never writes scores, consumes API quota or sends messages.
+// Keep only identifiers and scheduling metadata. Scoring and provider
+// accounting remain the responsibility of the elected pipeline leader.
 export function observeCommitted(rows:Wire[],stored:Set<string>){
   if(!enabled||!stored.size)return;
   try{
@@ -29,10 +29,13 @@ export function observeCommitted(rows:Wire[],stored:Set<string>){
         else{stats.overflow++;limited=true;}
       }
       const priority=p?.signal==='down'||(p?.pressure&&p.pressure.kind!=='upstream')?2:reviewPriority(row);
-      if(!priority)continue;
+      // A high source severity still needs a timely verdict even when
+      // the message describes a recovery or a negative test.
+      const high=/^(error|critical|alert|emergency)$/i.test(row.severity??'');
+      if(!priority&&!high)continue;
       const now=Date.now();stats.priority++;stats.last_input=now;
       if(priority===2)stats.urgent++;
-      if(candidates.size<2048)candidates.set(row.id,{rank:priority,until:now+30000});
+      if(candidates.size<2048)candidates.set(row.id,{rank:priority,received,ready:t,until:now+120000});
       else stats.overflow++;
       delays.push(Math.max(0,now-received));
       if(delays.length>4096)delays.splice(0,512);
@@ -45,14 +48,20 @@ export function rapidStatus(){
     provisional_p95_ms:times.length?times[Math.ceil(times.length*.95)-1]:null};
 }
 
-// If the regular worker was occupied, reuse its lease exactly once after
-// both workers have finished. A local miss still needs the normal scheduler.
+// Do not discard a miss at its latency objective. Age by receipt rather
+// than device time and prevent a stream of new alarms overtaking old work.
 export function prioritySelection(now:number){
   for(const [id,value] of candidates)if(value.until<now)candidates.delete(id);
-  return [...candidates].sort((a,b)=>b[1].rank-a[1].rank).slice(0,512).map(([id])=>id);
+  const weight=(item:{rank:number;received:number})=>now-item.received>=10000?3:item.rank;
+  return [...candidates].filter(([,v])=>v.ready<=now).sort((a,b)=>weight(b[1])-weight(a[1])||a[1].received-b[1].received)
+    .slice(0,512).map(([id])=>id);
 }
-export function completedPriority(ids:string[],scored:number){
+export function forgetPriority(ids:Iterable<string>){
   for(const id of ids)candidates.delete(id);
+}
+export function completedPriority(ids:string[],scored:number,focused=false){
+  forgetPriority(ids);
+  if(focused){stats.focused_passes++;stats.focused_scored+=scored;}
   stats.busy_passes++;stats.busy_scored+=scored;
 }
 
@@ -95,11 +104,11 @@ export function startRapid(db:Knex,wake:(ids:string[])=>Promise<boolean>){
     if(stopped||waking||!candidates.size||Date.now()<next)return;
     const ids=prioritySelection(Date.now());
     if(!ids.length)return;
-    waking=true;next=Date.now()+6000;
+    waking=true;next=Date.now()+3000;
     void wake(ids).then(ran=>{
       if(!ran)return;
+      // Only committed scores and verified non-pending rows clear a hint.
       stats.fast_passes++;
-      for(const id of ids)candidates.delete(id);
     }).catch(()=>{stats.failures++;}).finally(()=>{waking=false;});
   },2000);
   timer.unref();

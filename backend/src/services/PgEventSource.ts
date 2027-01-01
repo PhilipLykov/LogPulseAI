@@ -485,6 +485,17 @@ export class PgEventSource implements EventSource {
     return query.orderBy('events.timestamp', 'asc').orderBy('id', 'asc').limit(Math.min(2000, limit));
   }
 
+  // A local cache miss has already linked its template. Include it in the
+  // elected scorer's next turn, still checking ACK, ownership and event time.
+  async getPriorityCandidates(ids: string[]): Promise<LogEvent[]> {
+    if (!ids.length) return [];
+    const now = Date.now();
+    return this.pendingEvents(new Date(now - 15 * 60_000).toISOString(), now)
+      .whereIn('events.id', ids.slice(0, 512))
+      .whereIn('system_id', this.db('monitored_systems').select('id').where('event_source', 'postgresql'))
+      .limit(513);
+  }
+
   // During a quota pause a linked miss must wait for a paid pass. Two
   // disjoint ranges keep the backlog moving without crowding out fresh input.
   async getQuotaCandidates(limit: number): Promise<LogEvent[]> {

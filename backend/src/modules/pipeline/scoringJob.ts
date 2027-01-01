@@ -1,4 +1,4 @@
-import {prioritySelection} from '../attention/rapid.js';
+import {forgetPriority,prioritySelection} from '../attention/rapid.js';
 import { prioritizeGroups, reviewPriority } from './reviewPriority.js';
 import { excludesFromAnalysis } from './normalBehavior.js';
 import { topologyContext } from '../attention/windows.js';
@@ -270,13 +270,17 @@ export async function runPerEventScoringJob(
   const chunkSize = Math.max(1, Math.floor(options?.chunkSize ?? DEFAULT_CHUNK_SIZE));
   const quotaOnly = options?.quotaOnly === true;
   const localOnly = quotaOnly || options?.localOnly === true;
-  const maxChunks = localOnly ? 1 : options?.maxChunks === undefined ? Infinity : Math.max(0, Math.floor(options.maxChunks));
+  const maxChunks = localOnly || options?.priorityIds ? 1 : options?.maxChunks === undefined ? Infinity : Math.max(0, Math.floor(options.maxChunks));
   const normalizeSql = options?.normalizeSql ?? false;
   const jobStart = Date.now();
   const sliced = !!options?.passMs && Number.isFinite(options.passMs) && options.passMs > 0;
   const scheduled = !localOnly && sliced && options?.prioritizeLive && !options.systemId;
-  const deferred = (scheduled && deferredTails.get(db)) || new Set<string>();
-  if (scheduled) deferredTails.set(db, deferred);
+  const focused = scheduled && options?.priorityIds !== undefined;
+  if (options?.priorityIds && !localOnly && (!focused || options.priorityIds.length > 512)) {
+    throw new Error('Invalid priority selection');
+  }
+  const deferred = (scheduled && !focused && deferredTails.get(db)) || new Set<string>();
+  if (scheduled && !focused) deferredTails.set(db, deferred);
   const passMs = sliced ? Math.min(MAX_SCORING_JOB_MS, options!.passMs!) : MAX_SCORING_JOB_MS;
   let attempted = false;
 
@@ -303,9 +307,16 @@ export async function runPerEventScoringJob(
   // Never consume a provider recovery probe or its cache repair on an idle scan.
   // Fetch once before loading configuration so an empty queue costs one indexed read.
   const idlePage = quotaOnly ? await new PgEventSource(db).getQuotaCandidates(chunkSize)
+    : focused && !probePending ? await new PgEventSource(db).getPriorityCandidates(options!.priorityIds!)
     : localOnly && !probePending
     ? await new PgEventSource(db).getIdleCandidates(chunkSize, options?.systemId, options?.priorityIds) : undefined;
-  if (localOnly && !idlePage?.length) {
+  if (focused && probePending) return { scored:0, templates:0, errors:0, llmPaused:false, morePending:true };
+  if (focused && idlePage) {
+    if (idlePage.length > 512) throw new Error('Ambiguous priority page');
+    const order = new Map(options!.priorityIds!.map((id,i)=>[id,i]));
+    idlePage.sort((a,b)=>order.get(a.id)!-order.get(b.id)!);
+  }
+  if ((localOnly || focused) && !idlePage?.length) {
     return { scored: 0, templates: 0, errors: 0, llmPaused: quotaOnly };
   }
   if (probePending && !(await legacyScoreRepairDone(db))) {
@@ -333,7 +344,7 @@ export async function runPerEventScoringJob(
   const liveStarts = new Map<string, string>();
   const recentStarts = new Map<string, string>();
   const liveEnds = new Map<string, number>();
-  if (!localOnly && options?.prioritizeLive && !options.systemId) {
+  if (!localOnly && !focused && options?.prioritizeLive && !options.systemId) {
     const { rows } = await db.raw(`
       SELECT j.system_id, min(w.from_ts)::text AS start, max(j.to_ts)::text AS finish,
         min(w.from_ts) FILTER (WHERE j.to_ts>=now()-interval '1 hour')::text AS recent_start
@@ -454,7 +465,8 @@ export async function runPerEventScoringJob(
       opt.score_cache_enabled, opt.score_cache_ttl_minutes, !!customPrompts.metaSystemPrompt,
       opt.severity_filter_enabled, opt.severity_skip_levels, opt.severity_default_score]);
   };
-  retries?.reconcile(retryPolicy);
+  // A partial sender list must not discard another sender's retry policy.
+  if (!focused) retries?.reconcile(retryPolicy);
   let deferredErrors = 0;
   let totalScored = 0;
   let totalTemplates = 0;
@@ -810,6 +822,8 @@ export async function runPerEventScoringJob(
         const { marked, skipped, saved, changed } = result.written;
         localSkipped = skipped;
         totalScored += marked;
+        forgetPriority(skipped);
+        for (const item of plan.local) forgetPriority(item.rep.eventIds);
         const elapsed = Math.round(performance.now() - started);
         if (localOnly) {
           localPageStats.committed++;
@@ -890,6 +904,7 @@ export async function runPerEventScoringJob(
         }
       }
       totalScored += writes.length - acknowledged.size;
+      for (const item of groups) forgetPriority(item.rep.eventIds);
       if (updateCache && writes.length > acknowledged.size) {
         try {
           const fresh = new Map<string, ScoreResult>();
@@ -993,14 +1008,14 @@ export async function runPerEventScoringJob(
       iterations++;
       break;
     }
-    if (sliced && batchSize >= 4) {
+    if (sliced && !focused && batchSize >= 4) {
       for (const [id, group] of batches) {
         batches.set(id, mixByAge(group, eid => Date.parse(eventMap.get(eid)?.timestamp), now, recentStarts.get(id),
           scheduled ? eid => reviewPriority(eventMap.get(eid)) : undefined));
       }
     }
     for (const id of deferred) if (!batches.has(id)) deferred.delete(id);
-    const after = sliced ? lastSystem.get(db) : undefined;
+    const after = sliced && !focused ? lastSystem.get(db) : undefined;
     if (after && batches.has(after)) {
       for (const [id, group] of [...batches]) {
         batches.delete(id);
@@ -1032,7 +1047,7 @@ export async function runPerEventScoringJob(
         // Yield at a request boundary when fresh priority work arrived
         // outside this page. Never cancel a paid request or consume another
         // sender's retry. Rotation and the ordinary backlog timer are retained.
-        const urgentTurn=scheduled && attempted && elapsedMs>=12000 &&
+        const urgentTurn=scheduled && !focused && attempted && elapsedMs>=4000 &&
           prioritySelection(Date.now()).some(id=>!eventMap.has(id));
         if (elapsedMs >= MAX_SCORING_JOB_MS || (attempted && elapsedMs >= passMs) || urgentTurn) {
           expired = true;
@@ -1076,7 +1091,7 @@ export async function runPerEventScoringJob(
           }
         }
         attempted = true;
-        if (sliced) lastSystem.set(db, systemId);
+        if (sliced && !focused) lastSystem.set(db, systemId);
 
         let requestStartedAtMs: number | undefined;
         let invalidPaidBatch = false;
@@ -1213,7 +1228,7 @@ export async function runPerEventScoringJob(
     }
 
     // If the DB returned fewer events than requested, the backlog is exhausted
-    if (fetchedCount < chunkSize) break;
+    if (focused || fetchedCount < chunkSize) break;
   }
 
   const elapsed = Date.now() - jobStart;

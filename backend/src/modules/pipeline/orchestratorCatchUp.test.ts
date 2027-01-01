@@ -76,7 +76,8 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
         clock += scanSqlMs;
         scanSqlMs = 0;
       }
-      if (text.includes('from "events"') && text.includes('"template_id" is null')) {
+      if (text.includes('from "events"') && (text.includes('"template_id" is null') ||
+          (text.includes('"events"."id" in') && text.includes('access_on_time')))) {
         localReads++;
         clock += 3000; // local work must not shift the next paid timer
         if (failLocalRead) return cb(new Error('synthetic local query failure'));
@@ -227,6 +228,15 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
       const first = await nextTick();
       clock = first.due;
       await first.run();
+      if (options.priority && !options.localHitsOnly) {
+        assert.deepEqual(calls, [['warm during request'], ['different next template']]);
+        assert.equal(locks, 1);
+        assert.equal(localReads, 1);
+        assert.deepEqual(await pending(), ['ack']);
+        assert.equal((await db('llm_usage')).length, 2);
+        assert.equal(rapidStatus().priority_buffer, 0);
+        return;
+      }
       assert.deepEqual(calls, [['warm during request']]);
       assert.equal(locks, 1);
       assert.equal(localReads, Number(catchUp || failLocalRead));
@@ -296,6 +306,15 @@ test('scheduled scoring, idle scans and local catch-up share one leader', async 
       assert.equal(rapidStatus().busy_scored-before.busy_scored,2);
       assert.equal(rapidStatus().priority_buffer,0);
     }finally{await end();}
+  });
+
+  await t.test('an urgent cache miss arriving during a paid call is scored before leader release',async()=>{
+    const end=startRapid(db,async()=>false);
+    try {
+      const before=rapidStatus();
+      await drive({priority:true,scans:[],finish:13000,catchUp:true});
+      assert.equal(rapidStatus().focused_scored-before.focused_scored,3);
+    } finally { await end(); }
   });
 
   for (const reason of ['pause','config']) {
