@@ -81,7 +81,14 @@ NETWORK = (
     ('udp', None, 'Jul 17 11:00:00.123', '%MODULE-5-EDGE: no sequence'),
     ('tcp', '1', 'Mar  1 12:00:00', '%SVC-4-WARN: count 1'),
 )
-SYSLOG_INPUTS = (17, 5, 1)  # UDP/5140, TCP/5140, TCP/5141
+# Padded device headers can have a blank hostname. The five-digit
+# value is an event code and must stay in the message, not a sequence.
+PADDED = (
+    ('udp', 'Jan  1 02:40:14', '192.0.2.1', 'ports', '00001 ports:  first'),
+    ('tcp', 'Feb 14 23:59:59', '', 'mgr', '12345 mgr:  second'),
+    ('udp', 'Mar  9 09:02:03', '', 'links', '00012 links:  third'),
+)
+SYSLOG_INPUTS = (19, 6, 1)  # UDP/5140, TCP/5140, TCP/5141
 EXPECTED = sum(SYSLOG_INPUTS) + 6 + 2  # Docker after filtering, OTLP HTTP and gRPC
 
 
@@ -149,6 +156,10 @@ def probe(resume):
     result = {'failures': failures, 'resume': resume}
 
     class Receiver(BaseHTTPRequestHandler):
+        # Match the backend's persistent HTTP connections. With the default
+        # HTTP/1.0, the fixture closes between two consecutive flushes.
+        protocol_version = 'HTTP/1.1'
+
         def log_message(self, *_):
             pass
 
@@ -187,6 +198,8 @@ def probe(resume):
     for transport, seq, clock, body in NETWORK:
         prefix = (seq + ': ') if seq else ''
         frames.append((transport, 5140, '<188>' + prefix + clock + ': ' + body))
+    for transport, clock, host, _, body in PADDED:
+        frames.append((transport, 5140, f'<188> {clock} {host} {body}'))
     frames.extend((case.transport, case.port, case.wire()) for case in MODERN)
     frames.append(('udp', 5140, MALFORMED))
     frames.extend(('udp', 5140, raw) for raw in (
@@ -377,6 +390,12 @@ def verify(version, result, require_flat):
         check(item.get('pri') == '188' and item.get('seq') == seq, text + ' sequence')
         check(item.get('device_clock') == clock, text + ' clock')
         check('program' not in item and 'host' not in item, text + ' spurious identity')
+    for transport, clock, host, topic, text in PADDED:
+        item = syslog(text, transport)
+        check_receipt_time(item, text)
+        check(item.get('pri') == '188' and 'seq' not in item, text + ' event code')
+        check(item.get('device_clock') == clock, text + ' padded clock')
+        check(item.get('host', '') == host and item.get('program') == topic, text + ' padded header')
     for case in MODERN:
         row = syslog(case.message, case.transport)
         for field in ('pri', 'host', 'program', 'pid', 'msgid', 'extradata'):

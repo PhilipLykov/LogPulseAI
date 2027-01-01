@@ -131,6 +131,14 @@ def replay(folder):
                     assert docker('inspect', '--format', '{{.State.ExitCode}}', collector) == '0'
                     chunks = [str(p.relative_to(db)) for p in (db / 'buffer').rglob('*') if p.is_file()]
                     print('Pending chunks after stop:', chunks, flush=True)
+                    # A previously reconciled archive larger than max_chunks_up
+                    # must stay outside storage.path. Preserve the one pending file.
+                    target = db / 'buffer' / 'rejected'
+                    target.mkdir(exist_ok=True)
+                    chunk = next(db / x for x in chunks if x.endswith('.flb'))
+                    for i in range(96):
+                        (target / f'1-1730000000.{i:09d}.flb').write_bytes(chunk.read_bytes())
+                    target.rename(db / 'archived-logpulse-confirmed')
                     (logs / 'up').touch()
                 else:
                     rc = docker('wait', receiver, timeout=55)

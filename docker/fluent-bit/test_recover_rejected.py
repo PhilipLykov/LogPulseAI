@@ -25,6 +25,31 @@ DATA = chunk(ROW * 2)
 
 
 class TestRecovery(unittest.TestCase):
+    @patch('builtins.print')
+    def test_restart_gate_ignores_archived_receipts_but_blocks_live_files(self, _print):
+        with tempfile.TemporaryDirectory() as tmp:
+            volume = Path(tmp)
+            folder = volume/'buffer'/'rejected'
+            with self.assertRaises(recovery.Hold):
+                recovery.check_restart(folder)
+            folder.parent.mkdir()
+            recovery.check_restart(folder)
+            folder.mkdir()
+            recovery.check_restart(folder)
+            unknown = folder/'other'
+            unknown.write_text('unexpected')
+            with self.assertRaises(recovery.Hold):
+                recovery.check_restart(folder)
+            unknown.rename(folder/'complete.flb')
+            with self.assertRaises(recovery.Hold):
+                recovery.check_restart(folder)
+            folder.rename(volume/'archived')
+            self.assertEqual((volume/'archived'/'complete.flb').read_text(), 'unexpected')
+            recovery.check_restart(folder)
+            with patch('recover_rejected.inventory', return_value=dict(files=0, unsafe=0, truncated=True)):
+                with self.assertRaises(recovery.Hold):
+                    recovery.check_restart(folder)
+
     def test_time_and_encoding(self):
         body, n = recovery.decode(DATA)
         self.assertEqual(n, 2)

@@ -202,6 +202,18 @@ def inventory(directory):
     return result
 
 
+def check_restart(directory):
+    """A completed delivery can still occupy ChunkIO slots on cold start."""
+    require(not directory.is_symlink(), 'volume')
+    result = inventory(directory)
+    print(json.dumps(result), flush=True)
+    require(not (result['truncated'] or result['unsafe'] or result['files']), 'rejected_stream_present')
+    # Catch unexpected entries and files created during the inventory.
+    if directory.exists():
+        with os.scandir(directory) as entries:
+            require(next(entries, None) is None, 'rejected_stream_changed')
+
+
 def ready():
     client = http.client.HTTPConnection('127.0.0.1', 3000, timeout=3)
     try:
@@ -334,9 +346,12 @@ def publish(report):
 
 
 def main():
-    require(sys.argv[1:] in ([], ['--apply'], ['--check']), 'usage')
+    require(sys.argv[1:] in ([], ['--apply'], ['--check'], ['--check-restart']), 'usage')
     os.umask(0o077)
     location, key = local_feed()
+    if sys.argv[1:] == ['--check-restart']:
+        check_restart(location)
+        return
     if sys.argv[1:] == ['--check']:
         print(json.dumps(inventory(location)))
         return
