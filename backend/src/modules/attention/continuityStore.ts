@@ -1,3 +1,5 @@
+import {applyPressure} from './pressureStore.js';
+import type {Sample} from './pressure.js';
 import type {Knex} from 'knex';
 import {NORMAL_MATCH_SQL} from '../pipeline/normalBehavior.js';
 import {VERIFIED_ASSESSMENT_SQL} from '../pipeline/normalSkip.js';
@@ -118,12 +120,12 @@ async function updateLinks(t:Knex,signals:Point[]){
   }
 }
 
-export type State={cursors:Record<string,Cursor>;signals:Point[];limitedUntil:number};
+export type State={pressure?:Sample[];cursors:Record<string,Cursor>;signals:Point[];limitedUntil:number};
 export const emptyState=():State=>({cursors:{},signals:[],limitedUntil:0});
 export async function applyBatch(t:Knex,state:State,batch:Point[],now:number,limited=false){
   let checks=0;
   const signals:Point[]=[];
-  if(limited){state.limitedUntil=now+240000;state.signals=[];state.cursors={};}
+  if(limited){state.pressure=[];state.limitedUntil=now+240000;state.signals=[];state.cursors={};}
   for(const p of batch.sort((a,b)=>a.received-b.received||a.time-b.time||(a.seq??0)-(b.seq??0))){
     if(p.received<now-90000)continue;
     if(p.seq!=null){
@@ -142,6 +144,9 @@ export async function applyBatch(t:Knex,state:State,batch:Point[],now:number,lim
       if(await reconcileGap(t,cursor,change))await saveGap(t,change);
     }
     if(now-cursor.last.received>1800000)delete state.cursors[key];
+  }
+  if(now>=state.limitedUntil){
+    await applyPressure(t,state,batch.flatMap(p=>p.pressure?[p.pressure]:[]),now);
   }
   if(signals.length){
     const instants=new Set<string>();

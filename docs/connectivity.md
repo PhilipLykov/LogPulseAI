@@ -1,5 +1,7 @@
 # Connectivity and delivery checks
 
+See also [Sustained operation failures](sustained-failures.md) for upstream reachability, admission, storage, memory pressure and the clean image procedure.
+
 ## What an operator sees
 
 Dashboard → Incidents shows **Probable shared connectivity interruption** under **Needs action**. Open the card to see the link group, the other system reporting resolver timeouts and the underlying observations. Check the actual network path and shared dependencies. The owner is the host reporting the link group. This attribution is provisional. Other incidents remain independent. The algorithm never suppresses separate alerts or creates a dependency.

@@ -1,3 +1,4 @@
+import {failure} from '../attention/pressure.js';
 import { observedOutcome } from './outcomePolicy.js';
 import { undecodableOutput } from './outputQuality.js';
 
@@ -11,6 +12,8 @@ const outcomeHint = /fail|violation|deadline|unavailable|exhaust|capacity|remain
 export function reviewPriority(event?: Candidate): Rank {
   if (!event) return 0;
   const text = typeof event.message === 'string' ? event.message : '';
+  const f=failure(text,event.program);
+  if(f&&f.kind!=='upstream')return 2;
   const level = typeof event.severity === 'string' ? event.severity.toLowerCase() : undefined;
   const urgent = level === 'emergency' || level === 'alert' || level === 'critical';
   // Bound work per row, including data from external connectors.

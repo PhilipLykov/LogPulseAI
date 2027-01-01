@@ -1,3 +1,4 @@
+import {scoredWindow} from '../pipeline/systemScore.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {randomUUID} from 'node:crypto';
@@ -128,4 +129,59 @@ test('one persisted episode, masks and ACK block paging, explicit returns only r
   await active().update({state:'resolved'});
   await applyBatch(db,emptyState(),points(all),time+28000);
   assert.equal((await active()).length,1);
+
+  // A separate installation and an independent cause in the same window.
+  const issue=(seconds:number,attempt:number,reason='write_no_space')=>({
+    ...wire(seconds*1000,2,JSON.stringify({event:'capability_failure',resource:'archive',
+      reason,attempt:String(attempt)})),program:'sender',service:'indexer',
+  });
+  const w2=randomUUID();
+  await db('windows').insert({id:w2,system_id:sys[2],trigger:'time',from_ts:new Date(time+8000),to_ts:end});
+  const burst=[issue(0,1),issue(3,2),issue(10,3)];
+  const network=[issue(12,4,'upstream_unreachable'),issue(15,5,'upstream_unreachable'),issue(19,6,'upstream_unreachable')];
+  await db('events').insert([...burst,...network]);
+  const pstate=emptyState();
+  const cards=()=>db('attention_incidents').where({kind:'pressure'});
+  await applyBatch(db,pstate,points(burst.slice(0,2)),time+5000);
+  assert.equal((await cards()).length,0);
+  await db('normal_behavior_templates').insert({enabled:true,system_id:sys[2],pattern_regex:'write_no_space'});
+  await applyBatch(db,pstate,points(burst.slice(2)),time+14000);
+  assert.equal((await cards()).length,0);
+  await db('normal_behavior_templates').delete();
+  await applyBatch(db,pstate,points([...network,...burst]),time+21000);
+  assert.equal((await cards()).length,2);
+  assert.equal((await cards().where({level:'review'}).first()).data.condition,'upstream');
+  const pressure=(await loadImpacts(db,[w2])).get(w2)!;
+  const policy={mode:'guarded' as const,wMeta:.7,impactColumn:true,criterion:'operational_risk' as const,impact:pressure};
+  assert.equal(scoredWindow(0,.45,policy).effective_value,.85);
+  assert.ok(scoredWindow(0,.45,{...policy,mode:'blend'}).effective_value<.35);
+  assert.equal(pressure.kind,'pressure');
+  assert.equal(pressure.condition,'storage');
+  assert.equal(pressure.span_seconds,10);
+  const recipient={...key,system_id:sys[2]};
+  const msg={...recipient,id:impactDeliveryId(recipient,w2,pressure.fingerprint),window_id:w2,window_end:end,checked_score:.85,impact:pressure};
+  assert.match((await impactNotice(db,msg))!.impact,/writes failed/);
+  const target=()=>db('events').where({id:burst[1].id});
+  await target().update({scored_at:null});
+  assert.equal(await impactNotice(db,msg),undefined);
+  await target().update({scored_at:new Date(),service:'other'});
+  assert.equal(await impactNotice(db,msg),undefined);
+  await target().update({service:'indexer',acknowledged_at:new Date()});
+  assert.equal(await impactNotice(db,msg),undefined);
+  await target().update({acknowledged_at:null});
+  const action=await cards().where({level:'action'}).first();
+  await cards().where({id:action.id}).update({state:'acknowledged'});
+  assert.equal(await impactNotice(db,msg),undefined);
+  const follow=[issue(25,7),issue(30,8),issue(41,9)];
+  await db('events').insert(follow);
+  await applyBatch(db,pstate,points(follow),time+42000);
+  await applyBatch(db,pstate,points(follow),time+45000);
+  const after=await cards().where({id:action.id}).first();
+  assert.equal(after.count,6);
+  assert.equal(after.state,'acknowledged');
+  await cards().where({id:action.id}).update({state:'resolved',resolved_at:new Date(time+47000)});
+  await applyBatch(db,emptyState(),points(follow),time+49000);
+  assert.equal((await cards()).length,2);
+  await applyBatch(db,pstate,[],time+200000);
+  assert.equal((await cards().where({level:'review'}).first()).state,'open');
 });

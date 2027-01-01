@@ -1,3 +1,4 @@
+import {conditions} from '../attention/pressure.js';
 import { createHash } from 'node:crypto';
 import { v5 as uuidv5 } from 'uuid';
 import { loadImpacts, type ServiceImpact } from '../attention/serviceImpact.js';
@@ -299,6 +300,10 @@ export function canPage(impact:ServiceImpact|null|undefined,score:number,end:str
     ((impact.kind==='operation' && Number.isFinite(impact.failures) && impact.failures>0 &&
       Number.isFinite(impact.successes) && impact.successes>0 &&
       impact.rate!==null && Number.isFinite(impact.rate) && impact.rate>0 && impact.rate<1) ||
+     (impact.kind==='pressure' && impact.condition!=null && Object.hasOwn(conditions,impact.condition) &&
+      impact.floor===conditions[impact.condition].floor && impact.failures===3 && impact.subjects===1 &&
+      impact.instants===3 && impact.span_seconds>=conditions[impact.condition].span/1000 &&
+      impact.span_seconds<=60 && impact.rate===null && impact.successes===0) ||
      (impact.kind==='connectivity' && impact.floor===.85 && Number.isInteger(impact.failures) &&
       impact.failures>=3 && impact.failures<=32 && impact.subjects===2 && impact.instants===3 &&
       impact.span_seconds>=6 && impact.span_seconds<=45 && impact.rate===null && impact.successes===0)) &&
@@ -317,6 +322,12 @@ export async function impactNotice(db:Knex,item:TelegramTransition & {
   const proof=(await loadImpacts(db,[item.window_id])).get(item.window_id);
   if(!proof||proof.fingerprint!==stored.fingerprint||
      !canPage(proof,item.checked_score,item.window_end,new Date())||!proof.refs.length) return;
+  if(proof.kind==='pressure'){
+    if(!proof.condition||stored.kind!==proof.kind||stored.condition!==proof.condition)return;
+    const owner=await db('windows').where({id:item.window_id,system_id:item.system_id,trigger:'time'}).first('id');
+    if(!owner)return;
+    return {origin:conditions[proof.condition].title,impact:conditions[proof.condition].detail};
+  }
   if(proof.kind==='connectivity'){
     const owner=await db('windows').where({id:item.window_id,system_id:item.system_id,trigger:'time'}).first('id');
     if(!owner || stored.kind!==proof.kind)return;

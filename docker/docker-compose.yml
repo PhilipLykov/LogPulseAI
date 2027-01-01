@@ -28,6 +28,11 @@ services:
       dockerfile: ../docker/Dockerfile.backend
       args:
         APP_VERSION: ${APP_VERSION:-0.11.3-beta}
+        PG_PROFILE: ${PG_PROFILE:-default}
+        PG_CLIENT: ${PG_CLIENT:-postgresql-client}
+        LOGPULSE_SCORE_MODE: ${LOGPULSE_SCORE_MODE:-}
+        LOGPULSE_COMPACT_SCORES: ${LOGPULSE_COMPACT_SCORES:-}
+        LOGPULSE_WINDOW_CONCURRENCY: ${LOGPULSE_WINDOW_CONCURRENCY:-}
     ports:
       - "${PORT:-3000}:3000"
     env_file:

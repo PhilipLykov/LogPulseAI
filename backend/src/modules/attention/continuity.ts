@@ -1,13 +1,14 @@
+import {pressureSample,type Sample} from './pressure.js';
 import {createHash} from 'node:crypto';
 
 export type Wire = {
   id:string; system_id:string; log_source_id?:string|null; source_ip?:string|null; host?:string|null;
   message:string; program?:string|null; severity?:string|null; timestamp:string|Date; received_at:string|Date;
-  raw?:unknown; seq?:unknown; restricted?:boolean;
+  service?:string|null; connector_id?:string|null; raw?:unknown; seq?:unknown; restricted?:boolean;
 };
 export type Point = {
   id:string; system:string; sender:string; host:string; stream:string; time:number; received:number;
-  seq?:number; boot?:boolean; group?:string; member?:string; signal?:'down'|'up'|'dns'; restricted?:boolean;
+  pressure?:Sample; seq?:number; boot?:boolean; group?:string; member?:string; signal?:'down'|'up'|'dns'; restricted?:boolean;
 };
 export const digest=(...values:string[])=>createHash('sha256').update(JSON.stringify(values)).digest('hex');
 const key=/^[a-zA-Z0-9][\w./:-]{0,63}$/;
@@ -47,14 +48,15 @@ export function point(row:Wire):Point|undefined {
   const seq=sequence(row);
   const link=memberState(row.message,row.program);
   const dns=!link && dnsFailure(row.message);
-  if(seq===undefined&&!link&&!dns)return;
+  const pressure=pressureSample(row);
+  if(seq===undefined&&!link&&!dns&&!pressure)return;
   const sender=row.source_ip?.trim().toLowerCase().replace(/^::ffff:/,'');
   const host=row.host?.trim().toLowerCase();
   if(!row.log_source_id||!sender||!host||host==='-'||sender==='-'||host.length>253)return;
   const time=+new Date(row.timestamp), received=+new Date(row.received_at);
   if(!Number.isFinite(time+received)||received-time>90000||time-received>5000)return;
   return {id:row.id,system:row.system_id,sender,host,stream:digest(row.system_id,row.log_source_id,sender,host),
-    time,received,seq,restricted:row.restricted,
+    time,received,seq,pressure,restricted:row.restricted,
     boot:seq!==undefined && /^(?:%SYS-\d-RESTART:|System (?:booted|restarted)\b)/i.test(row.message),
     ...(dns?{signal:'dns' as const}:link)};
 }

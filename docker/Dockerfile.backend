@@ -1,14 +1,22 @@
 # ── Build stage ────────────────────────────────────────────
-FROM node:22-alpine AS builder
+ARG NODE_IMAGE=node:22-alpine
+FROM ${NODE_IMAGE} AS builder
 
 WORKDIR /app
-COPY package.json package-lock.json* ./
+COPY package.json package-lock.json ./
 RUN npm ci
-COPY . .
-RUN npm run build
+COPY tsconfig.json ./
+COPY src/ ./src/
+COPY profiles/ ./profiles/
+ARG PG_PROFILE=default
+RUN case "$PG_PROFILE" in \
+      default) npm run build ;; \
+      strict) npm run build:pg-hybrid ;; \
+      *) echo "Unknown PG_PROFILE" >&2; exit 1 ;; \
+    esac
 
 # ── Production stage ──────────────────────────────────────
-FROM node:22-alpine
+FROM ${NODE_IMAGE}
 
 ARG APP_VERSION=0.11.3-beta
 LABEL org.opencontainers.image.title="LogPulse AI backend" \
@@ -24,7 +32,7 @@ COPY --from=builder /app/package.json ./
 # Verify the production Node binary itself, including its bundled OpenSSL.
 # No sockets, credentials or application configuration are used during build.
 RUN node --input-type=module -e "import tls from 'node:tls'; import {PREFERRED_GROUPS} from './dist/config/tlsPolicy.js'; tls.createSecureContext({ecdhCurve:PREFERRED_GROUPS})"
-COPY --from=builder /app/package-lock.json* ./
+COPY --from=builder /app/package-lock.json ./
 
 # Install only production dependencies (smaller image, no devDependencies)
 RUN npm ci --omit=dev && npm cache clean --force
@@ -32,7 +40,8 @@ RUN npm ci --omit=dev && npm cache clean --force
 # Install postgresql-client for pg_dump backup support (~5 MB)
 # pg_dump is backward-compatible: newer client works with older server
 # Install su-exec for clean privilege dropping in entrypoint (same pattern as official postgres image)
-RUN apk add --no-cache postgresql-client su-exec
+ARG PG_CLIENT=postgresql-client
+RUN apk add --no-cache "$PG_CLIENT" su-exec
 
 # Knex migrations/seeds are compiled into dist/
 # Data directory for any local files + backups
@@ -45,13 +54,21 @@ RUN chmod +x /usr/local/bin/entrypoint.sh
 # The unprivileged entrypoint can create the one-time 0600 bootstrap file
 # here without write permissions on code or inclusion in the backups volume.
 ENV BOOTSTRAP_SECRET_FILE=/app/data/bootstrap-secrets.txt
+# Opt in to existing installation settings on clean rebuilds. Runtime
+# environment values retain precedence, including the default DB profile.
+ARG LOGPULSE_SCORE_MODE
+ARG LOGPULSE_WINDOW_CONCURRENCY
+ARG LOGPULSE_COMPACT_SCORES
+ENV LOGPULSE_SCORE_MODE=${LOGPULSE_SCORE_MODE} \
+    LOGPULSE_COMPACT_SCORES=${LOGPULSE_COMPACT_SCORES} \
+    LOGPULSE_WINDOW_CONCURRENCY=${LOGPULSE_WINDOW_CONCURRENCY}
 ENV NODE_ENV=production
 ENV TZ=Europe/Chisinau
 
 EXPOSE 3000
 
 HEALTHCHECK --interval=30s --timeout=5s --start-period=90s --retries=3 \
-    CMD wget -qO- http://localhost:3000/healthz || exit 1
+    CMD wget -qO- http://127.0.0.1:3000/healthz || exit 1
 
 ENTRYPOINT ["entrypoint.sh"]
 CMD ["node", "dist/server.js"]

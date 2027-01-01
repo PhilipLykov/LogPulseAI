@@ -1,3 +1,4 @@
+import {failure} from '../attention/pressure.js';
 import {memberState} from '../attention/continuity.js';
 import { isStorageFailure } from '../ingest/storageFailure.js';
 import { operationalImpact } from '../ingest/operationalImpact.js';
@@ -15,6 +16,11 @@ function scores(operations: number, security = 0, performance = 0, prediction = 
 /** Strict protocol outcomes on the original record. No inference from keywords, PRI,
  * a different host, template or the frequency of duplicate messages. Undefined -> AI. */
 export function calibratedOutcome(message: string, model: ScoreResult, program?: string | null): ScoreResult {
+  // Preserve contextual scores on every axis, including cache hits. One
+  // rejected operation is not an outage. The window verifies repetition.
+  const condition=failure(message,program);
+  if(condition&&condition.kind!=='upstream')
+    return {...model,operational_risk:Math.max(condition.kind==='memory' ? .55 : .45,model.operational_risk)};
   const outcome = observedOutcome(message, program);
   if (!outcome) return model;
   // A blocked port is direct evidence, but the model can see a higher-risk context.

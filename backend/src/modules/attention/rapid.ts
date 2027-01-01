@@ -28,7 +28,7 @@ export function observeCommitted(rows:Wire[],stored:Set<string>){
         if(pending.length<maxBatch)pending.push(p);
         else{stats.overflow++;limited=true;}
       }
-      const priority=p?.signal==='down'?2:reviewPriority(row);
+      const priority=p?.signal==='down'||(p?.pressure&&p.pressure.kind!=='upstream')?2:reviewPriority(row);
       if(!priority)continue;
       const now=Date.now();stats.priority++;stats.last_input=now;
       if(priority===2)stats.urgent++;

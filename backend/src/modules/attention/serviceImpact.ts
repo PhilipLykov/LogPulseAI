@@ -1,3 +1,5 @@
+import {pressureProofs} from './pressureStore.js';
+import type {Condition} from './pressure.js';
 import {connectivityProof} from './continuityStore.js';
 import type { Knex } from 'knex';
 import { createHash } from 'node:crypto';
@@ -6,7 +8,7 @@ import { NORMAL_MATCH_SQL } from '../pipeline/normalBehavior.js';
 import { VERIFIED_ASSESSMENT_SQL } from '../pipeline/normalSkip.js';
 
 export type ServiceImpact = {
-  version:1; base:number; floor:number; kind:'operation'|'fleet'|'criterion'|'connectivity'; axis?:number; basis?:'objects'|'emitters'|'pattern'; measurement?:'report_age'; failures:number; successes:number;
+  version:1; base:number; floor:number; kind:'operation'|'fleet'|'criterion'|'connectivity'|'pressure'; condition?:Condition; axis?:number; basis?:'objects'|'emitters'|'pattern'; measurement?:'report_age'; failures:number; successes:number;
   subjects:number; instants:number; span_seconds:number; rate:number|null; reason:string;
   refs:string[]; fingerprint:string;
 };
@@ -205,6 +207,7 @@ export async function loadImpacts(db:Knex,ids:string[]) {
     }
   }
   if((await db.raw("SELECT to_regclass('attention_incidents') AS tab")).rows[0]?.tab){
+    await pressureProofs(db,ids,out);
     const related=await db('windows as w').join('attention_incidents as i','i.system_id','w.system_id')
       .whereIn('w.id',ids).where({'i.kind':'connectivity','i.level':'action','i.state':'open'})
       .whereRaw("i.first_seen<w.to_ts AND i.last_seen>=w.from_ts AND i.first_seen>=w.from_ts-interval '45 seconds'")
@@ -223,7 +226,7 @@ export function impactHint(impact:ServiceImpact|undefined,examples:{id:string;ac
   if(!impact) return;
   const ref=examples.findIndex(e=>!e.acknowledged&&impact.refs.includes(e.id));
   if(ref<0) return;
-  if(impact.kind==='connectivity')return 'Observed near #'+(ref+1)+'. '+impact.reason+
+  if(impact.kind==='pressure'||impact.kind==='connectivity')return 'Observed near #'+(ref+1)+'. '+impact.reason+
     ' Do not infer a total outage, a failed device or recovery from silence.';
   const fraction=impact.rate===null?'Traffic denominator unknown.':
     impact.successes+' successes in the same observed stream. This is not an SLA sample.';
